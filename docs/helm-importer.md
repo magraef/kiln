@@ -1,0 +1,512 @@
+# Design Document: Helm-to-Package & KRM Function Generator (`kiln import helm`)
+
+- **Status:** Draft
+- **Component:** `internal/importer/helm` (CLI-only, linked into `cmd/kiln`, never `cmd/kilnd`)
+- **Related:** [Root Architecture (`README.md`)](../README.md)
+
+---
+
+## 1. Purpose & Motivation
+
+The Helm ecosystem offers thousands of mature Kubernetes charts, yet running Helm inside a GitOps controller introduces heavy memory spikes, live-cluster `lookup` non-determinism, opaque `values.yaml` diffs and bloated release `Secret` objects. Conversely, raw static `helm template` exports lose the high-level feature toggles and parameter validations (`ingress.host`, `persistence.size`, `prometheus.enabled`) that made the chart convenient to configure.
+
+The **Helm-to-Package & KRM Function Generator** (`kiln import helm`) solves both problems while adhering **100% to the [Kpt v1](https://kpt.dev) and [KRM Functions Specification](https://kpt.dev/book/04-using-functions/00-creating-functions)**:
+
+1. **At import / CI time**, it fetches an upstream Helm chart, renders baseline KRM manifests in strict client-only mode, traces how chart `.Values` flow into rendered Kubernetes resources via **Sentinel-Instrumented Differential Rendering**, and generates:
+   - Baseline KRM manifests in `resources/`.
+   - **Generated KRM `FeatureDefinition` blueprints** (`functions/feature-*.yaml`, marked `config.kubernetes.io/local-config: "true"`) encoding OpenAPI v3 + CEL required-parameter validations, conditional KRM resource templates and reversible field mutations.
+   - **Typed KRM `ApplyFeature` `functionConfig` inputs** (`config/*.yaml`, marked `local-config: "true"`) wired directly into `Kptfile`'s `pipeline.mutators`.
+   - A KRM `ImportLock` (`import-lock.yaml`, marked `local-config: "true"`) capturing full provenance and integrity hashes.
+2. **At deployment / runtime**, Helm is completely absent. Both `kiln` / `kilnd` (in-memory via Go `kyaml/fn/framework`) and upstream `kpt fn render` (via tiny `FROM scratch` OCI function images) execute the exact same `Kptfile` pipeline.
+3. **On upstream upgrades (`kiln import update`)**, the adapter deterministically regenerates `resources/` and `functions/feature-*.yaml` from `import-lock.yaml` while preserving user `config/*.yaml` parameters and custom `Kptfile` pipeline steps—immediately validating whether the new chart version introduced newly required parameters.
+
+---
+
+## 2. Kpt Reference Compliance Principles
+
+To ensure every imported package is a first-class, upstream-compatible Kpt package:
+
+1. **Zero proprietary non-KRM files:** Every file in the generated package is either `Kptfile` (`kpt.dev/v1`) or a valid KRM resource (`apiVersion`, `kind`, `metadata`). Package-only configs (`ApplyFeature`, `FeatureDefinition`, `ImportLock`) carry `config.kubernetes.io/local-config: "true"` so `kpt live` and `kiln apply` / `kilnd` never apply them to the cluster.
+2. **`Kptfile` `pipeline` is the sole transformation mechanism:** Feature toggles, parameter substitutions, label setters and rollout checksums are declared exclusively as `pipeline.mutators` and `pipeline.validators` in `Kptfile`.
+3. **Reversible & idempotent under `kpt fn render`:** Because `kpt fn render` mutates a package directory in place on disk, generated feature functions never destructively delete their own blueprints. Feature resource templates and baseline `defaultValue`s live inside `functions/feature-*.yaml` (`local-config: "true"`), allowing users to toggle `enabled: true -> false -> true` infinitely with identical output in both `kpt fn render` and `kiln render`.
+4. **SOPS secrets stay outside persisted `Kptfile` mutators:** Decryption runs in-memory inside the deployment engine immediately prior to diff/SSA so `kpt fn render` never persists plaintext secrets to disk or Git.
+
+---
+
+## 3. High-Level Import & Function Generation Pipeline
+
+```mermaid
+flowchart TB
+    Source["Chart Source\n(HTTP Repo / OCI / .tgz / Dir)"] --> Fetcher["1. Chart Fetcher & Verifier\n(Resolve version, verify SHA-256 / OCI digest)"]
+    Spec["CLI Flags / ImportLock\n(Base values + Feature specs + Capabilities)"] --> Analyzer["2. Schema & Template Analyzer\n(values.schema.json + @param docs + required/fail probes)"]
+    Fetcher --> Analyzer
+
+    Analyzer --> Renderer["3. Sentinel-Instrumented Helm Renderer\n(Base render + Sentinel feature renders + Double-render check + CRDs)"]
+    Renderer --> Generator["4. AST Differ & KRM Function Generator\n(Back-trace sentinels -> FeatureDefinition + ApplyFeature + OpenAPI/CEL)"]
+    Generator --> Normalizer["5. KRM Normalizer & Hook Translator\n(kyaml parse, strip Helm noise, map waves, detect sha256sum hooks)"]
+    Normalizer --> Guard["6. Integrity & Checksum Guard\n(On update: verify managedTreeHash untouched)"]
+    Guard --> Writer["7. Kpt Package Writer\n(Write Kptfile, resources/, functions/, config/, import-lock.yaml)"]
+```
+
+---
+
+## 4. Detailed Stage Design
+
+### 4.1 Stage 1 — Chart Acquisition & Provenance (`Fetcher`)
+
+| Source Type | Example | Digest Recorded in `import-lock.yaml` |
+|---|---|---|
+| HTTP(S) Chart Repo | `--repo https://charts.jetstack.io --chart cert-manager --version 1.19.1` | Archive `sha256` verified against `index.yaml` |
+| OCI Registry | `--chart oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack --version 65.1.0` | OCI manifest digest (`sha256:...`) + archive `sha256` |
+| Local Archive | `--chart ./downloads/cert-manager-v1.19.1.tgz` | Archive `sha256` |
+| Local Directory | `--chart ./charts/my-service` | Deterministic directory tree `sha256` |
+
+For unpacked local directories with unvendored `Chart.yaml` dependencies, `Fetcher` runs Helm's `downloader.Manager` only when `--build-dependencies` is passed; otherwise it fails fast with an actionable diagnostic.
+
+---
+
+### 4.2 Stage 2 — Parameter & Schema Discovery (`Analyzer`)
+
+Before rendering, `Analyzer` builds a typed parameter model for each requested feature (or suggests candidate features during `kiln import inspect`):
+
+1. **JSON Schema extraction (`values.schema.json`):** Extracts types (`string`, `integer`, `boolean`, `array`), `enum` constraints, `pattern`/`format` rules and `required` properties.
+2. **`values.yaml` & `helm-docs` comment parsing:** Parses default values and `# --` / `# @param` comments into parameter `description` and `default` metadata.
+3. **Template AST & `required` guard probing:**
+   - Scans Go `text/template/parse` trees (`chrt.Templates`) for `.Values.<prefix>.*` field accesses, `required` calls and `sha256sum` ConfigMap/Secret rollout idioms.
+   - Probes `engine.Render` with empty values on candidate required paths when `enabled=true`: if Helm's `{{ required "ingress.host is required!" .Values.ingress.host }}` fires, `Analyzer` automatically marks `host` as **required** in the generated `FeatureDefinition` OpenAPI schema and preserves the upstream validation message!
+
+---
+
+### 4.3 Stage 3 — Client-Only Sentinel-Instrumented Rendering (`Renderer`)
+
+`Renderer` drives `helm.sh/helm/v3/pkg/engine` directly in memory with zero cluster access:
+
+1. **Pinned `chartutil.Capabilities`:**
+   - `KubeVersion` is explicitly pinned (e.g., `v1.32.0`, persisted in `import-lock.yaml`)—never read from the ambient `~/.kube/config`.
+   - `APIVersions` combines core Kubernetes APIs with feature-declared APIs (e.g., `monitoring.coreos.com/v1/ServiceMonitor`, `gateway.networking.k8s.io/v1`).
+2. **Strict Client-Only `engine.Engine`:**
+   - Instantiates `engine.Engine{Strict: opts.Strict}` without a `rest.Config`, guaranteeing `lookup` always returns empty rather than leaking live cluster state.
+3. **Double-Render Non-Determinism Check:**
+   - Renders the base chart **twice back-to-back** (`pass1` vs `pass2`).
+   - Any difference flags non-deterministic template functions (`randAlphaNum`, `uuidv4`, `now`, `genSelfSignedCert`) with exact `Kind/Name` and field path diagnostics (`--on-nondeterministic=[warn|error|ignore]`, default `warn`).
+4. **Recursive CRD Collection:**
+   - Walks `chrt.CRDObjects()` across the root chart and enabled subcharts (after `chartutil.ProcessDependencies`) and merges them with any `CustomResourceDefinition`s emitted from `templates/`.
+5. **Sentinel Value Injection for Feature Renders:**
+   - For each feature $f$ and its discovered parameters $P_f = \{p_1, \dots, p_k\}$, `Renderer` executes renders with **unique, syntax-valid sentinel values** so every downstream KRM field influenced by $p_i$ can be traced unambiguously:
+
+   | Parameter Type | Sentinel Strategy | Why |
+   |---|---|---|
+   | `string` (general) | `"__kiln_param_<feature>_<param>__"` | Unambiguous exact or substring match |
+   | `string` (DNS / hostname / URI) | `"kiln-param-<feature>-<param>.kiln.invalid"` | Passes chart regex / URL / `tpl` validations during render |
+   | `integer` / `number` | Dual micro-renders with `31801` and `31802` | Distinguishes true parameter flow from coincidental literal constants (like port `80` or `1` replica) |
+   | `quantity` (K8s resource/storage) | `"98765Mi"` | Valid Kubernetes `resource.Quantity` string |
+   | `boolean` (nested sub-toggle) | Render both `false` and `true` | Isolates sub-blocks like `tls.enabled` into conditional `when:` patches |
+   | `enum` (`ClusterIP \| LoadBalancer`) | Render each enum value | Captures exact per-variant `switch` patches |
+   | `array` (e.g., `hosts`, `extraEnv`) | Render 1-element and 2-element sentinel lists | Identifies repeatable list-item structural templates |
+
+---
+
+### 4.4 Stage 4 — AST Differ & KRM Function Generator (`Generator`)
+
+Let $R_{\text{base}}$ be the normalized `kyaml` `RNode` map for base values $V_{\text{base}}$, keyed by KRM identity $k = (\text{Group}, \text{Kind}, \text{Namespace}, \text{Name})$, and let $R_f$ be the sentinel-instrumented render for feature $f$.
+
+`Generator` compares $R_{\text{base}}$ and $R_f$ to emit `functions/feature-<f>.yaml` (`kind: FeatureDefinition`) and `config/<f>.yaml` (`kind: ApplyFeature`):
+
+#### 1. Added Resources ($k \in R_f \setminus R_{\text{base}}$) -> Parameterized Resource Templates
+- Resources that appear only when feature $f$ is enabled (e.g., `Ingress/grafana`, `ServiceMonitor/cert-manager`, `PersistentVolumeClaim/data`) become entries under `spec.resources[]` in `FeatureDefinition`.
+- Every sentinel occurrence inside the `RNode` tree is converted into a typed parameter expression (`${params.host}`, `${params.size}`), and `metadata.annotations["kiln.dev/feature"] = "<f>"` is attached so `apply-feature` can idempotently update or prune the resource when `enabled` changes.
+
+#### 2. Mutated Base Resources ($k \in R_{\text{base}} \cap R_f,\; R_f[k] \neq R_{\text{base}}[k]$) -> Reversible Field Mutations
+- `Generator` computes the field-level AST diff between $R_{\text{base}}[k]$ and $R_f[k]$:
+  - **Scalar replacement:** `spec.replicas: 31801` (and `31802` on probe 2) -> `op: set`, `path: spec.replicas`, `value: "${params.replicas}"`, `defaultValue: <base>`.
+  - **Substring interpolation:** `data.GF_SERVER_ROOT_URL: "https://kiln-param-ingress-host.kiln.invalid/login"` -> `op: set`, `path: data.GF_SERVER_ROOT_URL`, `value: "https://${params.host}/login"`, `defaultValue: "http://localhost:3000/login"`.
+  - **List append / structural merge:** Container args (`--enable-gateway-api`), container ports (`9402/tcp`) or `volumes`/`volumeMounts` added when `persistence` is enabled -> `op: merge` / `op: listAppend` keyed by strategic merge key (`name`, `containerPort` or arg prefix), recording removal selectors so disabling the feature cleanly reverts the base resource.
+
+#### 3. Default-Enabled Subcomponents ($k \in R_{\text{base}} \setminus R_f$)
+- When a chart enables a subcomponent by default (e.g., `alertmanager.enabled: true` in `kube-prometheus-stack`), `Generator` moves those resources into `functions/feature-alertmanager.yaml` and sets `enabled: true` in `config/alertmanager.yaml`—allowing users to disable it cleanly via `kiln feature disable`.
+
+#### 4. Pod Rollout Checksum Replacement
+- Many Helm charts annotate `Deployment`/`StatefulSet` pod templates with:
+  ```yaml
+  checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+  ```
+- Static Helm output would leave a stale hash if a KRM function mutates `ConfigMap/grafana`!
+- When `Normalizer` detects `checksum/*` pod annotations matching a package `ConfigMap` or `Secret`, it replaces the static hash annotation with a reference tracked by `ghcr.io/magraef/kiln-fn/pod-checksum:v0.1.0` and appends `pod-checksum` as the final mutator in `Kptfile`.
+
+---
+
+### 4.5 Stage 5 — KRM Normalization & Helm Hook Translation (`Normalizer`)
+
+Every `RNode` passes through deterministic sanitization:
+
+1. **Multi-doc splitting & empty-node pruning:** Splits `---` streams, discards blank/comment-only YAML outputs and drops `NOTES.txt`.
+2. **Helm metadata cleanup:**
+   - Strips `app.kubernetes.io/managed-by: Helm`, `heritage: Helm` and `helm.sh/chart` labels so cluster tools never confuse Kiln SSA objects with Helm releases (and minor version bumps don't touch every unchanged resource's labels).
+   - Retains semantic labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `app.kubernetes.io/component`).
+3. **Helm Hook Mapping:**
+
+   | Helm Hook Annotation | Default Importer Action | Rationale |
+   |---|---|---|
+   | `test`, `test-success`, `test-failure` | **Drop** (or extract to `feature-tests` with `enabled: false` via `--include-tests`) | Test pods must not run on every GitOps reconciliation |
+   | `crd-install` | Strip hook annotation; write to `resources/crds/` (Wave `-10`) | Handled natively by Kiln's CRD-first SSA wave |
+   | `pre-install`, `pre-upgrade` | Map to `kiln.dev/apply-wave: "-5"`, strip `helm.sh/hook*` | Runs and becomes healthy before Wave `0` workloads |
+   | `post-install`, `post-upgrade` | Map to `kiln.dev/apply-wave: "5"`, strip `helm.sh/hook*` | Runs after Wave `0` workloads become healthy |
+   | `pre-delete`, `post-delete` | **Warn & skip** | Pruning is declarative via inventory + Kubernetes GC |
+   | `before-hook-creation` (`Job`) | Add `kiln.dev/replace-immutable: "true"` | Allows SSA engine to recreate immutable `Job` specs on revision changes |
+
+4. **Canonical KRM formatting:** Orders top-level keys (`apiVersion`, `kind`, `metadata`, `spec`, `data`) consistently via `kyaml`.
+
+---
+
+### 4.6 Stage 6 & 7 — KRM-Identity File Layout & Package Output (`Writer`)
+
+To prevent noisy delete+add Git diffs when upstream charts rename files inside `templates/`, filenames in `resources/` are derived deterministically from **KRM identity**:
+
+- **CRDs:** `resources/crds/<metadata.name>.yaml`
+- **Cluster-scoped resources:** `resources/<kind-lower>-<metadata.name>.yaml`
+- **Namespaced resources:** `resources/<kind-lower>-<metadata.name>.yaml` (or `resources/<namespace>/<kind-lower>-<metadata.name>.yaml` when a chart spans multiple namespaces)
+
+#### Complete Generated Package Example
+
+```text
+packages/grafana/
+├── Kptfile                           # Standard kpt.dev/v1 pipeline orchestrator
+├── import-lock.yaml                  # KRM ImportLock (local-config: "true")
+├── resources/                        # Importer-managed baseline KRM manifests
+│   ├── namespace-monitoring.yaml
+│   ├── serviceaccount-grafana.yaml
+│   ├── configmap-grafana.yaml
+│   ├── deployment-grafana.yaml
+│   └── service-grafana.yaml
+├── config/                           # User-managed ApplyFeature functionConfigs (local-config: "true")
+│   ├── ingress.yaml
+│   └── persistence.yaml
+└── functions/                        # Importer-generated FeatureDefinitions (local-config: "true")
+    ├── feature-ingress.yaml
+    └── feature-persistence.yaml
+```
+
+---
+
+## 5. KRM Schemas: `Kptfile`, `ApplyFeature`, `FeatureDefinition` & `ImportLock`
+
+### 5.1 Generated `Kptfile`
+
+```yaml
+apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: grafana
+info:
+  description: Imported from helm chart grafana-8.8.2
+pipeline:
+  mutators:
+    - name: feature-ingress
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/ingress.yaml
+    - name: feature-persistence
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/persistence.yaml
+    - name: recompute-pod-checksums
+      image: ghcr.io/magraef/kiln-fn/pod-checksum:v0.1.0
+  validators:
+    - name: validate-features
+      image: ghcr.io/magraef/kiln-fn/validate-features:v0.1.0
+```
+
+### 5.2 User-Facing `ApplyFeature` (`config/persistence.yaml`)
+
+```yaml
+apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: persistence
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-persistence.yaml
+  enabled: false
+  params:
+    size: 10Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+```
+
+### 5.3 Generated `FeatureDefinition` (`functions/feature-persistence.yaml`)
+
+```yaml
+apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: persistence
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  schema:
+    openAPIV3Schema:
+      type: object
+      required: [size]
+      properties:
+        size:
+          type: string
+          pattern: "^[0-9]+(Mi|Gi|Ti)$"
+          default: 10Gi
+          description: PersistentVolumeClaim storage request
+        storageClassName:
+          type: string
+          default: ""
+          description: Optional Kubernetes StorageClass name
+        accessModes:
+          type: array
+          items:
+            type: string
+            enum: [ReadWriteOnce, ReadWriteMany, ReadOnlyMany]
+          default: [ReadWriteOnce]
+
+  resources:
+    - template:
+        apiVersion: v1
+        kind: PersistentVolumeClaim
+        metadata:
+          name: grafana
+          namespace: monitoring
+          annotations:
+            kiln.dev/feature: persistence
+        spec:
+          accessModes: ${params.accessModes}
+          resources:
+            requests:
+              storage: ${params.size}
+      patches:
+        - when: "size(params.storageClassName) > 0"
+          op: set
+          path: spec.storageClassName
+          value: "${params.storageClassName}"
+
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: grafana
+      op: set
+      path: spec.template.spec.volumes[name=storage]
+      value:
+        name: storage
+        persistentVolumeClaim:
+          claimName: grafana
+      defaultValue:
+        name: storage
+        emptyDir: {}
+```
+
+### 5.4 `ImportLock` (`import-lock.yaml`)
+
+`import-lock.yaml` is also a valid `local-config` KRM resource so `kpt` tools accept it natively:
+
+```yaml
+apiVersion: kiln.dev/v1alpha1
+kind: ImportLock
+metadata:
+  name: grafana
+  annotations:
+    config.kubernetes.io/local-config: "true"
+upstream:
+  type: helm
+  repo: https://grafana.github.io/helm-charts
+  chart: grafana
+  version: 8.8.2
+  digest: sha256:6b8e4f29c1a70d53e84b920f1a6d3c74e52b8901d4f6a3c8b72e1905a4d3c2f1
+renderOptions:
+  releaseName: grafana
+  namespace: monitoring
+  kubeVersion: v1.32.0
+  apiVersions: []
+  includeCRDs: true
+  hookPolicy: translate
+  baseValues: {}
+  featureSpecs:
+    ingress:
+      enableValues:
+        ingress.enabled: true
+      params:
+        host:
+          helmPath: ingress.hosts[0]
+          type: string
+          format: hostname
+          required: true
+        className:
+          helmPath: ingress.ingressClassName
+          type: string
+          default: nginx
+        tls.enabled:
+          helmPath: ingress.tls[0].enabled
+          type: boolean
+          default: false
+        tls.secretName:
+          helmPath: ingress.tls[0].secretName
+          type: string
+    persistence:
+      enableValues:
+        persistence.enabled: true
+      params:
+        size:
+          helmPath: persistence.size
+          type: quantity
+          default: 10Gi
+          required: true
+        storageClassName:
+          helmPath: persistence.storageClassName
+          type: string
+        accessModes:
+          helmPath: persistence.accessModes
+          type: array
+integrity:
+  managedTreeHash: sha256:94d1e7c3a8b205f619e4c8d7a3b102f5e6c9d8a4b71203f8e5c6d9a2b40173e5
+  managedPaths:
+    - resources/
+    - functions/feature-ingress.yaml
+    - functions/feature-persistence.yaml
+```
+
+> **Security rule:** Encrypted values files (`--values secrets/import-values.enc.yaml`) are recorded only by relative file path (`baseValuesFiles`), never serialized in plaintext into `import-lock.yaml`.
+
+---
+
+## 6. Execution Architecture: Dual In-Process + Standalone Kpt Compatibility
+
+How does Kiln keep `kilnd` ultra-lightweight (~25–50 MiB RAM, zero containers) while staying 100% compatible with upstream `kpt fn render`?
+
+1. **Shared `sigs.k8s.io/kustomize/kyaml/fn/framework` Implementation:**
+   - `internal/krmfn/applyfeature` implements the standard Kpt `framework.ResourceListProcessor` interface in pure Go.
+2. **In-Process Fast Path (`kiln` & `kilnd`):**
+   - `internal/krmfn/registry` maps `ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0` (as well as `pod-checksum`, `validate-features`, `set-namespace`, `set-labels`, `apply-replacements`, `search-replace`) directly to the compiled-in Go `ResourceListProcessor`.
+   - Executing a `Kptfile` pipeline inside `kilnd` is a pure in-memory Go function call over `[]*yaml.RNode`—zero container pulls, zero DinD sidecars, zero YAML re-serialization between pipeline stages.
+3. **Standalone Kpt CLI Parity (`cmd/kiln-fn/*` & `kiln fn pack`):**
+   - Thin `main.go` wrappers under `cmd/kiln-fn/*` wrap the exact same `internal/krmfn/*` packages with `framework/command.Build(...)`, compiling into tiny ~6 MiB static binaries published as `FROM scratch` OCI images for users running `kpt fn render`.
+   - Optionally, `kiln fn pack ./packages/grafana --feature ingress --image registry.example.com/krm-fns/grafana-ingress:v1` embeds `feature-ingress.yaml` directly into a standalone, self-contained KRM function image or `.wasm` module for organization-wide Kpt function catalogs.
+
+---
+
+## 7. Safe Upstream Upgrades (`kiln import update`)
+
+```bash
+kiln import update ./packages/grafana --version 8.9.0
+```
+
+### Ownership & Merge Rules
+
+| Path | Owner | Behavior on `kiln import update` |
+|---|---|---|
+| `resources/**` | Importer | Verified against `managedTreeHash`, wiped and cleanly regenerated |
+| `functions/feature-*.yaml` (in `managedPaths`) | Importer | Verified against `managedTreeHash` and regenerated via Sentinel Renderer |
+| `import-lock.yaml` | Importer | Updated with new `version`, `digest` and `managedTreeHash` |
+| `config/*.yaml` (`ApplyFeature`) | **User** | **Never overwritten**—user `enabled` flags and `params` stay intact |
+| `Kptfile` | **Merged AST** | Importer-managed feature mutator entries are kept in sync; user-added Kpt mutators/validators and ordering are preserved |
+| Custom `functions/**`, `secrets/**` | **User** | **Never touched** |
+
+### Upgrade Safety Checks
+
+1. **Tamper check (`managedTreeHash`):** Refuses to overwrite manual edits in `resources/` or `functions/feature-*.yaml` unless `--force` is specified.
+2. **Full `Kptfile` Pipeline Post-Update Verification:** Immediately runs the updated `Kptfile` pipeline in memory against the user's existing `config/*.yaml` files:
+   - If chart `8.9.0` added a new required parameter on an enabled feature or renamed a target resource referenced by a user's custom Kpt mutator, `kiln import update` surfaces structured KRM `Result` diagnostics right away.
+
+---
+
+## 8. CLI UX
+
+### 1. Discover candidate features & parameters (`kiln import inspect`)
+
+```bash
+kiln import inspect helm \
+  --repo https://grafana.github.io/helm-charts \
+  --chart grafana \
+  --version 8.8.2
+```
+
+Outputs detected CRDs, hooks, non-deterministic templates (if any) and candidate feature groups (`ingress`, `persistence`, `serviceMonitor`, `sidecar.dashboards`) with their discovered parameter names, types and defaults.
+
+### 2. Import chart & generate KRM functions (`kiln import helm`)
+
+```bash
+kiln import helm \
+  --repo https://grafana.github.io/helm-charts \
+  --chart grafana \
+  --version 8.8.2 \
+  --namespace monitoring \
+  --extract-feature ingress:ingress.enabled=true \
+  --extract-feature persistence:persistence.enabled=true \
+  --output ./packages/grafana
+```
+
+### 3. Configure features via CLI (or edit `config/*.yaml` directly)
+
+```bash
+# Inspect generated KRM feature schemas & required parameters
+kiln feature inspect ./packages/grafana ingress
+
+# Enable feature (validates required parameters immediately against FeatureDefinition)
+kiln feature enable ./packages/grafana ingress \
+  --param host=grafana.homelab.example.com \
+  --param tls.enabled=true \
+  --param tls.secretName=grafana-tls
+```
+
+---
+
+## 9. Go Package Layout (`internal/importer/helm` & `internal/krmfn`)
+
+```text
+internal/
+├── importer/
+│   ├── importer.go            # Common Adapter interface (CLI-only)
+│   └── helm/
+│       ├── adapter.go         # Orchestrates Fetch -> Analyze -> Render -> Generate -> Write
+│       ├── fetcher.go         # HTTP repo + OCI puller + SHA-256 digest verifier
+│       ├── analyzer.go        # values.schema.json, @param comments & Go template AST scanner
+│       ├── sentinels.go       # Typed sentinel generator & dual-probe numeric tracer
+│       ├── renderer.go        # Client-only Helm engine.Engine, CRD collector & determinism check
+│       ├── generator.go       # AST differ -> FeatureDefinition + ApplyFeature KRM emitter
+│       ├── normalizer.go      # kyaml RNode sanitizer, hook wave mapper & checksum detector
+│       ├── lockfile.go        # ImportLock (local-config) serializer & managedTreeHash guard
+│       └── writer.go          # KRM-identity file naming & Kptfile pipeline merger
+└── krmfn/
+    ├── registry/              # Maps OCI function URIs -> in-process Go / WASM processors
+    ├── applyfeature/          # kyaml/fn/framework processor for ApplyFeature + FeatureDefinition
+    ├── checksum/              # Recomputes pod template ConfigMap/Secret hash annotations
+    └── catalog/               # Native Go set-namespace, set-labels, apply-replacements, search-replace
+```
+
+### Enforcing Zero Controller Bloat
+
+- `helm.sh/helm/v3` is imported **exclusively** inside `internal/importer/helm`.
+- `cmd/kilnd` imports `internal/pipeline` and `internal/krmfn`, **never** `internal/importer`.
+- `cmd/kilnd/deps_test.go` asserts via `go list -deps ./cmd/kilnd` that neither `helm.sh/helm` nor `internal/importer` is linked into the controller binary.
+
+---
+
+## 10. Edge Cases & Mitigations
+
+| Edge Case | Impact if Ignored | Mitigation |
+|---|---|---|
+| **Complex Go template expressions (`tpl`, custom math/loops)** | Sentinel cannot represent arbitrary Turing-complete Go template code | `Analyzer` detects untranslatable expressions on a parameter path and emits a clear import warning, allowing the user to bake that value into `baseValues` or write a CEL expression in `FeatureDefinition` |
+| **Coincidental constant collision (e.g., port `80` or `1`)** | Literal `1` in `revisionHistoryLimit: 1` misattributed to `replicas: 1` | Dual-probe numeric sentinels (`31801` vs `31802`): a field is bound to `${params.x}` **only** if it equals `31801` in probe A *and* `31802` in probe B |
+| **Pod rollout `checksum/config` annotations** | Mutating a `ConfigMap` via KRM function fails to trigger pod rollout | `Normalizer` converts static Helm `sha256sum` annotations to dynamic tracking via `kiln-fn/pod-checksum` in `Kptfile` |
+| **Helm `lookup` in templates** | Cluster-dependent output breaks hermetic Kpt guarantees | Stubbed empty in client-only `engine.Engine`; `Analyzer` flags every template invoking `lookup` |
+| **`randAlphaNum` / `genSelfSignedCert`** | Secret rotation churn on every `import update` | Caught by double-render check with recommendation to use SOPS `Secret` or `cert-manager` `Certificate` |
+| **Pairwise feature conflicts on same KRM path** | Enabling two features overwrites the same container arg list | `Generator` performs a combined all-features validation render and uses strategic keyed list merges (`listAppend`) rather than whole-slice replacement |
+
+---
+
+## 11. Testing Strategy
+
+1. **Sentinel & Generator unit tests (`generator_test.go`, `sentinels_test.go`):**
+   - Verify exact scalar binding, URL substring interpolation, dual-probe integer disambiguation, `required` guard discovery, nested boolean sub-toggles (`tls.enabled`) and reversible `true -> false -> true` toggling.
+2. **Upstream `kpt fn render` parity tests:**
+   - Run every generated package fixture through both `kiln render` (in-memory Go registry) and the upstream `kpt fn render` CLI (using `cmd/kiln-fn/*` container images) and assert byte-for-byte identical KRM output.
+3. **Real-world chart golden tests (`testdata/charts/`):**
+   - `cert-manager` (CRDs + hooks + `prometheus` & `gateway-api` features).
+   - `grafana` (`ingress` with required `host` + `tls` sub-toggle, `persistence` PVC/Deployment volume swap, and `ConfigMap` rollout checksums).
+   - Multi-version `kiln import update` test verifying `config/*.yaml` parameters and custom `Kptfile` mutators survive chart version upgrades untouched.
+4. **Controller dependency guard (`cmd/kilnd/deps_test.go`):**
+   - Fail CI if `helm.sh/helm/v3` or `internal/importer` ever enters `cmd/kilnd`'s transitive dependency tree.
