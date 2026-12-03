@@ -144,13 +144,14 @@ type ChartSource struct {
 
 // FeatureInput describes a feature requested for extraction into a KRM FeatureDefinition.
 type FeatureInput struct {
-	Name          string
-	Description   string
-	DefaultEnable *bool
-	APIVersions   []string
-	EnableValues  map[string]any
-	DisableValues map[string]any
-	Params        map[string]ParamInput
+	Name             string
+	Description      string
+	DefaultEnable    *bool
+	APIVersions      []string
+	EnableValues     map[string]any
+	DisableValues    map[string]any
+	Params           map[string]ParamInput
+	IsAutoDiscovered bool
 }
 
 // ParamInput allows callers to explicitly declare or override a feature parameter binding.
@@ -180,6 +181,7 @@ type Spec struct {
 	BaseValues           map[string]any
 	ValuesFiles          []string
 	Features             map[string]FeatureInput
+	AutoExtractFeatures  bool
 	IsStrict             bool
 	KeepOriginAnnotation bool
 }

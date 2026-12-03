@@ -85,7 +85,7 @@ spec:
 		t.Errorf("expected candidate feature `metrics` in inspect json output, got:\n%s", inspectOut.String())
 	}
 
-	// 2. Run `kiln import helm`
+	// 2. Run `kiln import helm` WITHOUT `--extract-feature` and verify automatic feature extraction
 	pkgOutDir := filepath.Join(t.TempDir(), "sample-app")
 	var impOut, impErr bytes.Buffer
 	impCmd := cli.NewRootCommand(cli.WithOutput(&impOut, &impErr))
@@ -94,7 +94,6 @@ spec:
 		"--chart", chartDir,
 		"--namespace", "apps",
 		"--set", "replicaCount=3",
-		"--extract-feature", "metrics:metrics.enabled=true",
 		"--output", pkgOutDir,
 	})
 	if err := impCmd.Execute(); err != nil {
@@ -102,6 +101,9 @@ spec:
 	}
 	if !strings.Contains(impOut.String(), `Imported Kpt package "sample-app"`) {
 		t.Errorf("unexpected CLI output:\n%s", impOut.String())
+	}
+	if !strings.Contains(impOut.String(), "1 features") || !strings.Contains(impOut.String(), "Features: metrics") {
+		t.Errorf("expected automatic extraction of `metrics` feature in CLI output, got:\n%s", impOut.String())
 	}
 
 	// 3. Run `kiln import update`

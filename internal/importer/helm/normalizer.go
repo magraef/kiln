@@ -291,6 +291,12 @@ func isOnlyDeleteHook(events []string) bool {
 }
 
 func cleanNodeMetadata(node *yaml.RNode, opts NormalizeOptions) {
+	if strings.TrimSpace(node.GetNamespace()) == "" {
+		if metaNode, err := node.Pipe(yaml.Lookup("metadata")); err == nil && metaNode != nil {
+			_ = metaNode.PipeE(yaml.Clear("namespace"))
+		}
+	}
+
 	labels := node.GetLabels()
 	if len(labels) > 0 {
 		if strings.EqualFold(labels[managedByLabel], "helm") {

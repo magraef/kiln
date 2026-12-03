@@ -101,6 +101,57 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		return nil, err
 	}
 
+	effectiveValues := MergeMaps(loaded.Chart.Values, mergedBaseVals)
+	candidates := DiscoverCandidateFeaturesWithValues(loaded.Chart, effectiveValues, loaded.RawValuesYAML)
+	candByName := make(map[string]CandidateFeature, len(candidates))
+	for _, cand := range candidates {
+		candByName[cand.Name] = cand
+	}
+
+	featureInputs := make(map[string]FeatureInput, len(spec.Features)+len(candidates))
+	autoDiscovered := map[string]bool{}
+	for name, fi := range spec.Features {
+		if len(fi.EnableValues) == 0 {
+			if cand, ok := candByName[name]; ok {
+				defEnabled := cand.DefaultEnabled
+				fi.EnableValues = map[string]any{cand.ToggleHelmPath: true}
+				if fi.DefaultEnable == nil {
+					fi.DefaultEnable = &defEnabled
+				}
+				if fi.Description == "" {
+					fi.Description = cand.Description
+				}
+			}
+		}
+		featureInputs[name] = fi
+		if fi.IsAutoDiscovered {
+			autoDiscovered[name] = true
+		}
+	}
+
+	if spec.AutoExtractFeatures {
+		for _, cand := range candidates {
+			if _, exists := featureInputs[cand.Name]; exists {
+				continue
+			}
+			defEnabled := cand.DefaultEnabled
+			enableVals := map[string]any{cand.ToggleHelmPath: true}
+			var disableVals map[string]any
+			if defEnabled {
+				disableVals = map[string]any{cand.ToggleHelmPath: false}
+			}
+			featureInputs[cand.Name] = FeatureInput{
+				Name:             cand.Name,
+				Description:      cand.Description,
+				DefaultEnable:    &defEnabled,
+				EnableValues:     enableVals,
+				DisableValues:    disableVals,
+				IsAutoDiscovered: true,
+			}
+			autoDiscovered[cand.Name] = true
+		}
+	}
+
 	baseReq := RenderRequest{
 		ReleaseName: releaseName,
 		Namespace:   strings.TrimSpace(spec.Namespace),
@@ -111,7 +162,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		IsStrict:    spec.IsStrict,
 	}
 
-	resolvedFeatures, err := ResolveFeatureSpecs(loaded.Chart, loaded.RawValuesYAML, baseReq, spec.Features)
+	resolvedFeatures, err := ResolveFeatureSpecs(loaded.Chart, loaded.RawValuesYAML, baseReq, featureInputs)
 	if err != nil {
 		return nil, err
 	}
@@ -136,20 +187,19 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		existingKptfile = kf
 	}
 
-	return a.executePipeline(
-		loaded,
-		spec.OutputDir,
-		pkgName,
-		mergedBaseVals,
-		renderOpts,
-		hookPolicy,
-		nonDetPolicy,
-		spec.KeepOriginAnnotation,
-		spec.IsStrict,
-		existingKptfile,
-		nil,
-		false,
-	)
+	return a.executePipeline(pipelineRunInput{
+		loaded:               loaded,
+		outputDir:            spec.OutputDir,
+		pkgName:              pkgName,
+		mergedBaseVals:       mergedBaseVals,
+		renderOpts:           renderOpts,
+		autoDiscovered:       autoDiscovered,
+		hookPolicy:           hookPolicy,
+		nonDetPolicy:         nonDetPolicy,
+		keepOriginAnnotation: spec.KeepOriginAnnotation,
+		isStrict:             spec.IsStrict,
+		existingKptfile:      existingKptfile,
+	})
 }
 
 // Update replays the ImportLock inside spec.PackageDir against a new (or re-verified) upstream version,
@@ -217,63 +267,67 @@ func (a *Adapter) Update(ctx context.Context, spec UpdateSpec) (*importer.Result
 
 	pkgName := firstNonEmpty(lock.Metadata.Name, filepath.Base(filepath.Clean(pkgDir)))
 
-	// Re-probe any newly added parameters or required guards in the updated chart while preserving existing bindings.
+	// Re-probe any newly added required guards in the updated chart while preserving existing bindings.
 	updatedRenderOpts := lock.RenderOptions
 	if len(updatedRenderOpts.FeatureSpecs) > 0 {
-		baseReq := RenderRequest{
-			ReleaseName: updatedRenderOpts.ReleaseName,
-			Namespace:   updatedRenderOpts.Namespace,
-			KubeVersion: firstNonEmpty(updatedRenderOpts.KubeVersion, a.defaultKubeVer()),
-			APIVersions: updatedRenderOpts.APIVersions,
-			Values:      mergedBaseVals,
-			IncludeCRDs: updatedRenderOpts.IncludeCRDs,
-		}
-		refreshed := make(map[string]kilnv1alpha1.FeatureSpec, len(updatedRenderOpts.FeatureSpecs))
-		for fname, fspec := range updatedRenderOpts.FeatureSpecs {
-			paramsCopy := make(map[string]kilnv1alpha1.ParamSpec, len(fspec.Params))
-			for pk, pv := range fspec.Params {
-				paramsCopy[pk] = pv
+		hazards := ScanTemplates(loaded.Chart)
+		if hazards.HasRequiredGuard {
+			baseReq := RenderRequest{
+				ReleaseName: updatedRenderOpts.ReleaseName,
+				Namespace:   updatedRenderOpts.Namespace,
+				KubeVersion: firstNonEmpty(updatedRenderOpts.KubeVersion, a.defaultKubeVer()),
+				APIVersions: updatedRenderOpts.APIVersions,
+				Values:      mergedBaseVals,
+				IncludeCRDs: updatedRenderOpts.IncludeCRDs,
 			}
-			probeRequiredGuards(loaded.Chart, baseReq, fspec.EnableValues, fspec.APIVersions, paramsCopy)
-			fspec.Params = paramsCopy
-			refreshed[fname] = fspec
+			refreshed := make(map[string]kilnv1alpha1.FeatureSpec, len(updatedRenderOpts.FeatureSpecs))
+			for fname, fspec := range updatedRenderOpts.FeatureSpecs {
+				paramsCopy := make(map[string]kilnv1alpha1.ParamSpec, len(fspec.Params))
+				for pk, pv := range fspec.Params {
+					paramsCopy[pk] = pv
+				}
+				probeRequiredGuards(loaded.Chart, baseReq, fspec.EnableValues, fspec.APIVersions, paramsCopy)
+				fspec.Params = paramsCopy
+				refreshed[fname] = fspec
+			}
+			updatedRenderOpts.FeatureSpecs = refreshed
 		}
-		updatedRenderOpts.FeatureSpecs = refreshed
 	}
 
-	return a.executePipeline(
-		loaded,
-		pkgDir,
-		pkgName,
-		mergedBaseVals,
-		updatedRenderOpts,
-		hookPolicy,
-		nonDetPolicy,
-		false,
-		false,
-		existingKptfile,
-		lock.Integrity.ManagedPaths,
-		spec.IsDryRun,
-	)
+	return a.executePipeline(pipelineRunInput{
+		loaded:               loaded,
+		outputDir:            pkgDir,
+		pkgName:              pkgName,
+		mergedBaseVals:       mergedBaseVals,
+		renderOpts:           updatedRenderOpts,
+		hookPolicy:           hookPolicy,
+		nonDetPolicy:         nonDetPolicy,
+		existingKptfile:      existingKptfile,
+		previousManagedPaths: lock.Integrity.ManagedPaths,
+		isDryRun:             spec.IsDryRun,
+	})
 }
 
-func (a *Adapter) executePipeline(
-	loaded *LoadedChart,
-	outputDir string,
-	pkgName string,
-	mergedBaseVals map[string]any,
-	renderOpts kilnv1alpha1.RenderOptions,
-	hookPolicy HookPolicy,
-	nonDetPolicy NonDetPolicy,
-	keepOriginAnno bool,
-	isStrict bool,
-	existingKptfile *pkgmodel.Kptfile,
-	previousManagedPaths []string,
-	isDryRun bool,
-) (*importer.Result, error) {
+type pipelineRunInput struct {
+	loaded               *LoadedChart
+	outputDir            string
+	pkgName              string
+	mergedBaseVals       map[string]any
+	renderOpts           kilnv1alpha1.RenderOptions
+	autoDiscovered       map[string]bool
+	hookPolicy           HookPolicy
+	nonDetPolicy         NonDetPolicy
+	keepOriginAnnotation bool
+	isStrict             bool
+	existingKptfile      *pkgmodel.Kptfile
+	previousManagedPaths []string
+	isDryRun             bool
+}
+
+func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error) {
 	var diagnostics []importer.Diagnostic
 
-	hazards := ScanTemplates(loaded.Chart)
+	hazards := ScanTemplates(in.loaded.Chart)
 	for _, tmpl := range hazards.LookupTemplates {
 		diagnostics = append(diagnostics, importer.Diagnostic{
 			Severity: importer.SeverityWarning,
@@ -286,28 +340,28 @@ func (a *Adapter) executePipeline(
 	}
 
 	baseReq := RenderRequest{
-		ReleaseName: renderOpts.ReleaseName,
-		Namespace:   renderOpts.Namespace,
-		KubeVersion: renderOpts.KubeVersion,
-		APIVersions: renderOpts.APIVersions,
-		Values:      mergedBaseVals,
-		IncludeCRDs: renderOpts.IncludeCRDs,
-		IsStrict:    isStrict,
+		ReleaseName: in.renderOpts.ReleaseName,
+		Namespace:   in.renderOpts.Namespace,
+		KubeVersion: in.renderOpts.KubeVersion,
+		APIVersions: in.renderOpts.APIVersions,
+		Values:      in.mergedBaseVals,
+		IncludeCRDs: in.renderOpts.IncludeCRDs,
+		IsStrict:    in.isStrict,
 	}
 
-	rawBase, nonDetDiags, err := CheckDeterminism(loaded.Chart, baseReq, nonDetPolicy)
+	rawBase, nonDetDiags, err := CheckDeterminism(in.loaded.Chart, baseReq, in.nonDetPolicy)
 	if err != nil {
 		return nil, err
 	}
 	diagnostics = append(diagnostics, nonDetDiags...)
 
 	normOpts := NormalizeOptions{
-		Namespace:            renderOpts.Namespace,
-		CreateNamespace:      renderOpts.CreateNamespace,
-		IncludeTests:         renderOpts.IncludeTests,
-		HookPolicy:           hookPolicy,
-		KeepOriginAnnotation: keepOriginAnno,
-		ChartOrigin:          fmt.Sprintf("%s-%s", loaded.Chart.Name(), loaded.ResolvedVersion),
+		Namespace:            in.renderOpts.Namespace,
+		CreateNamespace:      in.renderOpts.CreateNamespace,
+		IncludeTests:         in.renderOpts.IncludeTests,
+		HookPolicy:           in.hookPolicy,
+		KeepOriginAnnotation: in.keepOriginAnnotation,
+		ChartOrigin:          fmt.Sprintf("%s-%s", in.loaded.Chart.Name(), in.loaded.ResolvedVersion),
 	}
 
 	baseNorm, err := NormalizeRender(rawBase, normOpts)
@@ -316,33 +370,37 @@ func (a *Adapter) executePipeline(
 	}
 	diagnostics = append(diagnostics, baseNorm.Diagnostics...)
 
-	genRes, err := GenerateFeatures(
-		loaded.Chart,
-		baseReq,
-		normOpts,
-		baseNorm,
-		renderOpts.FeatureSpecs,
-	)
+	genRes, err := GenerateFeatures(GenerateInput{
+		Chart:          in.loaded.Chart,
+		BaseRequest:    baseReq,
+		NormalizeOpts:  normOpts,
+		BaseSet:        baseNorm,
+		FeatureSpecs:   in.renderOpts.FeatureSpecs,
+		AutoDiscovered: in.autoDiscovered,
+	})
 	if err != nil {
 		return nil, err
 	}
 	diagnostics = append(diagnostics, genRes.Diagnostics...)
 
+	effectiveRenderOpts := in.renderOpts
+	effectiveRenderOpts.FeatureSpecs = genRes.ActiveFeatureSpecs
+
 	plan, err := BuildPackagePlan(PlanInput{
-		OutputDir:       outputDir,
-		PackageName:     pkgName,
-		Loaded:          loaded,
-		RenderOpts:      renderOpts,
+		OutputDir:       in.outputDir,
+		PackageName:     in.pkgName,
+		Loaded:          in.loaded,
+		RenderOpts:      effectiveRenderOpts,
 		GenResult:       genRes,
-		ExistingKptfile: existingKptfile,
+		ExistingKptfile: in.existingKptfile,
 	})
 	if err != nil {
 		return nil, err
 	}
 	diagnostics = append(diagnostics, plan.Diagnostics...)
 
-	if !isDryRun {
-		if err := WritePackagePlan(outputDir, plan, previousManagedPaths); err != nil {
+	if !in.isDryRun {
+		if err := WritePackagePlan(in.outputDir, plan, in.previousManagedPaths); err != nil {
 			return nil, err
 		}
 	}
@@ -358,17 +416,17 @@ func (a *Adapter) executePipeline(
 	}
 
 	return &importer.Result{
-		PackageDir:         outputDir,
-		PackageName:        pkgName,
-		ChartName:          loaded.Chart.Name(),
-		ChartVersion:       loaded.ResolvedVersion,
-		Digest:             loaded.Digest,
+		PackageDir:         in.outputDir,
+		PackageName:        in.pkgName,
+		ChartName:          in.loaded.Chart.Name(),
+		ChartVersion:       in.loaded.ResolvedVersion,
+		Digest:             in.loaded.Digest,
 		ResourceCount:      len(genRes.BaseResources),
 		FeatureNames:       featNames,
 		HasChecksumMutator: genRes.HasChecksumTargets,
 		ManagedPaths:       plan.ImportLock.Integrity.ManagedPaths,
 		ManagedTreeHash:    plan.ImportLock.Integrity.ManagedTreeHash,
-		IsDryRun:           isDryRun,
+		IsDryRun:           in.isDryRun,
 		Diagnostics:        diagnostics,
 	}, nil
 }

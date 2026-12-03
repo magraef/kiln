@@ -14,14 +14,56 @@ import (
 var (
 	lookupCallPattern   = regexp.MustCompile(`\blookup\s+["']`)
 	checksumCallPattern = regexp.MustCompile(`\b(sha256sum|sha1sum)\b`)
+	apiVersionsHasRegex = regexp.MustCompile(`\.Capabilities\.APIVersions\.Has\s+["']([^"']+)["']`)
+	requiredGuardRegex  = regexp.MustCompile(`\b(required|fail)\b`)
 	helmDocsParamRegex  = regexp.MustCompile(`^#\s*@param\s+([A-Za-z0-9_.\[\]-]+)\s*(.*)$`)
 	quantityValueRegex  = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T)?$`)
 )
 
+// freeformK8sMapKeys lists Kubernetes pod/resource boilerplate maps that should not be flattened
+// into scalar ApplyFeature parameters or treated as standalone feature groups.
+var freeformK8sMapKeys = map[string]bool{
+	"annotations":               true,
+	"podAnnotations":            true,
+	"serviceAnnotations":        true,
+	"labels":                    true,
+	"podLabels":                 true,
+	"serviceLabels":             true,
+	"extraLabels":               true,
+	"commonLabels":              true,
+	"nodeSelector":              true,
+	"tolerations":               true,
+	"affinity":                  true,
+	"topologySpreadConstraints": true,
+	"resources":                 true,
+	"securityContext":           true,
+	"containerSecurityContext":  true,
+	"podSecurityContext":        true,
+	"livenessProbe":             true,
+	"readinessProbe":            true,
+	"startupProbe":              true,
+	"customLivenessProbe":       true,
+	"customReadinessProbe":      true,
+	"customStartupProbe":        true,
+	"extraEnv":                  true,
+	"env":                       true,
+	"extraVolumes":              true,
+	"volumes":                   true,
+	"extraVolumeMounts":         true,
+	"volumeMounts":              true,
+	"initContainers":            true,
+	"extraContainers":           true,
+	"sidecars":                  true,
+	"lifecycle":                 true,
+	"imagePullSecrets":          true,
+}
+
 // TemplateHazards summarizes static template findings across a chart and its subcharts.
 type TemplateHazards struct {
-	LookupTemplates  []string
-	HasChecksumIdiom bool
+	LookupTemplates       []string
+	HasChecksumIdiom      bool
+	DiscoveredAPIVersions []string
+	HasRequiredGuard      bool
 }
 
 type jsonSchemaNode struct {
@@ -36,10 +78,13 @@ type jsonSchemaNode struct {
 	Items       *jsonSchemaNode           `json:"items"`
 }
 
-// ScanTemplates inspects all chart and subchart templates for `lookup` calls and `sha256sum` idioms.
+// ScanTemplates inspects all chart and subchart templates for `lookup` calls, `sha256sum` idioms,
+// `.Capabilities.APIVersions.Has` checks, and `required`/`fail` guards.
 func ScanTemplates(chrt *chart.Chart) TemplateHazards {
 	lookupSet := map[string]bool{}
+	apiVerSet := map[string]bool{}
 	var hasChecksum bool
+	var hasRequiredGuard bool
 
 	var walk func(c *chart.Chart)
 	walk = func(c *chart.Chart) {
@@ -55,6 +100,14 @@ func ScanTemplates(chrt *chart.Chart) TemplateHazards {
 			if checksumCallPattern.MatchString(text) && strings.Contains(text, "checksum/") {
 				hasChecksum = true
 			}
+			if requiredGuardRegex.MatchString(text) {
+				hasRequiredGuard = true
+			}
+			for _, match := range apiVersionsHasRegex.FindAllStringSubmatch(text, -1) {
+				if len(match) == 2 && strings.TrimSpace(match[1]) != "" {
+					apiVerSet[strings.TrimSpace(match[1])] = true
+				}
+			}
 		}
 		for _, sub := range c.Dependencies() {
 			walk(sub)
@@ -62,26 +115,35 @@ func ScanTemplates(chrt *chart.Chart) TemplateHazards {
 	}
 	walk(chrt)
 
-	lookups := make([]string, 0, len(lookupSet))
-	for name := range lookupSet {
-		lookups = append(lookups, name)
-	}
-	sort.Strings(lookups)
+	lookups := sortedStringKeys(lookupSet)
+	apiVers := sortedStringKeys(apiVerSet)
 
 	return TemplateHazards{
-		LookupTemplates:  lookups,
-		HasChecksumIdiom: hasChecksum,
+		LookupTemplates:       lookups,
+		HasChecksumIdiom:      hasChecksum,
+		DiscoveredAPIVersions: apiVers,
+		HasRequiredGuard:      hasRequiredGuard,
 	}
 }
 
 // DiscoverCandidateFeatures inspects chart values, values.schema.json, and helm-docs comments
-// to discover top-level and nested boolean `.enabled` feature groups with their sibling parameters.
+// to discover top-level and nested boolean `.enabled` / `.install` feature groups with their parameters.
 func DiscoverCandidateFeatures(chrt *chart.Chart, rawValuesYAML string) []CandidateFeature {
+	return DiscoverCandidateFeaturesWithValues(chrt, chrt.Values, rawValuesYAML)
+}
+
+// DiscoverCandidateFeaturesWithValues discovers candidate boolean feature groups against an effective
+// values map (such as chart defaults merged with user base values).
+func DiscoverCandidateFeaturesWithValues(
+	chrt *chart.Chart,
+	effectiveValues map[string]any,
+	rawValuesYAML string,
+) []CandidateFeature {
 	comments := parseValuesComments(rawValuesYAML)
 	schemaRoot := parseJSONSchema(chrt.Schema)
 
-	var candidates []CandidateFeature
-	discoverFeaturesInMap(chrt.Values, "", comments, schemaRoot, &candidates)
+	candidates := []CandidateFeature{}
+	discoverFeaturesInMap(effectiveValues, "", 0, comments, schemaRoot, &candidates)
 
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].Name < candidates[j].Name
@@ -90,7 +152,7 @@ func DiscoverCandidateFeatures(chrt *chart.Chart, rawValuesYAML string) []Candid
 }
 
 // ResolveFeatureSpecs enriches caller-provided FeatureInputs using chart values, JSON schema metadata,
-// doc comments, and dynamic `required` guard probing against the Helm template engine.
+// doc comments, discovered API versions, and dynamic `required` guard probing.
 func ResolveFeatureSpecs(
 	chrt *chart.Chart,
 	rawValuesYAML string,
@@ -101,6 +163,7 @@ func ResolveFeatureSpecs(
 		return map[string]kilnv1alpha1.FeatureSpec{}, nil
 	}
 
+	hazards := ScanTemplates(chrt)
 	comments := parseValuesComments(rawValuesYAML)
 	schemaRoot := parseJSONSchema(chrt.Schema)
 	mergedDefaults := MergeMaps(chrt.Values, baseReq.Values)
@@ -114,7 +177,7 @@ func ResolveFeatureSpecs(
 
 	for _, name := range names {
 		in := inputs[name]
-		spec, err := resolveSingleFeature(chrt, mergedDefaults, comments, schemaRoot, baseReq, name, in)
+		spec, err := resolveSingleFeature(chrt, hazards, mergedDefaults, comments, schemaRoot, baseReq, name, in)
 		if err != nil {
 			return nil, fmt.Errorf("resolving feature %q: %w", name, err)
 		}
@@ -125,6 +188,7 @@ func ResolveFeatureSpecs(
 
 func resolveSingleFeature(
 	chrt *chart.Chart,
+	hazards TemplateHazards,
 	mergedDefaults map[string]any,
 	comments map[string]string,
 	schemaRoot *jsonSchemaNode,
@@ -147,19 +211,23 @@ func resolveSingleFeature(
 		return kilnv1alpha1.FeatureSpec{}, fmt.Errorf("expanding disable values: %w", err)
 	}
 
-	prefix := inferFeaturePrefix(featureName, in.EnableValues)
+	prefix, toggleKey := inferFeatureToggle(featureName, enableVals)
+	if toggleKey == "" {
+		toggleKey = "enabled"
+	}
+
 	defaultEnabled := false
 	if in.DefaultEnable != nil {
 		defaultEnabled = *in.DefaultEnable
 	} else if prefix != "" {
-		if rawEnabled, ok := GetHelmPath(mergedDefaults, prefix+".enabled"); ok {
+		if rawEnabled, ok := GetHelmPath(mergedDefaults, prefix+"."+toggleKey); ok {
 			if b, isBool := rawEnabled.(bool); isBool {
 				defaultEnabled = b
 			}
 		}
 	}
 	if defaultEnabled && len(disableVals) == 0 && prefix != "" {
-		if err := SetHelmPath(disableVals, prefix+".enabled", false); err != nil {
+		if err := SetHelmPath(disableVals, prefix+"."+toggleKey, false); err != nil {
 			return kilnv1alpha1.FeatureSpec{}, err
 		}
 	}
@@ -167,7 +235,7 @@ func resolveSingleFeature(
 	desc := strings.TrimSpace(in.Description)
 	if desc == "" && prefix != "" {
 		desc = firstNonEmpty(
-			comments[prefix+".enabled"],
+			comments[prefix+"."+toggleKey],
 			comments[prefix],
 			lookupSchemaDescription(schemaRoot, prefix),
 			fmt.Sprintf("Enable %s capability", featureName),
@@ -178,7 +246,7 @@ func resolveSingleFeature(
 	if prefix != "" {
 		if subVal, ok := GetHelmPath(mergedDefaults, prefix); ok {
 			if subMap, isMap := subVal.(map[string]any); isMap {
-				collectAutoParams(subMap, prefix, "", comments, schemaRoot, params)
+				collectAutoParams(subMap, prefix, "", toggleKey, defaultEnabled, comments, schemaRoot, params)
 			}
 		}
 	}
@@ -217,12 +285,15 @@ func resolveSingleFeature(
 		}
 	}
 
-	probeRequiredGuards(chrt, baseReq, enableVals, in.APIVersions, params)
+	featureAPIs := mergeUniqueStrings(in.APIVersions, hazards.DiscoveredAPIVersions)
+	if hazards.HasRequiredGuard {
+		probeRequiredGuards(chrt, baseReq, enableVals, featureAPIs, params)
+	}
 
 	return kilnv1alpha1.FeatureSpec{
 		Description:   desc,
 		DefaultEnable: defaultEnabled,
-		APIVersions:   in.APIVersions,
+		APIVersions:   featureAPIs,
 		EnableValues:  enableVals,
 		DisableValues: disableVals,
 		Params:        params,
@@ -240,18 +311,41 @@ func probeRequiredGuards(
 		return
 	}
 
+	hasCandidate := false
 	baselineValues := MergeMaps(baseReq.Values, enableVals)
 	for name, p := range params {
 		if p.Type == "string" && isEmptyDefault(p.Default) {
 			_ = SetHelmPath(baselineValues, p.HelmPath, sentinelValueA(name, p))
+			if !p.Required && p.TogglePath == "" {
+				hasCandidate = true
+			}
 		}
 	}
+	if !hasCandidate {
+		return
+	}
 
-	apis := append([]string{}, baseReq.APIVersions...)
-	apis = append(apis, extraAPIs...)
+	apis := mergeUniqueStrings(baseReq.APIVersions, extraAPIs)
 
-	for name, p := range params {
-		if p.Required || p.Type != "string" {
+	// Verify baselineValues renders cleanly first so mutually exclusive chart guards
+	// do not falsely mark every empty string parameter as required.
+	checkReq := RenderRequest{
+		ReleaseName: baseReq.ReleaseName,
+		Namespace:   baseReq.Namespace,
+		KubeVersion: baseReq.KubeVersion,
+		APIVersions: apis,
+		Values:      baselineValues,
+		IncludeCRDs: false,
+		IsStrict:    baseReq.IsStrict,
+	}
+	if _, err := RenderChart(chrt, checkReq); err != nil {
+		return
+	}
+
+	paramNames := sortedStringKeys(params)
+	for _, name := range paramNames {
+		p := params[name]
+		if p.Required || p.Type != "string" || !isEmptyDefault(p.Default) {
 			continue
 		}
 		if p.TogglePath != "" {
@@ -261,17 +355,9 @@ func probeRequiredGuards(
 		if err := SetHelmPath(probeVals, p.HelmPath, ""); err != nil {
 			continue
 		}
-		req := RenderRequest{
-			ReleaseName: baseReq.ReleaseName,
-			Namespace:   baseReq.Namespace,
-			KubeVersion: baseReq.KubeVersion,
-			APIVersions: apis,
-			Values:      probeVals,
-			IncludeCRDs: false,
-			IsStrict:    baseReq.IsStrict,
-		}
-		_, err := RenderChart(chrt, req)
-		if err != nil {
+		req := checkReq
+		req.Values = probeVals
+		if _, err := RenderChart(chrt, req); err != nil {
 			p.Required = true
 			p.RequiredMsg = extractTemplateGuardMessage(err.Error())
 			params[name] = p
@@ -298,15 +384,27 @@ func isEmptyDefault(v any) bool {
 	return ok && strings.TrimSpace(s) == ""
 }
 
+const maxFeatureDiscoveryDepth = 2
+
 func discoverFeaturesInMap(
 	m map[string]any,
 	prefix string,
+	depth int,
 	comments map[string]string,
 	schemaRoot *jsonSchemaNode,
 	out *[]CandidateFeature,
 ) {
-	for k, v := range m {
-		subMap, ok := v.(map[string]any)
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		if !isValidParamKeySegment(k) || freeformK8sMapKeys[k] || k == "tls" {
+			continue
+		}
+		subMap, ok := m[k].(map[string]any)
 		if !ok {
 			continue
 		}
@@ -314,53 +412,73 @@ func discoverFeaturesInMap(
 		if prefix != "" {
 			currPath = prefix + "." + k
 		}
-		if enabledRaw, hasEnabled := subMap["enabled"]; hasEnabled {
-			if enabledBool, isBool := enabledRaw.(bool); isBool {
-				paramMap := map[string]kilnv1alpha1.ParamSpec{}
-				collectAutoParams(subMap, currPath, "", comments, schemaRoot, paramMap)
-				candParams := make([]CandidateParam, 0, len(paramMap))
-				pNames := make([]string, 0, len(paramMap))
-				for pn := range paramMap {
-					pNames = append(pNames, pn)
-				}
-				sort.Strings(pNames)
-				for _, pn := range pNames {
-					ps := paramMap[pn]
-					candParams = append(candParams, CandidateParam{
-						Name:        pn,
-						HelmPath:    ps.HelmPath,
-						Type:        ps.Type,
-						Format:      ps.Format,
-						Default:     ps.Default,
-						Required:    ps.Required,
-						Description: ps.Description,
-					})
-				}
 
-				*out = append(*out, CandidateFeature{
-					Name:           strings.ReplaceAll(currPath, ".", "-"),
-					ToggleHelmPath: currPath + ".enabled",
-					DefaultEnabled: enabledBool,
-					Description: firstNonEmpty(
-						comments[currPath+".enabled"],
-						comments[currPath],
-						lookupSchemaDescription(schemaRoot, currPath),
-					),
-					Params: candParams,
+		toggleKey, toggleDefault, hasToggle := detectMapFeatureToggle(subMap, depth)
+		if hasToggle {
+			paramMap := map[string]kilnv1alpha1.ParamSpec{}
+			collectAutoParams(subMap, currPath, "", toggleKey, toggleDefault, comments, schemaRoot, paramMap)
+			candParams := make([]CandidateParam, 0, len(paramMap))
+			for _, pn := range sortedStringKeys(paramMap) {
+				ps := paramMap[pn]
+				candParams = append(candParams, CandidateParam{
+					Name:        pn,
+					HelmPath:    ps.HelmPath,
+					Type:        ps.Type,
+					Format:      ps.Format,
+					Default:     ps.Default,
+					Required:    ps.Required,
+					Description: ps.Description,
 				})
+			}
+
+			*out = append(*out, CandidateFeature{
+				Name:           strings.ReplaceAll(currPath, ".", "-"),
+				ToggleHelmPath: currPath + "." + toggleKey,
+				DefaultEnabled: toggleDefault,
+				Description: firstNonEmpty(
+					comments[currPath+"."+toggleKey],
+					comments[currPath],
+					lookupSchemaDescription(schemaRoot, currPath),
+				),
+				Params: candParams,
+			})
+
+			// If this feature is disabled by default, keep its nested sub-toggles (such as
+			// `tls.enabled` or `serviceMonitor.enabled`) inside this feature rather than
+			// splitting them into standalone features that cannot render while the parent is off.
+			if !toggleDefault {
 				continue
 			}
 		}
-		if prefix == "" {
-			discoverFeaturesInMap(subMap, currPath, comments, schemaRoot, out)
+
+		if depth < maxFeatureDiscoveryDepth {
+			discoverFeaturesInMap(subMap, currPath, depth+1, comments, schemaRoot, out)
 		}
 	}
+}
+
+func detectMapFeatureToggle(m map[string]any, depth int) (string, bool, bool) {
+	if enabledRaw, hasEnabled := m["enabled"]; hasEnabled {
+		if enabledBool, isBool := enabledRaw.(bool); isBool {
+			return "enabled", enabledBool, true
+		}
+	}
+	if depth == 0 {
+		if installRaw, hasInstall := m["install"]; hasInstall {
+			if installBool, isBool := installRaw.(bool); isBool {
+				return "install", installBool, true
+			}
+		}
+	}
+	return "", false, false
 }
 
 func collectAutoParams(
 	m map[string]any,
 	helmPrefix string,
 	paramPrefix string,
+	rootToggleKey string,
+	skipChildFeatures bool,
 	comments map[string]string,
 	schemaRoot *jsonSchemaNode,
 	dst map[string]kilnv1alpha1.ParamSpec,
@@ -372,10 +490,10 @@ func collectAutoParams(
 	sort.Strings(keys)
 
 	for _, k := range keys {
-		if paramPrefix == "" && k == "enabled" {
+		if paramPrefix == "" && (k == rootToggleKey || k == "enabled") {
 			continue
 		}
-		if k == "annotations" || k == "labels" || k == "extraLabels" {
+		if !isValidParamKeySegment(k) || freeformK8sMapKeys[k] {
 			continue
 		}
 
@@ -389,7 +507,7 @@ func collectAutoParams(
 		switch typed := val.(type) {
 		case string, int, int64, float64, bool:
 			if paramPrefix != "" && k == "enabled" {
-				// Nested sub-toggle (e.g. tls.enabled)
+				// Nested sub-toggle (e.g. tls.enabled or serviceMonitor.enabled)
 				dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, "", comments, schemaRoot)
 				continue
 			}
@@ -408,9 +526,27 @@ func collectAutoParams(
 			if len(typed) == 0 {
 				continue
 			}
-			collectAutoParams(typed, fullHelmPath, pName, comments, schemaRoot, dst)
+			// When a parent feature is enabled by default, child maps with their own `.enabled`
+			// toggle are extracted as dedicated features (e.g. `server-ingress` under `server`),
+			// so do not duplicate their parameters onto the parent feature.
+			if skipChildFeatures && k != "tls" {
+				if _, hasChildToggle := typed["enabled"].(bool); hasChildToggle {
+					continue
+				}
+			}
+			if strings.Count(pName, ".") >= 3 {
+				continue
+			}
+			collectAutoParams(typed, fullHelmPath, pName, rootToggleKey, skipChildFeatures, comments, schemaRoot, dst)
 		}
 	}
+}
+
+func isValidParamKeySegment(k string) bool {
+	if k == "" {
+		return false
+	}
+	return !strings.ContainsAny(k, "./[] \t\r\n")
 }
 
 func collectSliceParam(
@@ -425,8 +561,12 @@ func collectSliceParam(
 	if len(items) == 0 {
 		// Common Helm pattern: `hosts: []` or `tls: []` under `ingress`
 		if key == "hosts" {
+			hostKey := "host"
+			if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
+				hostKey = pName[:idx] + ".host"
+			}
 			hostPath := fullHelmPath + "[0]"
-			dst["host"] = kilnv1alpha1.ParamSpec{
+			dst[hostKey] = kilnv1alpha1.ParamSpec{
 				HelmPath:    hostPath,
 				Type:        "string",
 				Format:      "hostname",
@@ -439,8 +579,12 @@ func collectSliceParam(
 	switch first := items[0].(type) {
 	case string:
 		if key == "hosts" && len(items) == 1 {
-			dst["host"] = buildScalarParamSpec(
-				"host",
+			hostKey := "host"
+			if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
+				hostKey = pName[:idx] + ".host"
+			}
+			dst[hostKey] = buildScalarParamSpec(
+				hostKey,
 				fullHelmPath+"[0]",
 				first,
 				"",
@@ -466,8 +610,12 @@ func collectSliceParam(
 		// Common Helm pattern: `ingress.hosts[0].host` or `ingress.tls[0].secretName`
 		if key == "hosts" {
 			if hostVal, hasHost := first["host"]; hasHost {
-				dst["host"] = buildScalarParamSpec(
-					"host",
+				hostKey := "host"
+				if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
+					hostKey = pName[:idx] + ".host"
+				}
+				dst[hostKey] = buildScalarParamSpec(
+					hostKey,
 					fullHelmPath+"[0].host",
 					hostVal,
 					"",
@@ -479,8 +627,12 @@ func collectSliceParam(
 		}
 		if key == "tls" {
 			if secVal, hasSec := first["secretName"]; hasSec {
-				dst["tlsSecretName"] = buildScalarParamSpec(
-					"tlsSecretName",
+				secKey := "tlsSecretName"
+				if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
+					secKey = pName[:idx] + ".tlsSecretName"
+				}
+				dst[secKey] = buildScalarParamSpec(
+					secKey,
 					fullHelmPath+"[0].secretName",
 					secVal,
 					"",
@@ -539,18 +691,63 @@ func buildScalarParamSpec(
 	}
 }
 
-func inferFeaturePrefix(featureName string, enableVals map[string]any) string {
-	for k := range enableVals {
-		if strings.HasSuffix(k, ".enabled") {
-			return strings.TrimSuffix(k, ".enabled")
+func inferFeatureToggle(featureName string, enableVals map[string]any) (string, string) {
+	if pfx, key := findNestedTogglePath(enableVals, ""); pfx != "" {
+		return pfx, key
+	}
+	return featureName, "enabled"
+}
+
+func findNestedTogglePath(m map[string]any, prefix string) (string, string) {
+	for _, toggleKey := range []string{"enabled", "install"} {
+		if _, ok := m[toggleKey].(bool); ok && prefix != "" {
+			return prefix, toggleKey
 		}
-		if sub, ok := enableVals[k].(map[string]any); ok {
-			if _, hasEnabled := sub["enabled"]; hasEnabled {
-				return k
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, toggleKey := range []string{"enabled", "install"} {
+			suffix := "." + toggleKey
+			if strings.HasSuffix(k, suffix) {
+				p := strings.TrimSuffix(k, suffix)
+				if prefix != "" {
+					p = prefix + "." + p
+				}
+				return p, toggleKey
+			}
+		}
+		if sub, ok := m[k].(map[string]any); ok {
+			nextPrefix := k
+			if prefix != "" {
+				nextPrefix = prefix + "." + k
+			}
+			if foundPfx, foundKey := findNestedTogglePath(sub, nextPrefix); foundPfx != "" {
+				return foundPfx, foundKey
 			}
 		}
 	}
-	return featureName
+	return "", ""
+}
+
+func mergeUniqueStrings(slices ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, sl := range slices {
+		for _, item := range sl {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func inferValueType(paramName string, val any) string {

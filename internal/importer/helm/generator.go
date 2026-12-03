@@ -3,6 +3,7 @@ package helm
 import (
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -13,6 +14,13 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
+const maxSubTogglesPerFeature = 6
+
+var (
+	paramPlaceholderRegex = regexp.MustCompile(`\$\{params\.([A-Za-z0-9_.-]+)\}`)
+	whenParamRefRegex     = regexp.MustCompile(`\bparams\.([A-Za-z0-9_.-]+)\b`)
+)
+
 // GeneratedFeature bundles the KRM FeatureDefinition blueprint and default ApplyFeature config
 // emitted for a single extracted Helm feature.
 type GeneratedFeature struct {
@@ -21,105 +29,172 @@ type GeneratedFeature struct {
 	ApplyConfig fnv1alpha1.ApplyFeature
 }
 
+// GenerateInput bundles inputs for sentinel-instrumented KRM feature generation.
+type GenerateInput struct {
+	Chart          *chart.Chart
+	BaseRequest    RenderRequest
+	NormalizeOpts  NormalizeOptions
+	BaseSet        *NormalizedSet
+	FeatureSpecs   map[string]kilnv1alpha1.FeatureSpec
+	AutoDiscovered map[string]bool
+}
+
 // GenerationResult contains the baseline resource set (after extracting default-enabled feature resources)
 // and all generated KRM feature blueprints.
 type GenerationResult struct {
 	BaseResources      map[ResourceKey]*yaml.RNode
 	Features           []GeneratedFeature
+	ActiveFeatureSpecs map[string]kilnv1alpha1.FeatureSpec
 	HasChecksumTargets bool
 	Diagnostics        []importer.Diagnostic
 }
 
+type singleFeatureOutcome struct {
+	feature       *GeneratedFeature
+	resolvedSpec  kilnv1alpha1.FeatureSpec
+	extractedKeys []ResourceKey
+	hasChecksum   bool
+	diagnostics   []importer.Diagnostic
+	skipped       bool
+}
+
 // GenerateFeatures performs sentinel-instrumented differential renders for each resolved FeatureSpec
 // and produces Kpt-native FeatureDefinition and ApplyFeature KRM resources.
-func GenerateFeatures(
-	chrt *chart.Chart,
-	baseReq RenderRequest,
-	normOpts NormalizeOptions,
-	baseSet *NormalizedSet,
-	featureSpecs map[string]kilnv1alpha1.FeatureSpec,
-) (*GenerationResult, error) {
-	baseResources := make(map[ResourceKey]*yaml.RNode, len(baseSet.Resources))
-	for k, v := range baseSet.Resources {
+func GenerateFeatures(in GenerateInput) (*GenerationResult, error) {
+	baseResources := make(map[ResourceKey]*yaml.RNode, len(in.BaseSet.Resources))
+	for k, v := range in.BaseSet.Resources {
 		baseResources[k] = v.Copy()
 	}
 
-	if len(featureSpecs) == 0 {
+	if len(in.FeatureSpecs) == 0 {
 		return &GenerationResult{
 			BaseResources:      baseResources,
 			Features:           []GeneratedFeature{},
-			HasChecksumTargets: baseSet.HasChecksumTargets,
+			ActiveFeatureSpecs: map[string]kilnv1alpha1.FeatureSpec{},
+			HasChecksumTargets: in.BaseSet.HasChecksumTargets,
 			Diagnostics:        []importer.Diagnostic{},
 		}, nil
 	}
 
-	featureNames := make([]string, 0, len(featureSpecs))
-	for name := range featureSpecs {
-		featureNames = append(featureNames, name)
+	// Evaluate more-specific (deeper) features before parent features so specialized
+	// default-enabled sub-features claim their exclusive resources before parent components.
+	evalOrder := make([]string, 0, len(in.FeatureSpecs))
+	for name := range in.FeatureSpecs {
+		evalOrder = append(evalOrder, name)
 	}
-	sort.Strings(featureNames)
+	sort.Slice(evalOrder, func(i, j int) bool {
+		di := strings.Count(evalOrder[i], "-")
+		dj := strings.Count(evalOrder[j], "-")
+		if di != dj {
+			return di > dj
+		}
+		return evalOrder[i] < evalOrder[j]
+	})
 
-	features := make([]GeneratedFeature, 0, len(featureNames))
+	features := make([]GeneratedFeature, 0, len(evalOrder))
+	activeSpecs := make(map[string]kilnv1alpha1.FeatureSpec, len(evalOrder))
+	claimedDefaultResources := map[ResourceKey]bool{}
 	var keysToRemoveFromBase []ResourceKey
 	var diags []importer.Diagnostic
-	hasChecksum := baseSet.HasChecksumTargets
+	hasChecksum := in.BaseSet.HasChecksumTargets
 
-	for _, name := range featureNames {
-		fSpec := featureSpecs[name]
-		genFeat, extractedKeys, featChecksum, featDiags, err := generateSingleFeature(
-			chrt,
-			baseReq,
-			normOpts,
-			baseSet.Resources,
+	for _, name := range evalOrder {
+		fSpec := in.FeatureSpecs[name]
+		isAuto := in.AutoDiscovered[name]
+		outcome, err := generateSingleFeature(
+			in,
 			name,
 			fSpec,
+			isAuto,
+			claimedDefaultResources,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("generating feature %q: %w", name, err)
 		}
-		keysToRemoveFromBase = append(keysToRemoveFromBase, extractedKeys...)
-		if featChecksum {
+		diags = append(diags, outcome.diagnostics...)
+		if outcome.skipped {
+			continue
+		}
+		keysToRemoveFromBase = append(keysToRemoveFromBase, outcome.extractedKeys...)
+		if outcome.hasChecksum {
 			hasChecksum = true
 		}
-		diags = append(diags, featDiags...)
-		features = append(features, *genFeat)
+		activeSpecs[name] = outcome.resolvedSpec
+		features = append(features, *outcome.feature)
 	}
 
 	for _, k := range keysToRemoveFromBase {
 		delete(baseResources, k)
 	}
 
+	// Order Kptfile mutators so default-enabled parent components synthesize their resources
+	// before optional/child add-on mutators execute, with deterministic alphabetical tie-breaking.
+	sort.Slice(features, func(i, j int) bool {
+		fi := activeSpecs[features[i].Name]
+		fj := activeSpecs[features[j].Name]
+		if fi.DefaultEnable != fj.DefaultEnable {
+			return fi.DefaultEnable && !fj.DefaultEnable
+		}
+		di := strings.Count(features[i].Name, "-")
+		dj := strings.Count(features[j].Name, "-")
+		if di != dj {
+			return di < dj
+		}
+		return features[i].Name < features[j].Name
+	})
+
 	return &GenerationResult{
 		BaseResources:      baseResources,
 		Features:           features,
+		ActiveFeatureSpecs: activeSpecs,
 		HasChecksumTargets: hasChecksum,
 		Diagnostics:        diags,
 	}, nil
 }
 
 func generateSingleFeature(
-	chrt *chart.Chart,
-	baseReq RenderRequest,
-	normOpts NormalizeOptions,
-	currentBase map[ResourceKey]*yaml.RNode,
+	in GenerateInput,
 	featureName string,
 	fSpec kilnv1alpha1.FeatureSpec,
-) (*GeneratedFeature, []ResourceKey, bool, []importer.Diagnostic, error) {
+	isAuto bool,
+	claimedDefaultResources map[ResourceKey]bool,
+) (*singleFeatureOutcome, error) {
+	currentBase := in.BaseSet.Resources
 	inactiveMap := currentBase
 	var extractedDefaultKeys []ResourceKey
 	var diags []importer.Diagnostic
 
 	// When a feature is enabled by default in the chart, render its disabled state to find its inactive baseline.
 	if fSpec.DefaultEnable && len(fSpec.DisableValues) > 0 {
-		disabledReq := baseReq
-		disabledReq.Values = MergeMaps(baseReq.Values, fSpec.DisableValues)
-		rawDisabled, err := RenderChart(chrt, disabledReq)
+		disabledReq := in.BaseRequest
+		disabledReq.Values = MergeMaps(in.BaseRequest.Values, fSpec.DisableValues)
+		rawDisabled, err := RenderChart(in.Chart, disabledReq)
 		if err != nil {
-			return nil, nil, false, nil, fmt.Errorf("rendering disabled baseline: %w", err)
+			if isAuto {
+				return &singleFeatureOutcome{
+					skipped: true,
+					diagnostics: []importer.Diagnostic{{
+						Severity: importer.SeverityWarning,
+						Resource: featureName,
+						Message:  fmt.Sprintf("skipping candidate feature %q: rendering disabled state failed: %v", featureName, err),
+					}},
+				}, nil
+			}
+			return nil, fmt.Errorf("rendering disabled baseline: %w", err)
 		}
-		normDisabled, err := NormalizeRender(rawDisabled, normOpts)
+		normDisabled, err := NormalizeRender(rawDisabled, in.NormalizeOpts)
 		if err != nil {
-			return nil, nil, false, nil, fmt.Errorf("normalizing disabled baseline: %w", err)
+			if isAuto {
+				return &singleFeatureOutcome{
+					skipped: true,
+					diagnostics: []importer.Diagnostic{{
+						Severity: importer.SeverityWarning,
+						Resource: featureName,
+						Message:  fmt.Sprintf("skipping candidate feature %q: normalizing disabled state failed: %v", featureName, err),
+					}},
+				}, nil
+			}
+			return nil, fmt.Errorf("normalizing disabled baseline: %w", err)
 		}
 		inactiveMap = normDisabled.Resources
 		for k := range currentBase {
@@ -136,14 +211,29 @@ func generateSingleFeature(
 		defaultBoolMap[st] = false
 	}
 
-	setA, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, defaultBoolMap)
+	setA, setB, activeBindings, err := renderCompatibleProbes(
+		in.Chart,
+		in.BaseRequest,
+		in.NormalizeOpts,
+		inactiveMap,
+		fSpec,
+		bindings,
+		defaultBoolMap,
+	)
 	if err != nil {
-		return nil, nil, false, nil, fmt.Errorf("rendering sentinel probe a: %w", err)
+		if isAuto {
+			return &singleFeatureOutcome{
+				skipped: true,
+				diagnostics: []importer.Diagnostic{{
+					Severity: importer.SeverityWarning,
+					Resource: featureName,
+					Message:  fmt.Sprintf("skipping candidate feature %q: %v", featureName, err),
+				}},
+			}, nil
+		}
+		return nil, err
 	}
-	setB, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, defaultBoolMap)
-	if err != nil {
-		return nil, nil, false, nil, fmt.Errorf("rendering sentinel probe b: %w", err)
-	}
+	bindings = activeBindings
 	diags = append(diags, setA.Diagnostics...)
 
 	// Render each nested boolean sub-toggle (e.g. `tls.enabled = true`) to capture conditional sub-patches.
@@ -160,13 +250,23 @@ func generateSingleFeature(
 		}
 		overrides[st] = true
 
-		subA, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, overrides)
-		if err != nil {
-			return nil, nil, false, nil, fmt.Errorf("rendering sub-toggle %q probe a: %w", st, err)
+		subA, errA := renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, bindings, false, overrides)
+		if errA != nil {
+			if !isAuto {
+				return nil, fmt.Errorf("rendering sub-toggle %q probe a: %w", st, errA)
+			}
+			continue
 		}
-		subB, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, overrides)
-		if err != nil {
-			return nil, nil, false, nil, fmt.Errorf("rendering sub-toggle %q probe b: %w", st, err)
+		subB := subA
+		if len(bindings) > 0 {
+			var errB error
+			subB, errB = renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, bindings, true, overrides)
+			if errB != nil {
+				if !isAuto {
+					return nil, fmt.Errorf("rendering sub-toggle %q probe b: %w", st, errB)
+				}
+				continue
+			}
 		}
 		toggleRenders = append(toggleRenders, subTogglePair{
 			paramName: st,
@@ -176,11 +276,16 @@ func generateSingleFeature(
 	}
 
 	addedKeys := sortedResourceKeysDiff(setA.Resources, inactiveMap)
+	emittedKeys := map[ResourceKey]bool{}
 	resourceTemplates := make([]fnv1alpha1.ResourceTemplate, 0, len(addedKeys))
+
 	for _, k := range addedKeys {
+		if fSpec.DefaultEnable && claimedDefaultResources[k] {
+			continue
+		}
 		mapA, err := NodeToMap(setA.Resources[k])
 		if err != nil {
-			return nil, nil, false, nil, err
+			return nil, err
 		}
 		var mapB map[string]any
 		if nodeB, ok := setB.Resources[k]; ok {
@@ -216,10 +321,42 @@ func generateSingleFeature(
 			}
 		}
 
+		emittedKeys[k] = true
+		if fSpec.DefaultEnable {
+			claimedDefaultResources[k] = true
+		}
 		resourceTemplates = append(resourceTemplates, fnv1alpha1.ResourceTemplate{
 			Template: paramMap,
 			Patches:  patches,
 		})
+	}
+
+	// Capture whole resources synthesized conditionally by nested sub-toggles (e.g. `serviceMonitor.enabled`).
+	for _, tr := range toggleRenders {
+		subAdded := sortedResourceKeysDiff(tr.setA.Resources, inactiveMap)
+		for _, k := range subAdded {
+			if emittedKeys[k] {
+				continue
+			}
+			if _, inPrimary := setA.Resources[k]; inPrimary {
+				continue
+			}
+			subMapA, err := NodeToMap(tr.setA.Resources[k])
+			if err != nil {
+				continue
+			}
+			var subMapB map[string]any
+			if subNodeB, okB := tr.setB.Resources[k]; okB {
+				subMapB, _ = NodeToMap(subNodeB)
+			}
+			paramMap := ParameterizeValue(subMapA, subMapB, bindings).(map[string]any)
+			attachFeatureAnnotation(paramMap, featureName)
+			emittedKeys[k] = true
+			resourceTemplates = append(resourceTemplates, fnv1alpha1.ResourceTemplate{
+				When:     fmt.Sprintf("params.%s", tr.paramName),
+				Template: paramMap,
+			})
+		}
 	}
 
 	commonKeys := sortedResourceKeysCommon(inactiveMap, setA.Resources)
@@ -230,11 +367,11 @@ func generateSingleFeature(
 
 		baseMap, err := NodeToMap(baseNode)
 		if err != nil {
-			return nil, nil, false, nil, err
+			return nil, err
 		}
 		mapA, err := NodeToMap(featNodeA)
 		if err != nil {
-			return nil, nil, false, nil, err
+			return nil, err
 		}
 		var mapB map[string]any
 		if nodeB, ok := setB.Resources[k]; ok {
@@ -287,7 +424,20 @@ func generateSingleFeature(
 		}
 	}
 
-	schema := buildFeatureSchema(fSpec)
+	// Skip inert auto-discovered toggles that neither synthesize resources nor mutate any fields.
+	if isAuto && len(resourceTemplates) == 0 && len(mutations) == 0 {
+		return &singleFeatureOutcome{
+			skipped:     true,
+			diagnostics: diags,
+		}, nil
+	}
+
+	effectiveSpec := fSpec
+	if isAuto && len(effectiveSpec.Params) > 0 {
+		effectiveSpec = pruneUnreferencedParams(effectiveSpec, resourceTemplates, mutations)
+	}
+
+	schema := buildFeatureSchema(effectiveSpec)
 	def := fnv1alpha1.FeatureDefinition{
 		TypeMeta: kilnv1alpha1.TypeMeta{
 			APIVersion: fnv1alpha1.APIVersion,
@@ -300,7 +450,7 @@ func generateSingleFeature(
 			},
 		},
 		Spec: fnv1alpha1.FeatureDefinitionSpec{
-			Description: fSpec.Description,
+			Description: effectiveSpec.Description,
 			Schema:      schema,
 			Resources:   resourceTemplates,
 			Mutations:   mutations,
@@ -320,16 +470,203 @@ func generateSingleFeature(
 		},
 		Spec: fnv1alpha1.ApplyFeatureSpec{
 			DefinitionRef: fmt.Sprintf("functions/feature-%s.yaml", featureName),
-			Enabled:       fSpec.DefaultEnable,
-			Params:        buildDefaultParamsMap(fSpec),
+			Enabled:       effectiveSpec.DefaultEnable,
+			Params:        buildDefaultParamsMap(effectiveSpec),
 		},
 	}
 
-	return &GeneratedFeature{
-		Name:        featureName,
-		Definition:  def,
-		ApplyConfig: applyCfg,
-	}, extractedDefaultKeys, setA.HasChecksumTargets, diags, nil
+	return &singleFeatureOutcome{
+		feature: &GeneratedFeature{
+			Name:        featureName,
+			Definition:  def,
+			ApplyConfig: applyCfg,
+		},
+		resolvedSpec:  effectiveSpec,
+		extractedKeys: extractedDefaultKeys,
+		hasChecksum:   setA.HasChecksumTargets,
+		diagnostics:   diags,
+	}, nil
+}
+
+func renderCompatibleProbes(
+	chrt *chart.Chart,
+	baseReq RenderRequest,
+	normOpts NormalizeOptions,
+	inactiveMap map[ResourceKey]*yaml.RNode,
+	fSpec kilnv1alpha1.FeatureSpec,
+	bindings []SentinelBinding,
+	boolOverrides map[string]bool,
+) (*NormalizedSet, *NormalizedSet, []SentinelBinding, error) {
+	if len(bindings) == 0 {
+		setA, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("rendering feature variant: %w", err)
+		}
+		return setA, setA, nil, nil
+	}
+
+	var expectedKeys []ResourceKey
+	setA, errA := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
+	needsFallbackCheck := errA != nil || len(sortedResourceKeysDiff(setA.Resources, inactiveMap)) == 0
+	if needsFallbackCheck {
+		emptySetA, baseErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
+		if errA != nil && baseErr != nil {
+			return nil, nil, nil, fmt.Errorf("rendering sentinel probe a: %w", errA)
+		}
+		if baseErr == nil {
+			expectedKeys = sortedResourceKeysDiff(emptySetA.Resources, inactiveMap)
+		}
+		if errA != nil || (len(expectedKeys) > 0 && !containsAllKeys(setA.Resources, expectedKeys)) {
+			bindings = filterWorkingBindings(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides, expectedKeys)
+			if len(bindings) == 0 && baseErr == nil {
+				return emptySetA, emptySetA, nil, nil
+			}
+			setA, errA = renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
+			if errA != nil {
+				if baseErr == nil {
+					return emptySetA, emptySetA, nil, nil
+				}
+				return nil, nil, nil, fmt.Errorf("rendering sentinel probe a: %w", errA)
+			}
+		}
+	}
+
+	if len(bindings) == 0 {
+		return setA, setA, nil, nil
+	}
+
+	setB, errB := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides)
+	if errB != nil || (len(expectedKeys) > 0 && !containsAllKeys(setB.Resources, expectedKeys)) {
+		bindings = filterWorkingBindings(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides, expectedKeys)
+		if len(bindings) == 0 {
+			emptySet, emptyErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
+			if emptyErr != nil {
+				return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
+			}
+			return emptySet, emptySet, nil, nil
+		}
+		reA, reErrA := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
+		reB, reErrB := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides)
+		if reErrA != nil || reErrB != nil {
+			emptySet, emptyErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
+			if emptyErr != nil {
+				return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
+			}
+			return emptySet, emptySet, nil, nil
+		}
+		return reA, reB, bindings, nil
+	}
+
+	return setA, setB, bindings, nil
+}
+
+func filterWorkingBindings(
+	chrt *chart.Chart,
+	baseReq RenderRequest,
+	normOpts NormalizeOptions,
+	fSpec kilnv1alpha1.FeatureSpec,
+	candidates []SentinelBinding,
+	useProbeB bool,
+	boolOverrides map[string]bool,
+	expectedKeys []ResourceKey,
+) []SentinelBinding {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if set, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, candidates, useProbeB, boolOverrides); err == nil &&
+		containsAllKeys(set.Resources, expectedKeys) {
+		return candidates
+	}
+	if len(candidates) == 1 {
+		return nil
+	}
+	mid := len(candidates) / 2
+	left := filterWorkingBindings(chrt, baseReq, normOpts, fSpec, candidates[:mid], useProbeB, boolOverrides, expectedKeys)
+	right := filterWorkingBindings(chrt, baseReq, normOpts, fSpec, candidates[mid:], useProbeB, boolOverrides, expectedKeys)
+	combined := make([]SentinelBinding, 0, len(left)+len(right))
+	combined = append(combined, left...)
+	combined = append(combined, right...)
+	if len(combined) > 0 {
+		if set, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, combined, useProbeB, boolOverrides); err != nil ||
+			!containsAllKeys(set.Resources, expectedKeys) {
+			if len(left) >= len(right) {
+				return left
+			}
+			return right
+		}
+	}
+	return combined
+}
+
+func containsAllKeys(resources map[ResourceKey]*yaml.RNode, required []ResourceKey) bool {
+	for _, k := range required {
+		if _, ok := resources[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func pruneUnreferencedParams(
+	fSpec kilnv1alpha1.FeatureSpec,
+	resources []fnv1alpha1.ResourceTemplate,
+	mutations []fnv1alpha1.FieldMutation,
+) kilnv1alpha1.FeatureSpec {
+	referenced := map[string]bool{}
+	for _, rt := range resources {
+		collectWhenRefs(rt.When, referenced)
+		collectValueRefs(rt.Template, referenced)
+		for _, p := range rt.Patches {
+			collectWhenRefs(p.When, referenced)
+			collectValueRefs(p.Value, referenced)
+		}
+	}
+	for _, m := range mutations {
+		collectWhenRefs(m.When, referenced)
+		collectValueRefs(m.Value, referenced)
+	}
+
+	filtered := make(map[string]kilnv1alpha1.ParamSpec, len(referenced))
+	for name, p := range fSpec.Params {
+		if referenced[name] || p.Required {
+			filtered[name] = p
+			if p.TogglePath != "" {
+				if toggleSpec, ok := fSpec.Params[p.TogglePath]; ok {
+					filtered[p.TogglePath] = toggleSpec
+				}
+			}
+		}
+	}
+	out := fSpec
+	out.Params = filtered
+	return out
+}
+
+func collectWhenRefs(expr string, dst map[string]bool) {
+	for _, m := range whenParamRefRegex.FindAllStringSubmatch(expr, -1) {
+		if len(m) == 2 {
+			dst[m[1]] = true
+		}
+	}
+}
+
+func collectValueRefs(v any, dst map[string]bool) {
+	switch typed := v.(type) {
+	case string:
+		for _, m := range paramPlaceholderRegex.FindAllStringSubmatch(typed, -1) {
+			if len(m) == 2 {
+				dst[m[1]] = true
+			}
+		}
+	case map[string]any:
+		for _, val := range typed {
+			collectValueRefs(val, dst)
+		}
+	case []any:
+		for _, item := range typed {
+			collectValueRefs(item, dst)
+		}
+	}
 }
 
 func renderNormalizedVariant(
@@ -345,9 +682,7 @@ func renderNormalizedVariant(
 	if err != nil {
 		return nil, err
 	}
-	apis := make([]string, 0, len(baseReq.APIVersions)+len(fSpec.APIVersions))
-	apis = append(apis, baseReq.APIVersions...)
-	apis = append(apis, fSpec.APIVersions...)
+	apis := mergeUniqueStrings(baseReq.APIVersions, fSpec.APIVersions)
 
 	req := RenderRequest{
 		ReleaseName: baseReq.ReleaseName,
@@ -448,10 +783,14 @@ func diffMaps(
 			op:           "set",
 			path:         currPath,
 			value:        ParameterizeValue(va, vProbeB, bindings),
-			defaultValue: vb,
+			defaultValue: bValIfPresent(vb),
 		})
 	}
 	return out
+}
+
+func bValIfPresent(v any) any {
+	return v
 }
 
 func diffKeyedSlices(
@@ -673,11 +1012,20 @@ func buildDefaultParamsMap(fSpec kilnv1alpha1.FeatureSpec) map[string]any {
 func findBooleanSubToggles(fSpec kilnv1alpha1.FeatureSpec) []string {
 	var out []string
 	for name, p := range fSpec.Params {
-		if p.Type == "boolean" {
+		if p.Type != "boolean" {
+			continue
+		}
+		if defB, ok := p.Default.(bool); ok && defB {
+			continue
+		}
+		if strings.HasSuffix(name, ".enabled") || strings.HasSuffix(name, ".create") || strings.HasSuffix(name, ".install") {
 			out = append(out, name)
 		}
 	}
 	sort.Strings(out)
+	if len(out) > maxSubTogglesPerFeature {
+		out = out[:maxSubTogglesPerFeature]
+	}
 	return out
 }
 

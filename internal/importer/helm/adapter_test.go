@@ -390,6 +390,174 @@ func TestInspectAndNonDeterminismPolicies(t *testing.T) {
 	}
 }
 
+func TestImportHelm_AutoExtractsNestedAndCapabilityGatedFeatures(t *testing.T) {
+	t.Parallel()
+
+	chartDir := writeArgoLikeFixtureDir(t)
+	outDir := filepath.Join(t.TempDir(), "argo-workflows")
+	adapter := helm.New()
+
+	res, err := adapter.Import(context.Background(), helm.Spec{
+		Source:              helm.ChartSource{Chart: chartDir},
+		OutputDir:           outDir,
+		Namespace:           "argo",
+		CreateNamespace:     true,
+		AutoExtractFeatures: true,
+	})
+	if err != nil {
+		t.Fatalf("AutoExtractFeatures Import failed: %v", err)
+	}
+
+	expectedFeatures := []string{
+		"controller-serviceMonitor",
+		"minio",
+		"server",
+		"server-clusterWorkflowTemplates",
+		"server-ingress",
+	}
+	for _, want := range expectedFeatures {
+		if !sliceContains(res.FeatureNames, want) {
+			t.Errorf("expected auto-extracted feature %q in %v", want, res.FeatureNames)
+		}
+	}
+	if sliceContains(res.FeatureNames, "inertToggle") {
+		t.Errorf("expected zero-diff `inertToggle` to be omitted, got %v", res.FeatureNames)
+	}
+
+	// Verify `.Capabilities.APIVersions.Has` was automatically detected for controller-serviceMonitor!
+	smDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-controller-serviceMonitor.yaml"))
+	if len(smDef.Spec.Resources) != 1 {
+		t.Errorf("expected 1 ServiceMonitor template in controller-serviceMonitor, got %d", len(smDef.Spec.Resources))
+	}
+
+	// Verify mode-gated nested `server-ingress` (`if eq controller "generic"`) preserved its Ingress AND `${params.host}`!
+	ingDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server-ingress.yaml"))
+	if len(ingDef.Spec.Resources) != 1 {
+		t.Fatalf("expected 1 Ingress template in server-ingress, got %d", len(ingDef.Spec.Resources))
+	}
+	rawIngBytes, _ := yaml.Marshal(ingDef)
+	if !strings.Contains(string(rawIngBytes), "${params.host}") {
+		t.Errorf("expected ${params.host} parameterized in server-ingress, got:\n%s", string(rawIngBytes))
+	}
+
+	// Verify `server-clusterWorkflowTemplates` claimed the cluster-template ClusterRole exclusively
+	// without `server` duplicating it.
+	cwtDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server-clusterWorkflowTemplates.yaml"))
+	if len(cwtDef.Spec.Resources) != 1 {
+		t.Errorf("expected 1 ClusterRole in server-clusterWorkflowTemplates, got %d", len(cwtDef.Spec.Resources))
+	}
+	srvDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server.yaml"))
+	if len(srvDef.Spec.Resources) != 1 {
+		t.Errorf("expected 1 exclusive Deployment in server (no duplicate ClusterRole), got %d", len(srvDef.Spec.Resources))
+	}
+}
+
+func writeArgoLikeFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "argo-fixture")
+	files := map[string]string{
+		"Chart.yaml": `apiVersion: v2
+name: argo
+version: 1.0.0
+appVersion: "v3.5.0"
+`,
+		"values.yaml": `controller:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+server:
+  enabled: true
+  replicas: 1
+  authMode: server
+  nodeSelector:
+    kubernetes.io/os: linux
+  ingress:
+    enabled: false
+    controller: generic
+    hosts:
+      - argo.example.local
+  clusterWorkflowTemplates:
+    enabled: true
+minio:
+  install: false
+  replicas: 1
+inertToggle:
+  enabled: false
+`,
+		"templates/controller.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workflow-controller
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+`,
+		"templates/servicemonitor.yaml": `{{- if and .Values.controller.serviceMonitor.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: workflow-controller
+  namespace: {{ .Release.Namespace }}
+spec:
+  endpoints:
+    - interval: {{ .Values.controller.serviceMonitor.interval }}
+{{- end }}
+`,
+		"templates/server.yaml": `{{- if .Values.server.enabled }}
+{{- if not (or (eq .Values.server.authMode "server") (eq .Values.server.authMode "sso")) }}
+{{- fail "server.authMode must be server or sso" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argo-server
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.server.replicas }}
+{{- end }}
+---
+{{- if and .Values.server.enabled .Values.server.clusterWorkflowTemplates.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argo-server-cluster-template
+rules: []
+{{- end }}
+---
+{{- if and .Values.server.enabled .Values.server.ingress.enabled (eq .Values.server.ingress.controller "generic") }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: argo-server
+  namespace: {{ .Release.Namespace }}
+spec:
+  rules:
+    - host: {{ index .Values.server.ingress.hosts 0 }}
+{{- end }}
+`,
+		"templates/minio.yaml": `{{- if .Values.minio.install }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argo-minio
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.minio.replicas }}
+{{- end }}
+`,
+	}
+	for rel, content := range files {
+		abs := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	return dir
+}
+
 func buildGrafanaFixtureArchive(t *testing.T, version string, requireTenantID bool) ([]byte, string) {
 	t.Helper()
 

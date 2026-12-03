@@ -80,6 +80,7 @@ type CELValidationRule struct {
 
 // ResourceTemplate defines a parameterized KRM resource synthesized when a feature is enabled.
 type ResourceTemplate struct {
+	When     string          `json:"when,omitempty"`
 	Template map[string]any  `json:"template"`
 	Patches  []TemplatePatch `json:"patches,omitempty"`
 }

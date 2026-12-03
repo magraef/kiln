@@ -67,12 +67,13 @@ For unpacked local directories with unvendored `Chart.yaml` dependencies, `Fetch
 
 ### 4.2 Stage 2 — Parameter & Schema Discovery (`Analyzer`)
 
-Before rendering, `Analyzer` builds a typed parameter model for each requested feature (or suggests candidate features during `kiln import inspect`):
+Before rendering, `Analyzer` builds a typed parameter model for each discovered or requested feature:
 
-1. **JSON Schema extraction (`values.schema.json`):** Extracts types (`string`, `integer`, `boolean`, `array`), `enum` constraints, `pattern`/`format` rules and `required` properties.
-2. **`values.yaml` & `helm-docs` comment parsing:** Parses default values and `# --` / `# @param` comments into parameter `description` and `default` metadata.
-3. **Template AST & `required` guard probing:**
-   - Scans Go `text/template/parse` trees (`chrt.Templates`) for `.Values.<prefix>.*` field accesses, `required` calls and `sha256sum` ConfigMap/Secret rollout idioms.
+1. **Multi-level boolean toggle discovery:** Automatically discovers top-level and nested `.enabled` and `.install` feature groups (`server`, `server-ingress`, `controller-serviceMonitor`, `minio`, etc.), skipping inert toggles that produce zero KRM resource or field diffs.
+2. **JSON Schema extraction (`values.schema.json`):** Extracts types (`string`, `integer`, `boolean`, `array`), `enum` constraints, `pattern`/`format` rules and `required` properties.
+3. **`values.yaml` & `helm-docs` comment parsing:** Parses default values and `# --` / `# @param` comments into parameter `description` and `default` metadata.
+4. **Template capability & `required` guard probing:**
+   - Scans `chrt.Templates` for `.Capabilities.APIVersions.Has "..."` checks (automatically exposing optional CRD capabilities like `monitoring.coreos.com/v1` during feature extraction), `required`/`fail` guards and `sha256sum` ConfigMap/Secret rollout idioms.
    - Probes `engine.Render` with empty values on candidate required paths when `enabled=true`: if Helm's `{{ required "ingress.host is required!" .Values.ingress.host }}` fires, `Analyzer` automatically marks `host` as **required** in the generated `FeatureDefinition` OpenAPI schema and preserves the upstream validation message!
 
 ---
@@ -424,18 +425,28 @@ kiln import inspect helm \
   --version 8.8.2
 ```
 
-Outputs detected CRDs, hooks, non-deterministic templates (if any) and candidate feature groups (`ingress`, `persistence`, `serviceMonitor`, `sidecar.dashboards`) with their discovered parameter names, types and defaults.
+Outputs detected CRDs, hooks, non-deterministic templates (if any) and candidate feature groups (`ingress`, `persistence`, `serviceMonitor`, `sidecar-dashboards`) with their discovered parameter names, types and defaults.
 
 ### 2. Import chart & generate KRM functions (`kiln import helm`)
 
+By default (`--auto-features=true`), `kiln import helm` automatically discovers and extracts all active boolean chart feature toggles into KRM `FeatureDefinition` and `ApplyFeature` resources:
+
 ```bash
+# Automatic discovery & extraction of all chart features:
+kiln import helm \
+  --repo https://argoproj.github.io/argo-helm \
+  --chart argo-cd \
+  --namespace argocd \
+  --output ./packages/argocd
+
+# Or extract only specific features via --extract-feature (or disable extraction via --auto-features=false):
 kiln import helm \
   --repo https://grafana.github.io/helm-charts \
   --chart grafana \
   --version 8.8.2 \
   --namespace monitoring \
-  --extract-feature ingress:ingress.enabled=true \
-  --extract-feature persistence:persistence.enabled=true \
+  --extract-feature ingress \
+  --extract-feature persistence \
   --output ./packages/grafana
 ```
 

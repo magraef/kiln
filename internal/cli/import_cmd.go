@@ -41,6 +41,7 @@ type importHelmFlags struct {
 	valuesFiles       []string
 	setValues         []string
 	extractFeatures   []string
+	autoFeatures      bool
 	skipCRDs          bool
 	includeTests      bool
 	hookPolicy        string
@@ -57,7 +58,8 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 		Use:   "helm",
 		Short: "Import a Helm chart into a Kpt package and generate KRM feature functions",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			spec, err := buildHelmImportSpec(flags)
+			autoChanged := cmd.Flags().Changed("auto-features")
+			spec, err := buildHelmImportSpec(flags, autoChanged)
 			if err != nil {
 				return err
 			}
@@ -83,7 +85,8 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	f.StringArrayVarP(&flags.apiVersions, "api-version", "a", nil, "Extra API versions exposed via .Capabilities.APIVersions")
 	f.StringArrayVarP(&flags.valuesFiles, "values", "f", nil, "Base Helm values YAML files")
 	f.StringArrayVar(&flags.setValues, "set", nil, "Base Helm value overrides (key1=val1,key2=val2)")
-	f.StringArrayVar(&flags.extractFeatures, "extract-feature", nil, "Extract chart feature into KRM FeatureDefinition (<name> or <name>:<key=val,...>)")
+	f.StringArrayVar(&flags.extractFeatures, "extract-feature", nil, "Extract specific chart feature into KRM FeatureDefinition (<name> or <name>:<key=val,...>)")
+	f.BoolVar(&flags.autoFeatures, "auto-features", true, "Automatically discover and extract chart feature toggles into KRM functions")
 	f.BoolVar(&flags.skipCRDs, "skip-crds", false, "Do not extract CRDs from chart crds/ directories")
 	f.BoolVar(&flags.includeTests, "include-tests", false, "Retain Helm test hook resources")
 	f.StringVar(&flags.hookPolicy, "hook-policy", "translate", "Helm hook policy: translate | strip | fail")
@@ -97,7 +100,7 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	return cmd
 }
 
-func buildHelmImportSpec(flags *importHelmFlags) (helm.Spec, error) {
+func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm.Spec, error) {
 	hookPolicy, err := helm.ParseHookPolicy(flags.hookPolicy)
 	if err != nil {
 		return helm.Spec{}, err
@@ -123,6 +126,12 @@ func buildHelmImportSpec(flags *importHelmFlags) (helm.Spec, error) {
 		features[fi.Name] = fi
 	}
 
+	autoExtract := flags.autoFeatures
+	if len(features) > 0 && !autoFeaturesChanged {
+		// Explicit --extract-feature flags act as a targeted selection unless --auto-features is also explicitly set.
+		autoExtract = false
+	}
+
 	return helm.Spec{
 		Source: helm.ChartSource{
 			Repo:              flags.repo,
@@ -144,6 +153,7 @@ func buildHelmImportSpec(flags *importHelmFlags) (helm.Spec, error) {
 		BaseValues:           baseValues,
 		ValuesFiles:          flags.valuesFiles,
 		Features:             features,
+		AutoExtractFeatures:  autoExtract,
 		IsStrict:             flags.isStrict,
 		KeepOriginAnnotation: flags.keepOriginAnno,
 	}, nil
@@ -159,9 +169,6 @@ func parseExtractFeatureFlag(raw string) (helm.FeatureInput, error) {
 	if colonIdx < 0 {
 		return helm.FeatureInput{
 			Name: trimmed,
-			EnableValues: map[string]any{
-				trimmed + ".enabled": true,
-			},
 		}, nil
 	}
 

@@ -58,7 +58,7 @@ func InjectSentinels(
 ) (map[string]any, error) {
 	vals := MergeMaps(baseValues, spec.EnableValues)
 
-	// Set nested boolean sub-toggles first (defaulting to false unless overridden)
+	// Set boolean parameters to their chart defaults unless explicitly overridden.
 	paramNames := make([]string, 0, len(spec.Params))
 	for name := range spec.Params {
 		paramNames = append(paramNames, name)
@@ -82,11 +82,6 @@ func InjectSentinels(
 	}
 
 	for _, b := range bindings {
-		if b.Spec.TogglePath != "" {
-			if toggleActive, ok := boolOverrides[b.Spec.TogglePath]; !ok || !toggleActive {
-				// Still inject sentinel in case chart places it conditionally once toggle is enabled
-			}
-		}
 		probeVal := b.ProbeA
 		if useProbeB {
 			probeVal = b.ProbeB
@@ -100,6 +95,7 @@ func InjectSentinels(
 
 func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.ParamSpec) SentinelBinding {
 	slug := sanitizeSentinelSlug(featureName + "-" + paramName)
+	offset := (idx * 10) % 20000
 
 	// Enum-constrained parameters cannot always use synthetic strings if templates assert on enum values.
 	if len(p.Enum) >= 2 {
@@ -117,8 +113,8 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 
 	switch {
 	case p.Type == "integer":
-		a := 31801 + (idx * 10)
-		b := 31802 + (idx * 10)
+		a := 31801 + offset
+		b := 31802 + offset
 		return SentinelBinding{
 			ParamName: paramName,
 			Spec:      p,
@@ -129,8 +125,8 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 		}
 
 	case p.Type == "number":
-		a := 31801.25 + float64(idx*10)
-		b := 31802.25 + float64(idx*10)
+		a := 31801.25 + float64(offset)
+		b := 31802.25 + float64(offset)
 		return SentinelBinding{
 			ParamName: paramName,
 			Spec:      p,
@@ -141,8 +137,8 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 		}
 
 	case p.Format == "quantity" || p.Type == "quantity":
-		a := fmt.Sprintf("%dMi", 98701+(idx*10))
-		b := fmt.Sprintf("%dMi", 98702+(idx*10))
+		a := fmt.Sprintf("%dMi", 98701+offset)
+		b := fmt.Sprintf("%dMi", 98702+offset)
 		return SentinelBinding{
 			ParamName: paramName,
 			Spec:      p,
