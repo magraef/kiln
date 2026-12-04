@@ -1022,14 +1022,20 @@ func reconcileOptionalMapDiffs(
 			continue
 		}
 
-		if hasBase && hasOpt {
-			bSub, okB := vb.(map[string]any)
+		if hasOpt {
 			oSub, okO := vo.(map[string]any)
-			if okB && okO {
-				reconcileOptionalMapDiffs(bSub, oSub, currPath, optSpecs, singleParam, nonDetPaths, patches)
-				continue
+			if okO {
+				if bSub, okB := vb.(map[string]any); hasBase && okB {
+					reconcileOptionalMapDiffs(bSub, oSub, currPath, optSpecs, singleParam, nonDetPaths, patches)
+					continue
+				}
+				if (hasBase && vb == nil) || len(findReferencedOptParams(oSub, optSpecs)) > 1 {
+					reconcileOptionalMapDiffs(map[string]any{}, oSub, currPath, optSpecs, singleParam, nonDetPaths, patches)
+					continue
+				}
 			}
-
+		}
+		if hasBase && hasOpt {
 			bSlice, okBS := vb.([]any)
 			oSlice, okOS := vo.([]any)
 			if okBS && okOS {
