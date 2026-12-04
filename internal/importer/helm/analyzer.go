@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
@@ -16,19 +17,27 @@ var (
 	checksumCallPattern = regexp.MustCompile(`\b(sha256sum|sha1sum)\b`)
 	apiVersionsHasRegex = regexp.MustCompile(`\.Capabilities\.APIVersions\.Has\s+["']([^"']+)["']`)
 	requiredGuardRegex  = regexp.MustCompile(`\b(required|fail)\b`)
-	helmDocsParamRegex  = regexp.MustCompile(`^#\s*@param\s+([A-Za-z0-9_.\[\]-]+)\s*(.*)$`)
+	helmDocsParamRegex  = regexp.MustCompile(`^#+\s*@param\s+([A-Za-z0-9_.\[\]-]+)\s*(.*)$`)
 	quantityValueRegex  = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T)?$`)
+
+	tmplActionRegex     = regexp.MustCompile(`\{\{-?\s*(.*?)\s*-?\}\}`)
+	valuesRefRegex      = regexp.MustCompile(`(?:\$|\.)Values\.([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)`)
+	relFieldRefRegex    = regexp.MustCompile(`(?:^|[\s(|])\.([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)`)
+	yamlIdentKeyRegex   = regexp.MustCompile(`^[a-z][A-Za-z0-9_-]*$`)
+	comparisonCallRegex = regexp.MustCompile(`\b(eq|ne|lt|le|gt|ge|has|hasKey|contains|regexMatch)\b`)
 )
 
-// freeformK8sMapKeys lists Kubernetes pod/resource boilerplate maps that should not be flattened
-// into scalar ApplyFeature parameters or treated as standalone feature groups.
+// freeformK8sMapKeys lists Kubernetes pod/resource boilerplate maps and Helm naming overrides
+// that should not be flattened into scalar ApplyFeature parameters or standalone feature groups.
 var freeformK8sMapKeys = map[string]bool{
 	"annotations":               true,
 	"podAnnotations":            true,
 	"serviceAnnotations":        true,
+	"serviceAccountAnnotations": true,
 	"labels":                    true,
 	"podLabels":                 true,
 	"serviceLabels":             true,
+	"additionalLabels":          true,
 	"extraLabels":               true,
 	"commonLabels":              true,
 	"nodeSelector":              true,
@@ -56,6 +65,25 @@ var freeformK8sMapKeys = map[string]bool{
 	"sidecars":                  true,
 	"lifecycle":                 true,
 	"imagePullSecrets":          true,
+	"extraArgs":                 true,
+	"extraObjects":              true,
+	"nameOverride":              true,
+	"fullnameOverride":          true,
+}
+
+var proseCommentStopKeys = map[string]bool{
+	"ref":     true,
+	"http":    true,
+	"https":   true,
+	"note":    true,
+	"warning": true,
+	"todo":    true,
+	"fixme":   true,
+	"see":     true,
+	"example": true,
+	"default": true,
+	"eg":      true,
+	"ie":      true,
 }
 
 // TemplateHazards summarizes static template findings across a chart and its subcharts.
@@ -76,6 +104,32 @@ type jsonSchemaNode struct {
 	Required    []string                  `json:"required"`
 	Properties  map[string]jsonSchemaNode `json:"properties"`
 	Items       *jsonSchemaNode           `json:"items"`
+}
+
+type commentedExample struct {
+	kind        string // "boolean", "integer", "number", "quantity", "string", "stringSlice", "mapSlice"
+	description string
+}
+
+type templatePathUsage struct {
+	seenInCondition   bool
+	seenInComparison  bool
+	interpolated      bool
+	interpolatedPlain bool
+	inBase64          bool
+	inRange           bool
+	inMapRange        bool
+	rangeHasHostField bool
+	rangeHasSecret    bool
+	rangeHasOther     bool
+	inToYaml          bool
+}
+
+type valuesAnalysisContext struct {
+	comments map[string]string
+	examples map[string]commentedExample
+	usages   map[string]*templatePathUsage
+	schema   *jsonSchemaNode
 }
 
 // ScanTemplates inspects all chart and subchart templates for `lookup` calls, `sha256sum` idioms,
@@ -115,21 +169,33 @@ func ScanTemplates(chrt *chart.Chart) TemplateHazards {
 	}
 	walk(chrt)
 
-	lookups := sortedStringKeys(lookupSet)
-	apiVers := sortedStringKeys(apiVerSet)
-
 	return TemplateHazards{
-		LookupTemplates:       lookups,
+		LookupTemplates:       sortedStringKeys(lookupSet),
 		HasChecksumIdiom:      hasChecksum,
-		DiscoveredAPIVersions: apiVers,
+		DiscoveredAPIVersions: sortedStringKeys(apiVerSet),
 		HasRequiredGuard:      hasRequiredGuard,
 	}
 }
 
-// DiscoverCandidateFeatures inspects chart values, values.schema.json, and helm-docs comments
-// to discover top-level and nested boolean `.enabled` / `.install` feature groups with their parameters.
+// CoalesceChartValues merges subchart defaults under each dependency's name beneath the parent chart's Values.
+func CoalesceChartValues(chrt *chart.Chart) map[string]any {
+	if chrt == nil {
+		return map[string]any{}
+	}
+	subMerged := map[string]any{}
+	for _, sub := range chrt.Dependencies() {
+		if sub == nil || sub.Name() == "" {
+			continue
+		}
+		subMerged[sub.Name()] = CoalesceChartValues(sub)
+	}
+	return MergeMaps(subMerged, chrt.Values)
+}
+
+// DiscoverCandidateFeatures inspects chart values, subchart defaults, templates, values.schema.json,
+// and comments to discover boolean feature groups with their configurable parameters.
 func DiscoverCandidateFeatures(chrt *chart.Chart, rawValuesYAML string) []CandidateFeature {
-	return DiscoverCandidateFeaturesWithValues(chrt, chrt.Values, rawValuesYAML)
+	return DiscoverCandidateFeaturesWithValues(chrt, CoalesceChartValues(chrt), rawValuesYAML)
 }
 
 // DiscoverCandidateFeaturesWithValues discovers candidate boolean feature groups against an effective
@@ -139,11 +205,11 @@ func DiscoverCandidateFeaturesWithValues(
 	effectiveValues map[string]any,
 	rawValuesYAML string,
 ) []CandidateFeature {
-	comments := parseValuesComments(rawValuesYAML)
-	schemaRoot := parseJSONSchema(chrt.Schema)
+	mergedEffective := MergeMaps(CoalesceChartValues(chrt), effectiveValues)
+	actx := buildValuesAnalysisContext(chrt, rawValuesYAML)
 
 	candidates := []CandidateFeature{}
-	discoverFeaturesInMap(effectiveValues, "", 0, comments, schemaRoot, &candidates)
+	discoverFeaturesInMap(mergedEffective, "", 0, actx, &candidates)
 
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].Name < candidates[j].Name
@@ -151,8 +217,8 @@ func DiscoverCandidateFeaturesWithValues(
 	return candidates
 }
 
-// ResolveFeatureSpecs enriches caller-provided FeatureInputs using chart values, JSON schema metadata,
-// doc comments, discovered API versions, and dynamic `required` guard probing.
+// ResolveFeatureSpecs enriches caller-provided FeatureInputs using chart values, subchart defaults,
+// template `.Values` references, JSON schema metadata, doc comments, and `required` guard probing.
 func ResolveFeatureSpecs(
 	chrt *chart.Chart,
 	rawValuesYAML string,
@@ -164,9 +230,8 @@ func ResolveFeatureSpecs(
 	}
 
 	hazards := ScanTemplates(chrt)
-	comments := parseValuesComments(rawValuesYAML)
-	schemaRoot := parseJSONSchema(chrt.Schema)
-	mergedDefaults := MergeMaps(chrt.Values, baseReq.Values)
+	actx := buildValuesAnalysisContext(chrt, rawValuesYAML)
+	mergedDefaults := MergeMaps(CoalesceChartValues(chrt), baseReq.Values)
 
 	resolved := make(map[string]kilnv1alpha1.FeatureSpec, len(inputs))
 	names := make([]string, 0, len(inputs))
@@ -177,7 +242,7 @@ func ResolveFeatureSpecs(
 
 	for _, name := range names {
 		in := inputs[name]
-		spec, err := resolveSingleFeature(chrt, hazards, mergedDefaults, comments, schemaRoot, baseReq, name, in)
+		spec, err := resolveSingleFeature(chrt, hazards, mergedDefaults, actx, baseReq, name, in)
 		if err != nil {
 			return nil, fmt.Errorf("resolving feature %q: %w", name, err)
 		}
@@ -186,12 +251,29 @@ func ResolveFeatureSpecs(
 	return resolved, nil
 }
 
+func buildValuesAnalysisContext(chrt *chart.Chart, rawValuesYAML string) valuesAnalysisContext {
+	comments, examples := collectAllValuesMetadata(chrt, rawValuesYAML)
+	var schemaRoot *jsonSchemaNode
+	var usages map[string]*templatePathUsage
+	if chrt != nil {
+		schemaRoot = parseJSONSchema(chrt.Schema)
+		usages = scanTemplateValueUsages(chrt)
+	} else {
+		usages = map[string]*templatePathUsage{}
+	}
+	return valuesAnalysisContext{
+		comments: comments,
+		examples: examples,
+		usages:   usages,
+		schema:   schemaRoot,
+	}
+}
+
 func resolveSingleFeature(
 	chrt *chart.Chart,
 	hazards TemplateHazards,
 	mergedDefaults map[string]any,
-	comments map[string]string,
-	schemaRoot *jsonSchemaNode,
+	actx valuesAnalysisContext,
 	baseReq RenderRequest,
 	featureName string,
 	in FeatureInput,
@@ -235,20 +317,23 @@ func resolveSingleFeature(
 	desc := strings.TrimSpace(in.Description)
 	if desc == "" && prefix != "" {
 		desc = firstNonEmpty(
-			comments[prefix+"."+toggleKey],
-			comments[prefix],
-			lookupSchemaDescription(schemaRoot, prefix),
+			actx.comments[prefix+"."+toggleKey],
+			actx.comments[prefix],
+			lookupSchemaDescription(actx.schema, prefix),
 			fmt.Sprintf("Enable %s capability", featureName),
 		)
 	}
 
 	params := map[string]kilnv1alpha1.ParamSpec{}
+	var featureSubMap map[string]any
 	if prefix != "" {
 		if subVal, ok := GetHelmPath(mergedDefaults, prefix); ok {
 			if subMap, isMap := subVal.(map[string]any); isMap {
-				collectAutoParams(subMap, prefix, "", toggleKey, defaultEnabled, comments, schemaRoot, params)
+				featureSubMap = subMap
+				collectAutoParams(subMap, prefix, "", toggleKey, defaultEnabled, actx, params)
 			}
 		}
+		collectTemplateReferencedParams(prefix, toggleKey, defaultEnabled, featureSubMap, actx, params)
 	}
 
 	for paramName, pIn := range in.Params {
@@ -263,7 +348,7 @@ func resolveSingleFeature(
 		if pDef == nil {
 			pDef = existing.Default
 		}
-		if pDef == nil {
+		if pDef == nil && helmPath != "" {
 			if v, ok := GetHelmPath(mergedDefaults, helmPath); ok {
 				pDef = v
 			}
@@ -277,7 +362,7 @@ func resolveSingleFeature(
 			Type:        pType,
 			Format:      pFmt,
 			Pattern:     existing.Pattern,
-			Description: firstNonEmpty(pIn.Description, existing.Description, comments[helmPath]),
+			Description: firstNonEmpty(pIn.Description, existing.Description, actx.comments[helmPath]),
 			Default:     pDef,
 			Enum:        existing.Enum,
 			Required:    isReq,
@@ -314,7 +399,13 @@ func probeRequiredGuards(
 	hasCandidate := false
 	baselineValues := MergeMaps(baseReq.Values, enableVals)
 	for name, p := range params {
+		if p.HelmPath == "" {
+			continue
+		}
 		if p.Type == "string" && isEmptyDefault(p.Default) {
+			if p.TogglePath != "" && strings.Contains(p.HelmPath, "[") {
+				continue
+			}
 			_ = SetHelmPath(baselineValues, p.HelmPath, sentinelValueA(name, p))
 			if !p.Required && p.TogglePath == "" {
 				hasCandidate = true
@@ -327,17 +418,25 @@ func probeRequiredGuards(
 
 	apis := mergeUniqueStrings(baseReq.APIVersions, extraAPIs)
 
-	// Verify baselineValues renders cleanly first so mutually exclusive chart guards
-	// do not falsely mark every empty string parameter as required.
-	checkReq := RenderRequest{
+	// Fast path: if enabling the feature with default empty strings already renders without error,
+	// no `required`/`fail` guard blocks default activation.
+	defaultEnableReq := RenderRequest{
 		ReleaseName: baseReq.ReleaseName,
 		Namespace:   baseReq.Namespace,
 		KubeVersion: baseReq.KubeVersion,
 		APIVersions: apis,
-		Values:      baselineValues,
+		Values:      MergeMaps(baseReq.Values, enableVals),
 		IncludeCRDs: false,
 		IsStrict:    baseReq.IsStrict,
 	}
+	if _, err := RenderChart(chrt, defaultEnableReq); err == nil {
+		return
+	}
+
+	// Verify baselineValues renders cleanly first so mutually exclusive chart guards
+	// do not falsely mark every empty string parameter as required.
+	checkReq := defaultEnableReq
+	checkReq.Values = baselineValues
 	if _, err := RenderChart(chrt, checkReq); err != nil {
 		return
 	}
@@ -345,7 +444,7 @@ func probeRequiredGuards(
 	paramNames := sortedStringKeys(params)
 	for _, name := range paramNames {
 		p := params[name]
-		if p.Required || p.Type != "string" || !isEmptyDefault(p.Default) {
+		if p.Required || p.HelmPath == "" || p.Type != "string" || !isEmptyDefault(p.Default) {
 			continue
 		}
 		if p.TogglePath != "" {
@@ -390,8 +489,7 @@ func discoverFeaturesInMap(
 	m map[string]any,
 	prefix string,
 	depth int,
-	comments map[string]string,
-	schemaRoot *jsonSchemaNode,
+	actx valuesAnalysisContext,
 	out *[]CandidateFeature,
 ) {
 	keys := make([]string, 0, len(m))
@@ -416,7 +514,9 @@ func discoverFeaturesInMap(
 		toggleKey, toggleDefault, hasToggle := detectMapFeatureToggle(subMap, depth)
 		if hasToggle {
 			paramMap := map[string]kilnv1alpha1.ParamSpec{}
-			collectAutoParams(subMap, currPath, "", toggleKey, toggleDefault, comments, schemaRoot, paramMap)
+			collectAutoParams(subMap, currPath, "", toggleKey, toggleDefault, actx, paramMap)
+			collectTemplateReferencedParams(currPath, toggleKey, toggleDefault, subMap, actx, paramMap)
+
 			candParams := make([]CandidateParam, 0, len(paramMap))
 			for _, pn := range sortedStringKeys(paramMap) {
 				ps := paramMap[pn]
@@ -436,9 +536,9 @@ func discoverFeaturesInMap(
 				ToggleHelmPath: currPath + "." + toggleKey,
 				DefaultEnabled: toggleDefault,
 				Description: firstNonEmpty(
-					comments[currPath+"."+toggleKey],
-					comments[currPath],
-					lookupSchemaDescription(schemaRoot, currPath),
+					actx.comments[currPath+"."+toggleKey],
+					actx.comments[currPath],
+					lookupSchemaDescription(actx.schema, currPath),
 				),
 				Params: candParams,
 			})
@@ -452,7 +552,7 @@ func discoverFeaturesInMap(
 		}
 
 		if depth < maxFeatureDiscoveryDepth {
-			discoverFeaturesInMap(subMap, currPath, depth+1, comments, schemaRoot, out)
+			discoverFeaturesInMap(subMap, currPath, depth+1, actx, out)
 		}
 	}
 }
@@ -470,7 +570,22 @@ func detectMapFeatureToggle(m map[string]any, depth int) (string, bool, bool) {
 			}
 		}
 	}
+	if createRaw, hasCreate := m["create"]; hasCreate {
+		if createBool, isBool := createRaw.(bool); isBool && !createBool {
+			return "create", false, true
+		}
+	}
 	return "", false, false
+}
+
+func hasChildFeatureToggle(m map[string]any) bool {
+	if _, ok := m["enabled"].(bool); ok {
+		return true
+	}
+	if createBool, ok := m["create"].(bool); ok && !createBool {
+		return true
+	}
+	return false
 }
 
 func collectAutoParams(
@@ -479,8 +594,7 @@ func collectAutoParams(
 	paramPrefix string,
 	rootToggleKey string,
 	skipChildFeatures bool,
-	comments map[string]string,
-	schemaRoot *jsonSchemaNode,
+	actx valuesAnalysisContext,
 	dst map[string]kilnv1alpha1.ParamSpec,
 ) {
 	keys := make([]string, 0, len(m))
@@ -507,9 +621,23 @@ func collectAutoParams(
 		switch typed := val.(type) {
 		case string, int, int64, float64, bool:
 			if paramPrefix != "" && k == "enabled" {
-				// Nested sub-toggle (e.g. tls.enabled or serviceMonitor.enabled)
-				dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, "", comments, schemaRoot)
+				dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, "", actx)
 				continue
+			}
+			if _, isBool := typed.(bool); !isBool {
+				if u := actx.usages[fullHelmPath]; u != nil {
+					// Skip base64-only Secret parameters (`b64enc`) that cannot hold plaintext `${params.x}` in `Secret.data`.
+					if u.inBase64 && !u.interpolatedPlain {
+						continue
+					}
+					// Skip template-branching selector strings (e.g. `eq .Values.mode "standalone"`)
+					// unless `values.schema.json` provides explicit `enum` values.
+					if u.seenInComparison && !u.interpolated {
+						if sNode, _ := lookupSchemaProperty(actx.schema, fullHelmPath); sNode == nil || len(sNode.Enum) < 2 {
+							continue
+						}
+					}
+				}
 			}
 			togglePath := ""
 			if paramPrefix != "" {
@@ -517,27 +645,301 @@ func collectAutoParams(
 					togglePath = paramPrefix + ".enabled"
 				}
 			}
-			dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, togglePath, comments, schemaRoot)
+			dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, togglePath, actx)
 
 		case []any:
-			collectSliceParam(k, pName, fullHelmPath, typed, comments, schemaRoot, dst)
+			collectSliceParam(k, pName, fullHelmPath, typed, actx, dst)
 
 		case map[string]any:
 			if len(typed) == 0 {
 				continue
 			}
-			// When a parent feature is enabled by default, child maps with their own `.enabled`
-			// toggle are extracted as dedicated features (e.g. `server-ingress` under `server`),
+			// When a parent feature is enabled by default, child maps with their own toggle
+			// are extracted as dedicated features (e.g. `server-ingress` under `server`),
 			// so do not duplicate their parameters onto the parent feature.
-			if skipChildFeatures && k != "tls" {
-				if _, hasChildToggle := typed["enabled"].(bool); hasChildToggle {
-					continue
-				}
+			if skipChildFeatures && k != "tls" && hasChildFeatureToggle(typed) {
+				continue
 			}
 			if strings.Count(pName, ".") >= 3 {
 				continue
 			}
-			collectAutoParams(typed, fullHelmPath, pName, rootToggleKey, skipChildFeatures, comments, schemaRoot, dst)
+			collectAutoParams(typed, fullHelmPath, pName, rootToggleKey, skipChildFeatures, actx, dst)
+		}
+	}
+}
+
+// collectTemplateReferencedParams discovers feature parameters referenced directly in chart templates
+// (`{{ .Values.<prefix>.<param> }}`) that were commented out or omitted from `values.yaml`.
+func collectTemplateReferencedParams(
+	prefix string,
+	rootToggleKey string,
+	skipChildFeatures bool,
+	featureSubMap map[string]any,
+	actx valuesAnalysisContext,
+	dst map[string]kilnv1alpha1.ParamSpec,
+) {
+	if len(actx.usages) == 0 || prefix == "" {
+		return
+	}
+
+	dotPrefix := prefix + "."
+	usagePaths := make([]string, 0)
+	for p := range actx.usages {
+		if strings.HasPrefix(p, dotPrefix) {
+			usagePaths = append(usagePaths, p)
+		}
+	}
+	sort.Strings(usagePaths)
+	if len(usagePaths) == 0 {
+		return
+	}
+
+	// Build lookup sets for already-collected HelmPaths and non-leaf prefixes.
+	coveredHelmPaths := map[string]bool{}
+	for _, spec := range dst {
+		if spec.HelmPath == "" {
+			continue
+		}
+		coveredHelmPaths[spec.HelmPath] = true
+		if bracketIdx := strings.IndexByte(spec.HelmPath, '['); bracketIdx > 0 {
+			coveredHelmPaths[spec.HelmPath[:bracketIdx]] = true
+		}
+	}
+
+	hasDeeperUsage := map[string]bool{}
+	for _, p := range usagePaths {
+		parts := strings.Split(strings.TrimPrefix(p, dotPrefix), ".")
+		for i := 1; i < len(parts); i++ {
+			parent := prefix + "." + strings.Join(parts[:i], ".")
+			hasDeeperUsage[parent] = true
+		}
+	}
+
+	for _, fullPath := range usagePaths {
+		if coveredHelmPaths[fullPath] {
+			continue
+		}
+		rel := strings.TrimPrefix(fullPath, dotPrefix)
+		if rel == "" || rel == rootToggleKey || rel == "enabled" {
+			continue
+		}
+		if strings.Count(rel, ".") >= 3 {
+			continue
+		}
+
+		segments := strings.Split(rel, ".")
+		skip := false
+		for _, seg := range segments {
+			if !isValidParamKeySegment(seg) || freeformK8sMapKeys[seg] {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+
+		// Do not absorb parameters belonging to standalone child features of default-enabled parents.
+		if skipChildFeatures && featureSubMap != nil && segments[0] != "tls" {
+			if childMap, ok := featureSubMap[segments[0]].(map[string]any); ok && hasChildFeatureToggle(childMap) {
+				continue
+			}
+		}
+		// Skip if values.yaml already defines a non-nil map at this path.
+		if featureSubMap != nil {
+			if existingVal, exists := GetHelmPath(featureSubMap, rel); exists {
+				if _, isMap := existingVal.(map[string]any); isMap {
+					continue
+				}
+			}
+		}
+
+		usage := actx.usages[fullPath]
+		leaf := segments[len(segments)-1]
+
+		// Handle commented/omitted `hosts` slice under ingress features.
+		if leaf == "hosts" {
+			hostKey := "host"
+			if len(segments) > 1 {
+				hostKey = strings.Join(segments[:len(segments)-1], ".") + ".host"
+			}
+			if _, exists := dst[hostKey]; exists {
+				continue
+			}
+			hostHelmPath := fullPath + "[0]"
+			if usage.rangeHasHostField || actx.examples[fullPath].kind == "mapSlice" {
+				hostHelmPath = fullPath + "[0].host"
+			}
+			dst[hostKey] = kilnv1alpha1.ParamSpec{
+				HelmPath:    hostHelmPath,
+				Type:        "string",
+				Format:      "hostname",
+				Default:     "",
+				Description: firstNonEmpty(actx.comments[fullPath], actx.examples[fullPath].description, "Primary hostname"),
+			}
+			coveredHelmPaths[fullPath] = true
+			continue
+		}
+
+		// Handle commented/omitted `tls` slice under ingress features.
+		if leaf == "tls" && isIngressLikePrefix(prefix) {
+			if _, hasBoolTLS := dst[rel]; hasBoolTLS {
+				continue
+			}
+			// If template uses `tls` purely as a boolean condition (without `toYaml` or `range`)
+			// and values.yaml comments don't show a slice of maps, expose it as boolean.
+			ex := actx.examples[fullPath]
+			if usage.seenInCondition && !usage.inToYaml && !usage.inRange && ex.kind != "mapSlice" && !usage.rangeHasSecret {
+				dst[rel] = kilnv1alpha1.ParamSpec{
+					HelmPath:    fullPath,
+					Type:        "boolean",
+					Default:     false,
+					Description: firstNonEmpty(actx.comments[fullPath], ex.description),
+				}
+				continue
+			}
+			addSliceBackedIngressTLSParams(rel, fullPath, actx, dst)
+			coveredHelmPaths[fullPath] = true
+			continue
+		}
+
+		if hasDeeperUsage[fullPath] || usage.inMapRange || usage.inToYaml || (usage.inBase64 && !usage.interpolatedPlain) {
+			continue
+		}
+		if usage.inRange {
+			// Skip object slices (e.g. `paths: [{serviceName, servicePort}]`) that cannot take scalar sentinels.
+			continue
+		}
+		if usage.seenInComparison && !usage.interpolated {
+			continue
+		}
+
+		if _, exists := dst[rel]; exists {
+			continue
+		}
+		dst[rel] = inferTemplateScalarParam(rel, fullPath, usage, actx)
+	}
+}
+
+func inferTemplateScalarParam(
+	paramName string,
+	fullHelmPath string,
+	usage *templatePathUsage,
+	actx valuesAnalysisContext,
+) kilnv1alpha1.ParamSpec {
+	sNode, isRequired := lookupSchemaProperty(actx.schema, fullHelmPath)
+	ex := actx.examples[fullHelmPath]
+
+	pType := ""
+	pFormat := ""
+	var pattern string
+	var enumVals []any
+	var schemaDesc string
+
+	if sNode != nil {
+		pType = schemaNodeType(sNode)
+		pFormat = sNode.Format
+		pattern = sNode.Pattern
+		enumVals = sNode.Enum
+		schemaDesc = sNode.Description
+	}
+	if pType == "" && ex.kind != "" && ex.kind != "stringSlice" && ex.kind != "mapSlice" {
+		pType = ex.kind
+	}
+	if pType == "" {
+		if usage != nil && usage.seenInCondition && !usage.seenInComparison && !usage.interpolated {
+			pType = "boolean"
+		} else {
+			pType = inferTemplateParamTypeByName(paramName)
+		}
+	}
+	if pType == "quantity" {
+		pType = "string"
+		pFormat = "quantity"
+		if pattern == "" {
+			pattern = `^[0-9]+(\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei)?$`
+		}
+	}
+	if pFormat == "" {
+		pFormat = inferValueFormat(paramName, pType)
+	}
+
+	var defVal any
+	switch pType {
+	case "boolean":
+		defVal = false
+	case "integer":
+		defVal = 0
+	case "number":
+		defVal = 0.0
+	default:
+		defVal = ""
+	}
+
+	return kilnv1alpha1.ParamSpec{
+		HelmPath:    fullHelmPath,
+		Type:        pType,
+		Format:      pFormat,
+		Pattern:     pattern,
+		Description: firstNonEmpty(actx.comments[fullHelmPath], ex.description, schemaDesc),
+		Default:     defVal,
+		Enum:        enumVals,
+		Required:    isRequired,
+	}
+}
+
+func inferTemplateParamTypeByName(paramName string) string {
+	leaf := paramName
+	if idx := strings.LastIndexByte(paramName, '.'); idx >= 0 {
+		leaf = paramName[idx+1:]
+	}
+	lower := strings.ToLower(leaf)
+	switch {
+	case lower == "minavailable" || lower == "maxunavailable" ||
+		lower == "port" || lower == "targetport" || lower == "nodeport" ||
+		lower == "replicas" || lower == "replicacount" || lower == "parallelism":
+		return "integer"
+	case strings.HasSuffix(lower, "port") || strings.HasSuffix(lower, "seconds") ||
+		strings.HasSuffix(lower, "count") || strings.HasSuffix(lower, "replicas"):
+		return "integer"
+	case strings.HasPrefix(lower, "enable") || strings.HasPrefix(lower, "use") ||
+		strings.HasPrefix(lower, "allow") || strings.HasPrefix(lower, "disable") ||
+		lower == "insecure" || lower == "secure":
+		return "boolean"
+	case lower == "size" || lower == "storage":
+		return "quantity"
+	default:
+		return "string"
+	}
+}
+
+func isIngressLikePrefix(prefix string) bool {
+	lower := strings.ToLower(prefix)
+	return lower == "ingress" || strings.HasSuffix(lower, ".ingress") || strings.Contains(lower, "ingress")
+}
+
+func addSliceBackedIngressTLSParams(
+	tlsParamPrefix string,
+	fullTLSHelmPath string,
+	actx valuesAnalysisContext,
+	dst map[string]kilnv1alpha1.ParamSpec,
+) {
+	enabledKey := tlsParamPrefix + ".enabled"
+	secretKey := tlsParamPrefix + ".secretName"
+	if _, exists := dst[enabledKey]; !exists {
+		dst[enabledKey] = kilnv1alpha1.ParamSpec{
+			Type:        "boolean",
+			Default:     false,
+			Description: firstNonEmpty(actx.comments[fullTLSHelmPath], actx.examples[fullTLSHelmPath].description, "Enable TLS termination"),
+		}
+	}
+	if _, exists := dst[secretKey]; !exists {
+		dst[secretKey] = kilnv1alpha1.ParamSpec{
+			HelmPath:    fullTLSHelmPath + "[0].secretName",
+			Type:        "string",
+			Default:     "",
+			TogglePath:  enabledKey,
+			Description: "Kubernetes TLS Secret name",
 		}
 	}
 }
@@ -554,24 +956,30 @@ func collectSliceParam(
 	pName string,
 	fullHelmPath string,
 	items []any,
-	comments map[string]string,
-	schemaRoot *jsonSchemaNode,
+	actx valuesAnalysisContext,
 	dst map[string]kilnv1alpha1.ParamSpec,
 ) {
 	if len(items) == 0 {
-		// Common Helm pattern: `hosts: []` or `tls: []` under `ingress`
 		if key == "hosts" {
 			hostKey := "host"
 			if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
 				hostKey = pName[:idx] + ".host"
 			}
 			hostPath := fullHelmPath + "[0]"
+			if u := actx.usages[fullHelmPath]; u != nil && u.rangeHasHostField {
+				hostPath = fullHelmPath + "[0].host"
+			}
 			dst[hostKey] = kilnv1alpha1.ParamSpec{
 				HelmPath:    hostPath,
 				Type:        "string",
 				Format:      "hostname",
-				Description: firstNonEmpty(comments[fullHelmPath], "Primary hostname"),
+				Default:     "",
+				Description: firstNonEmpty(actx.comments[fullHelmPath], "Primary hostname"),
 			}
+			return
+		}
+		if key == "tls" && isIngressLikePrefix(fullHelmPath) {
+			addSliceBackedIngressTLSParams(pName, fullHelmPath, actx, dst)
 		}
 		return
 	}
@@ -583,14 +991,7 @@ func collectSliceParam(
 			if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
 				hostKey = pName[:idx] + ".host"
 			}
-			dst[hostKey] = buildScalarParamSpec(
-				hostKey,
-				fullHelmPath+"[0]",
-				first,
-				"",
-				comments,
-				schemaRoot,
-			)
+			dst[hostKey] = buildScalarParamSpec(hostKey, fullHelmPath+"[0]", first, "", actx)
 			return
 		}
 		strItems := make([]any, 0, len(items))
@@ -603,25 +1004,28 @@ func collectSliceParam(
 			HelmPath:    fullHelmPath,
 			Type:        "array",
 			Default:     strItems,
-			Description: comments[fullHelmPath],
+			Description: actx.comments[fullHelmPath],
 		}
 
 	case map[string]any:
-		// Common Helm pattern: `ingress.hosts[0].host` or `ingress.tls[0].secretName`
+		// Common Helm pattern: `ingress.hosts[0].host` (+ optional `paths[0].path` / `pathType`)
 		if key == "hosts" {
+			prefix := ""
+			if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
+				prefix = pName[:idx] + "."
+			}
 			if hostVal, hasHost := first["host"]; hasHost {
-				hostKey := "host"
-				if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
-					hostKey = pName[:idx] + ".host"
+				dst[prefix+"host"] = buildScalarParamSpec(prefix+"host", fullHelmPath+"[0].host", hostVal, "", actx)
+			}
+			if pathsSlice, hasPaths := first["paths"].([]any); hasPaths && len(pathsSlice) > 0 {
+				if firstPath, ok := pathsSlice[0].(map[string]any); ok {
+					if pathVal, hasP := firstPath["path"]; hasP {
+						dst[prefix+"path"] = buildScalarParamSpec(prefix+"path", fullHelmPath+"[0].paths[0].path", pathVal, "", actx)
+					}
+					if ptVal, hasPT := firstPath["pathType"]; hasPT {
+						dst[prefix+"pathType"] = buildScalarParamSpec(prefix+"pathType", fullHelmPath+"[0].paths[0].pathType", ptVal, "", actx)
+					}
 				}
-				dst[hostKey] = buildScalarParamSpec(
-					hostKey,
-					fullHelmPath+"[0].host",
-					hostVal,
-					"",
-					comments,
-					schemaRoot,
-				)
 			}
 			return
 		}
@@ -631,14 +1035,7 @@ func collectSliceParam(
 				if idx := strings.LastIndexByte(pName, '.'); idx > 0 {
 					secKey = pName[:idx] + ".tlsSecretName"
 				}
-				dst[secKey] = buildScalarParamSpec(
-					secKey,
-					fullHelmPath+"[0].secretName",
-					secVal,
-					"",
-					comments,
-					schemaRoot,
-				)
+				dst[secKey] = buildScalarParamSpec(secKey, fullHelmPath+"[0].secretName", secVal, "", actx)
 			}
 		}
 	}
@@ -649,10 +1046,9 @@ func buildScalarParamSpec(
 	helmPath string,
 	defaultVal any,
 	togglePath string,
-	comments map[string]string,
-	schemaRoot *jsonSchemaNode,
+	actx valuesAnalysisContext,
 ) kilnv1alpha1.ParamSpec {
-	sNode, isRequired := lookupSchemaProperty(schemaRoot, helmPath)
+	sNode, isRequired := lookupSchemaProperty(actx.schema, helmPath)
 	pType := inferValueType(paramName, defaultVal)
 	pFormat := inferValueFormat(paramName, pType)
 	var pattern string
@@ -683,7 +1079,7 @@ func buildScalarParamSpec(
 		Type:        pType,
 		Format:      pFormat,
 		Pattern:     pattern,
-		Description: firstNonEmpty(comments[helmPath], schemaDesc),
+		Description: firstNonEmpty(actx.comments[helmPath], schemaDesc),
 		Default:     defaultVal,
 		Enum:        enumVals,
 		Required:    isRequired,
@@ -699,7 +1095,7 @@ func inferFeatureToggle(featureName string, enableVals map[string]any) (string, 
 }
 
 func findNestedTogglePath(m map[string]any, prefix string) (string, string) {
-	for _, toggleKey := range []string{"enabled", "install"} {
+	for _, toggleKey := range []string{"enabled", "install", "create"} {
 		if _, ok := m[toggleKey].(bool); ok && prefix != "" {
 			return prefix, toggleKey
 		}
@@ -710,7 +1106,7 @@ func findNestedTogglePath(m map[string]any, prefix string) (string, string) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		for _, toggleKey := range []string{"enabled", "install"} {
+		for _, toggleKey := range []string{"enabled", "install", "create"} {
 			suffix := "." + toggleKey
 			if strings.HasSuffix(k, suffix) {
 				p := strings.TrimSuffix(k, suffix)
@@ -792,36 +1188,386 @@ func inferValueFormat(paramName, pType string) string {
 	return ""
 }
 
-func parseValuesComments(raw string) map[string]string {
-	out := map[string]string{}
+func scanTemplateValueUsages(chrt *chart.Chart) map[string]*templatePathUsage {
+	usages := map[string]*templatePathUsage{}
+	getUsage := func(p string) *templatePathUsage {
+		u, exists := usages[p]
+		if !exists {
+			u = &templatePathUsage{}
+			usages[p] = u
+		}
+		return u
+	}
+
+	type blockScope struct {
+		kind       string // "with", "range", "other"
+		valuesPath string
+	}
+
+	var walk func(c *chart.Chart, subPrefix string)
+	walk = func(c *chart.Chart, subPrefix string) {
+		for _, tmpl := range c.Templates {
+			if tmpl == nil {
+				continue
+			}
+			text := string(tmpl.Data)
+			matches := tmplActionRegex.FindAllStringSubmatch(text, -1)
+			var stack []blockScope
+
+			qualify := func(p string) string {
+				if subPrefix == "" {
+					return p
+				}
+				return subPrefix + "." + p
+			}
+
+			currentWithPrefix := func() string {
+				for i := len(stack) - 1; i >= 0; i-- {
+					if stack[i].kind == "with" && stack[i].valuesPath != "" {
+						return stack[i].valuesPath
+					}
+					if stack[i].kind == "range" {
+						return ""
+					}
+				}
+				return ""
+			}
+
+			currentRangePath := func() string {
+				for i := len(stack) - 1; i >= 0; i-- {
+					if stack[i].kind == "range" {
+						return stack[i].valuesPath
+					}
+				}
+				return ""
+			}
+
+			for _, m := range matches {
+				if len(m) < 2 {
+					continue
+				}
+				expr := strings.TrimSpace(m[1])
+				if expr == "" || strings.HasPrefix(expr, "/*") {
+					continue
+				}
+
+				switch {
+				case expr == "end" || strings.HasPrefix(expr, "end "):
+					if len(stack) > 0 {
+						stack = stack[:len(stack)-1]
+					}
+					continue
+
+				case strings.HasPrefix(expr, "with "):
+					valRefs := valuesRefRegex.FindAllStringSubmatch(expr, -1)
+					wPath := ""
+					if len(valRefs) == 1 {
+						wPath = qualify(valRefs[0][1])
+						getUsage(wPath).seenInCondition = true
+					}
+					stack = append(stack, blockScope{kind: "with", valuesPath: wPath})
+					continue
+
+				case strings.HasPrefix(expr, "range "):
+					valRefs := valuesRefRegex.FindAllStringSubmatch(expr, -1)
+					rPath := ""
+					if len(valRefs) == 1 {
+						rPath = qualify(valRefs[0][1])
+						u := getUsage(rPath)
+						u.inRange = true
+						if assignIdx := strings.Index(expr, ":="); assignIdx > 0 && strings.Contains(expr[:assignIdx], ",") {
+							u.inMapRange = true
+						}
+					}
+					stack = append(stack, blockScope{kind: "range", valuesPath: rPath})
+					continue
+
+				case strings.HasPrefix(expr, "if "):
+					stack = append(stack, blockScope{kind: "other"})
+
+				case strings.HasPrefix(expr, "define ") || strings.HasPrefix(expr, "block "):
+					stack = append(stack, blockScope{kind: "other"})
+				}
+
+				isCond := strings.HasPrefix(expr, "if ") || strings.HasPrefix(expr, "else if ")
+				hasComp := comparisonCallRegex.MatchString(expr)
+				hasToYaml := strings.Contains(expr, "toYaml")
+				hasB64 := strings.Contains(expr, "b64enc")
+
+				for _, vm := range valuesRefRegex.FindAllStringSubmatch(expr, -1) {
+					fullP := qualify(vm[1])
+					u := getUsage(fullP)
+					if isCond {
+						u.seenInCondition = true
+						if hasComp {
+							u.seenInComparison = true
+						}
+					} else {
+						u.interpolated = true
+						if hasB64 {
+							u.inBase64 = true
+						} else {
+							u.interpolatedPlain = true
+						}
+					}
+					if hasToYaml {
+						u.inToYaml = true
+					}
+				}
+
+				// Inspect active `range` body field accesses (e.g. `.host` vs `.secretName` vs scalar `.`)
+				if rPath := currentRangePath(); rPath != "" {
+					ru := getUsage(rPath)
+					for _, fm := range relFieldRefRegex.FindAllStringSubmatch(expr, -1) {
+						fld := fm[1]
+						if strings.HasPrefix(fld, "Values.") || strings.HasPrefix(fld, "Release.") ||
+							strings.HasPrefix(fld, "Chart.") || strings.HasPrefix(fld, "Capabilities.") ||
+							strings.HasPrefix(fld, "Template.") {
+							continue
+						}
+						switch fld {
+						case "host":
+							ru.rangeHasHostField = true
+						case "secretName":
+							ru.rangeHasSecret = true
+						case "hosts":
+							// part of IngressTLS
+						default:
+							ru.rangeHasOther = true
+						}
+					}
+				}
+
+				// Inspect active `with .Values.<X>` scalar dot or relative field references
+				if wPfx := currentWithPrefix(); wPfx != "" {
+					wu := getUsage(wPfx)
+					if hasToYaml && (strings.Contains(expr, "toYaml .") || strings.Contains(expr, "| toYaml")) {
+						wu.inToYaml = true
+					}
+					if expr == "." || strings.HasPrefix(expr, ". |") || strings.Contains(expr, "tpl .") {
+						wu.interpolated = true
+						if hasB64 {
+							wu.inBase64 = true
+						} else {
+							wu.interpolatedPlain = true
+						}
+					}
+					for _, fm := range relFieldRefRegex.FindAllStringSubmatch(expr, -1) {
+						fld := fm[1]
+						if strings.HasPrefix(fld, "Values.") || strings.HasPrefix(fld, "Release.") ||
+							strings.HasPrefix(fld, "Chart.") || strings.HasPrefix(fld, "Capabilities.") ||
+							strings.HasPrefix(fld, "Template.") {
+							continue
+						}
+						subU := getUsage(wPfx + "." + fld)
+						if isCond {
+							subU.seenInCondition = true
+							if hasComp {
+								subU.seenInComparison = true
+							}
+						} else {
+							subU.interpolated = true
+							if hasB64 {
+								subU.inBase64 = true
+							} else {
+								subU.interpolatedPlain = true
+							}
+						}
+						if hasToYaml {
+							subU.inToYaml = true
+						}
+					}
+				}
+			}
+		}
+
+		for _, sub := range c.Dependencies() {
+			if sub == nil || sub.Name() == "" {
+				continue
+			}
+			nextPrefix := sub.Name()
+			if subPrefix != "" {
+				nextPrefix = subPrefix + "." + sub.Name()
+			}
+			walk(sub, nextPrefix)
+		}
+	}
+
+	walk(chrt, "")
+	return usages
+}
+
+func collectAllValuesMetadata(chrt *chart.Chart, topRaw string) (map[string]string, map[string]commentedExample) {
+	comments := map[string]string{}
+	examples := map[string]commentedExample{}
+
+	parseValuesMetadataInto(topRaw, "", comments, examples)
+
+	if chrt != nil {
+		var walkDeps func(c *chart.Chart, pfx string)
+		walkDeps = func(c *chart.Chart, pfx string) {
+			for _, sub := range c.Dependencies() {
+				if sub == nil || sub.Name() == "" {
+					continue
+				}
+				subPfx := sub.Name()
+				if pfx != "" {
+					subPfx = pfx + "." + sub.Name()
+				}
+				for _, f := range sub.Raw {
+					if f != nil && f.Name == "values.yaml" {
+						parseValuesMetadataInto(string(f.Data), subPfx, comments, examples)
+						break
+					}
+				}
+				walkDeps(sub, subPfx)
+			}
+		}
+		walkDeps(chrt, "")
+	}
+	return comments, examples
+}
+
+func parseValuesMetadataInto(
+	raw string,
+	rootPrefix string,
+	comments map[string]string,
+	examples map[string]commentedExample,
+) {
 	if strings.TrimSpace(raw) == "" {
-		return out
+		return
+	}
+
+	type stackEntry struct {
+		indent int
+		key    string
+	}
+
+	qualify := func(p string) string {
+		if rootPrefix == "" {
+			return p
+		}
+		return rootPrefix + "." + p
 	}
 
 	lines := strings.Split(raw, "\n")
-	indentStack := []struct {
-		indent int
-		key    string
-	}{}
+	var indentStack []stackEntry
+	var commentStack []stackEntry
 	var pendingComment []string
+	lastCommentedSlicePath := ""
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			pendingComment = nil
+			lastCommentedSlicePath = ""
 			continue
 		}
+
 		if strings.HasPrefix(trimmed, "#") {
 			if matches := helmDocsParamRegex.FindStringSubmatch(trimmed); len(matches) == 3 {
-				out[matches[1]] = strings.TrimSpace(matches[2])
+				k := qualify(matches[1])
+				if _, exists := comments[k]; !exists {
+					comments[k] = strings.TrimSpace(matches[2])
+				}
 				continue
 			}
-			clean := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "#"), "--"))
+
+			// Check for single-`#` commented-out YAML example lines (e.g. `# minAvailable: 1`, `#   - argo.domain.com`).
+			if !strings.HasPrefix(trimmed, "##") && !strings.HasPrefix(trimmed, "# --") {
+				hashIdx := strings.IndexByte(line, '#')
+				afterHash := line[hashIdx+1:]
+				uncommentedTrimmed := strings.TrimSpace(afterHash)
+				virtualIndent := hashIdx + (len(afterHash) - len(strings.TrimLeft(afterHash, " ")))
+
+				if strings.HasPrefix(uncommentedTrimmed, "- ") && lastCommentedSlicePath != "" {
+					itemStr := strings.TrimSpace(strings.TrimPrefix(uncommentedTrimmed, "-"))
+					ex := examples[lastCommentedSlicePath]
+					if colonIdx := strings.IndexByte(itemStr, ':'); colonIdx > 0 {
+						itemKey := strings.TrimSpace(itemStr[:colonIdx])
+						if yamlIdentKeyRegex.MatchString(itemKey) && !proseCommentStopKeys[strings.ToLower(itemKey)] {
+							ex.kind = "mapSlice"
+							examples[lastCommentedSlicePath] = ex
+							continue
+						}
+					}
+					if ex.kind == "" {
+						ex.kind = "stringSlice"
+						examples[lastCommentedSlicePath] = ex
+					}
+					continue
+				}
+
+				if colonIdx := strings.IndexByte(uncommentedTrimmed, ':'); colonIdx > 0 && !strings.HasPrefix(uncommentedTrimmed, "-") {
+					candKey := strings.TrimSpace(uncommentedTrimmed[:colonIdx])
+					candVal := strings.TrimSpace(uncommentedTrimmed[colonIdx+1:])
+					if yamlIdentKeyRegex.MatchString(candKey) && !proseCommentStopKeys[strings.ToLower(candKey)] {
+						// Build combined active + commented path by indentation.
+						var activeBase []stackEntry
+						for _, e := range indentStack {
+							if e.indent < virtualIndent {
+								activeBase = append(activeBase, e)
+							}
+						}
+						for len(commentStack) > 0 && commentStack[len(commentStack)-1].indent >= virtualIndent {
+							commentStack = commentStack[:len(commentStack)-1]
+						}
+						// Drop commentStack entries shallower than activeBase's deepest indent.
+						if len(activeBase) > 0 {
+							minCommentIndent := activeBase[len(activeBase)-1].indent
+							filtered := commentStack[:0]
+							for _, ce := range commentStack {
+								if ce.indent > minCommentIndent {
+									filtered = append(filtered, ce)
+								}
+							}
+							commentStack = filtered
+						}
+						commentStack = append(commentStack, stackEntry{indent: virtualIndent, key: candKey})
+
+						parts := make([]string, 0, len(activeBase)+len(commentStack))
+						for _, e := range activeBase {
+							parts = append(parts, e.key)
+						}
+						for _, e := range commentStack {
+							parts = append(parts, e.key)
+						}
+						fullExPath := qualify(strings.Join(parts, "."))
+
+						var desc string
+						if len(pendingComment) > 0 {
+							desc = strings.Join(pendingComment, " ")
+							pendingComment = nil
+						}
+
+						if candVal == "" {
+							lastCommentedSlicePath = fullExPath
+							if _, exists := examples[fullExPath]; !exists {
+								examples[fullExPath] = commentedExample{description: desc}
+							}
+						} else {
+							lastCommentedSlicePath = ""
+							examples[fullExPath] = commentedExample{
+								kind:        inferCommentedScalarKind(candKey, candVal),
+								description: desc,
+							}
+						}
+						continue
+					}
+				}
+			}
+
+			// Prose documentation comment: strip all leading `#` and optional `--`.
+			clean := strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			clean = strings.TrimSpace(strings.TrimPrefix(clean, "--"))
 			if clean != "" {
 				pendingComment = append(pendingComment, clean)
 			}
 			continue
 		}
+
+		commentStack = nil
+		lastCommentedSlicePath = ""
 
 		colonIdx := strings.IndexByte(trimmed, ':')
 		if colonIdx <= 0 || strings.HasPrefix(trimmed, "-") {
@@ -834,22 +1580,44 @@ func parseValuesComments(raw string) map[string]string {
 		for len(indentStack) > 0 && indentStack[len(indentStack)-1].indent >= indent {
 			indentStack = indentStack[:len(indentStack)-1]
 		}
-		indentStack = append(indentStack, struct {
-			indent int
-			key    string
-		}{indent: indent, key: key})
+		indentStack = append(indentStack, stackEntry{indent: indent, key: key})
 
 		parts := make([]string, len(indentStack))
 		for i, item := range indentStack {
 			parts[i] = item.key
 		}
-		fullPath := strings.Join(parts, ".")
+		fullPath := qualify(strings.Join(parts, "."))
 		if len(pendingComment) > 0 {
-			out[fullPath] = strings.Join(pendingComment, " ")
+			if _, exists := comments[fullPath]; !exists {
+				comments[fullPath] = strings.Join(pendingComment, " ")
+			}
 			pendingComment = nil
 		}
 	}
-	return out
+}
+
+func inferCommentedScalarKind(key, rawVal string) string {
+	val := rawVal
+	if hashIdx := strings.Index(val, " #"); hashIdx >= 0 {
+		val = strings.TrimSpace(val[:hashIdx])
+	}
+	val = strings.Trim(val, `"'`)
+	switch strings.ToLower(val) {
+	case "true", "false":
+		return "boolean"
+	}
+	if _, err := strconv.ParseInt(val, 10, 64); err == nil {
+		return "integer"
+	}
+	if _, err := strconv.ParseFloat(val, 64); err == nil {
+		return "number"
+	}
+	lowerKey := strings.ToLower(key)
+	if (strings.Contains(lowerKey, "size") || strings.Contains(lowerKey, "storage") || strings.Contains(lowerKey, "memory")) &&
+		quantityValueRegex.MatchString(val) {
+		return "quantity"
+	}
+	return "string"
 }
 
 func parseJSONSchema(raw []byte) *jsonSchemaNode {
@@ -872,7 +1640,7 @@ func lookupSchemaDescription(root *jsonSchemaNode, path string) string {
 }
 
 func lookupSchemaProperty(root *jsonSchemaNode, path string) (*jsonSchemaNode, bool) {
-	if root == nil {
+	if root == nil || path == "" {
 		return nil, false
 	}
 	segments, err := parseHelmPath(path)

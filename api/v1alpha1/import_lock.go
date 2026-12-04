@@ -87,7 +87,7 @@ type FeatureSpec struct {
 
 // ParamSpec binds a KRM parameter name on ApplyFeature to a Helm `.Values` path.
 type ParamSpec struct {
-	HelmPath    string   `json:"helmPath"`
+	HelmPath    string   `json:"helmPath,omitempty"`
 	Type        string   `json:"type"`
 	Format      string   `json:"format,omitempty"`
 	Pattern     string   `json:"pattern,omitempty"`

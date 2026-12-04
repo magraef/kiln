@@ -452,6 +452,344 @@ func TestImportHelm_AutoExtractsNestedAndCapabilityGatedFeatures(t *testing.T) {
 	}
 }
 
+func TestImportHelm_DiscoversCommentedTemplateAndSubchartParams(t *testing.T) {
+	t.Parallel()
+
+	chartDir := writeCommentedAndSubchartFixtureDir(t)
+	outDir := filepath.Join(t.TempDir(), "argo-complete")
+	adapter := helm.New()
+
+	res, err := adapter.Import(context.Background(), helm.Spec{
+		Source:              helm.ChartSource{Chart: chartDir},
+		OutputDir:           outDir,
+		AutoExtractFeatures: true,
+	})
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"controller-instanceID",
+		"minio",
+		"server",
+		"server-ingress",
+		"server-pdb",
+		"workflow-rbac",
+	} {
+		if !sliceContains(res.FeatureNames, want) {
+			t.Fatalf("expected feature %q in %v", want, res.FeatureNames)
+		}
+	}
+
+	// 1. Verify `server-ingress` discovers commented-out `hosts` + `tls` slice, promotes `host` to required,
+	// and synthesizes CEL validation for `tls.secretName`.
+	ingDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server-ingress.yaml"))
+	ingProps := ingDef.Spec.Schema.OpenAPIV3Schema.Properties
+	if _, hasHost := ingProps["host"]; !hasHost {
+		t.Fatalf("expected `host` property in server-ingress schema, got %+v", ingProps)
+	}
+	if !sliceContains(ingDef.Spec.Schema.OpenAPIV3Schema.Required, "host") {
+		t.Errorf("expected `host` marked required when default Ingress rules would be empty, got %v",
+			ingDef.Spec.Schema.OpenAPIV3Schema.Required)
+	}
+	tlsProp, hasTLS := ingProps["tls"]
+	if !hasTLS || tlsProp.Properties["enabled"].Type != "boolean" || tlsProp.Properties["secretName"].Type != "string" {
+		t.Errorf("expected nested tls.enabled and tls.secretName properties, got %+v", tlsProp)
+	}
+	if len(ingDef.Spec.Schema.OpenAPIV3Schema.XKubernetesValidations) == 0 {
+		t.Errorf("expected CEL rule requiring tls.secretName when tls.enabled is true")
+	}
+	if strings.Contains(ingDef.Spec.Description, "#") {
+		t.Errorf("expected stripped comment description without `#` markers, got %q", ingDef.Spec.Description)
+	}
+	rawIng, _ := yaml.Marshal(ingDef)
+	if !strings.Contains(string(rawIng), "host: ${params.host}") || !strings.Contains(string(rawIng), "secretName: ${params.tls.secretName}") {
+		t.Errorf("expected parameterized Ingress rules & TLS patch, got:\n%s", string(rawIng))
+	}
+
+	// 2. Verify `server-pdb` discovers commented-out `minAvailable` and mutually exclusive `maxUnavailable`.
+	pdbDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server-pdb.yaml"))
+	pdbProps := pdbDef.Spec.Schema.OpenAPIV3Schema.Properties
+	if pdbProps["minAvailable"].Type != "integer" || pdbProps["maxUnavailable"].Type != "integer" {
+		t.Errorf("expected integer minAvailable and maxUnavailable in server-pdb schema, got %+v", pdbProps)
+	}
+	rawPDB, _ := yaml.Marshal(pdbDef)
+	if !strings.Contains(string(rawPDB), "${params.minAvailable}") || !strings.Contains(string(rawPDB), "params.maxUnavailable != 0") {
+		t.Errorf("expected inline minAvailable and conditional maxUnavailable patch, got:\n%s", string(rawPDB))
+	}
+
+	// 3. Verify `controller-instanceID` discovers commented-out `explicitID` and `useReleaseName`.
+	instDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-controller-instanceID.yaml"))
+	instProps := instDef.Spec.Schema.OpenAPIV3Schema.Properties
+	if instProps["explicitID"].Type != "string" || instProps["useReleaseName"].Type != "boolean" {
+		t.Errorf("expected explicitID (string) and useReleaseName (boolean), got %+v", instProps)
+	}
+
+	// 4. Verify `server` handles resource-renaming `name` alongside numeric `replicas` / `servicePort`,
+	// empty-default fallback `image.tag`, and boolean `secure` without sentinel leaks or redundant patches.
+	srvDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-server.yaml"))
+	rawSrv, _ := yaml.Marshal(srvDef)
+	srvStr := string(rawSrv)
+	for _, expected := range []string{
+		"replicas: ${params.replicas}",
+		"port: ${params.servicePort}",
+		`when: params.image.tag != ""`,
+		"when: params.secure",
+		"image: argoproj/argocli:v2.12.5",
+	} {
+		if !strings.Contains(srvStr, expected) {
+			t.Errorf("expected %q in feature-server.yaml, got:\n%s", expected, srvStr)
+		}
+	}
+	if strings.Contains(srvStr, "318") || strings.Contains(srvStr, "kiln-a-") || strings.Contains(srvStr, "namespace: null") {
+		t.Errorf("expected zero sentinel leaks and stripped null subject namespaces in feature-server.yaml, got:\n%s", srvStr)
+	}
+
+	// 5. Verify `minio` subchart coalesces subchart defaults (`persistence.size`), preserves `Deployment`
+	// guarded by `eq .Values.mode "standalone"`, and emits zero `randAlphaNum` Secret patches.
+	minioDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-minio.yaml"))
+	rawMinio, _ := yaml.Marshal(minioDef)
+	minioStr := string(rawMinio)
+	if !strings.Contains(minioStr, "kind: Deployment") || !strings.Contains(minioStr, "storage: ${params.persistence.size}") {
+		t.Errorf("expected Deployment and parameterized PVC storage in feature-minio.yaml, got:\n%s", minioStr)
+	}
+	if strings.Contains(minioStr, "path: data.accesskey") || strings.Contains(minioStr, "kiln-a-") {
+		t.Errorf("expected zero non-deterministic Secret patches or sentinel leaks in feature-minio.yaml, got:\n%s", minioStr)
+	}
+}
+
+func writeCommentedAndSubchartFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "argo-complete-chart")
+	files := map[string]string{
+		"Chart.yaml": `apiVersion: v2
+name: argo
+version: 1.0.0
+appVersion: "v2.12.5"
+dependencies:
+  - name: minio
+    version: 8.0.9
+    condition: minio.install
+`,
+		"values.yaml": `images:
+  tag: v2.12.5
+
+controller:
+  instanceID:
+    # -- Configures the controller to filter workflow submissions
+    enabled: false
+    # useReleaseName: true
+    # explicitID: unique-instance-identifier
+
+workflow:
+  rbac:
+    create: false
+
+server:
+  enabled: true
+  name: server
+  replicas: 1
+  servicePort: 2746
+  secure: false
+  image:
+    tag: ""
+  pdb:
+    enabled: false
+    # minAvailable: 1
+    # maxUnavailable: 1
+  ## Ingress configuration.
+  ## ref: https://kubernetes.io/docs/user-guide/ingress/
+  ingress:
+    enabled: false
+    # hosts:
+    #   - argo.domain.com
+    # tls:
+    #   - secretName: argo-tls
+    #     hosts:
+    #       - argo.domain.com
+
+minio:
+  install: false
+  defaultBucket:
+    enabled: true
+    name: argo-artifacts
+`,
+		"templates/controller-cm.yaml": `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-workflow-controller-configmap
+data:
+  config: |
+    {{- if .Values.controller.instanceID.enabled }}
+    {{- if .Values.controller.instanceID.useReleaseName }}
+    instanceID: {{ .Release.Name }}
+    {{- else }}
+    instanceID: {{ .Values.controller.instanceID.explicitID }}
+    {{- end }}
+    {{- end }}
+    executor: docker
+`,
+		"templates/workflow-rbac.yaml": `{{- if .Values.workflow.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-workflow
+rules: []
+{{- end }}
+`,
+		"templates/server.yaml": `{{- if .Values.server.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-{{ .Values.server.name }}
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-{{ .Values.server.name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-{{ .Values.server.name }}
+    spec:
+      containers:
+        - name: argo-server
+          image: argoproj/argocli:{{ default .Values.images.tag .Values.server.image.tag }}
+          args:
+            - server
+            {{- if .Values.server.secure }}
+            - --secure
+            {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-{{ .Values.server.name }}
+spec:
+  ports:
+    - port: {{ .Values.server.servicePort }}
+      targetPort: 2746
+  selector:
+    app: {{ .Release.Name }}-{{ .Values.server.name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-{{ .Values.server.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-{{ .Values.server.name }}
+subjects:
+  - kind: ServiceAccount
+    name: argo-server
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+{{- if .Values.server.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-server
+spec:
+  {{- if .Values.server.pdb.minAvailable }}
+  minAvailable: {{ .Values.server.pdb.minAvailable }}
+  {{- end }}
+  {{- if .Values.server.pdb.maxUnavailable }}
+  maxUnavailable: {{ .Values.server.pdb.maxUnavailable }}
+  {{- end }}
+{{- end }}
+---
+{{- if .Values.server.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-server
+spec:
+  rules:
+    {{- range $host := .Values.server.ingress.hosts }}
+    - host: {{ $host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $.Release.Name }}-server
+                port:
+                  number: 2746
+    {{- end }}
+  {{- if .Values.server.ingress.tls }}
+  tls:
+{{ toYaml .Values.server.ingress.tls | indent 4 }}
+  {{- end }}
+{{- end }}
+`,
+		"charts/minio/Chart.yaml": `apiVersion: v2
+name: minio
+version: 8.0.9
+`,
+		"charts/minio/values.yaml": `mode: standalone
+accessKey: ""
+secretKey: ""
+image:
+  repository: minio/minio
+  tag: RELEASE.2020-12-03T05-49-24Z
+persistence:
+  enabled: true
+  size: 10Gi
+defaultBucket:
+  enabled: false
+  name: bucket
+`,
+		"charts/minio/templates/minio.yaml": `{{- if eq .Values.mode "standalone" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-minio
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: minio
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+{{- end }}
+---
+{{- if and .Values.persistence.enabled (eq .Values.mode "standalone") }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-minio
+spec:
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-minio
+type: Opaque
+data:
+  accesskey: {{ .Values.accessKey | default (randAlphaNum 20) | b64enc | quote }}
+  secretkey: {{ .Values.secretKey | default (randAlphaNum 40) | b64enc | quote }}
+`,
+	}
+
+	for rel, content := range files {
+		abs := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	return dir
+}
+
 func writeArgoLikeFixtureDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "argo-fixture")

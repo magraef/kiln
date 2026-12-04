@@ -319,6 +319,28 @@ func cleanNodeMetadata(node *yaml.RNode, opts NormalizeOptions) {
 	}
 
 	cleanPodTemplateLabels(node)
+	cleanEmptySubjectNamespaces(node)
+}
+
+func cleanEmptySubjectNamespaces(node *yaml.RNode) {
+	subjectsNode, err := node.Pipe(yaml.Lookup("subjects"))
+	if err != nil || subjectsNode == nil {
+		return
+	}
+	elems, err := subjectsNode.Elements()
+	if err != nil {
+		return
+	}
+	for _, elem := range elems {
+		nsField := elem.Field("namespace")
+		if nsField == nil || nsField.Value == nil || nsField.Value.YNode() == nil {
+			continue
+		}
+		yn := nsField.Value.YNode()
+		if yn.Tag == yaml.NodeTagNull || strings.TrimSpace(yn.Value) == "" {
+			_ = elem.PipeE(yaml.Clear("namespace"))
+		}
+	}
 }
 
 func cleanPodTemplateLabels(node *yaml.RNode) {

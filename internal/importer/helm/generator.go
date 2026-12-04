@@ -14,7 +14,10 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
-const maxSubTogglesPerFeature = 6
+const (
+	maxSubTogglesPerFeature         = 10
+	maxIndividualOptionalShadowRuns = 4
+)
 
 var (
 	paramPlaceholderRegex = regexp.MustCompile(`\$\{params\.([A-Za-z0-9_.-]+)\}`)
@@ -56,6 +59,13 @@ type singleFeatureOutcome struct {
 	hasChecksum   bool
 	diagnostics   []importer.Diagnostic
 	skipped       bool
+}
+
+type optionalProbeVariant struct {
+	singleParam string
+	setA        *NormalizedSet
+	setB        *NormalizedSet
+	bindings    []SentinelBinding
 }
 
 // GenerateFeatures performs sentinel-instrumented differential renders for each resolved FeatureSpec
@@ -159,6 +169,7 @@ func generateSingleFeature(
 	isAuto bool,
 	claimedDefaultResources map[ResourceKey]bool,
 ) (*singleFeatureOutcome, error) {
+	fSpec = cloneFeatureSpecParams(fSpec)
 	currentBase := in.BaseSet.Resources
 	inactiveMap := currentBase
 	var extractedDefaultKeys []ResourceKey
@@ -204,20 +215,28 @@ func generateSingleFeature(
 		}
 	}
 
-	bindings := BuildSentinelBindings(featureName, fSpec)
-	subToggles := findBooleanSubToggles(fSpec)
-	defaultBoolMap := make(map[string]bool, len(subToggles))
-	for _, st := range subToggles {
-		defaultBoolMap[st] = false
+	probedBools := findProbedBooleans(fSpec)
+	defaultBoolMap := make(map[string]bool, len(probedBools))
+	for _, st := range probedBools {
+		defaultBoolMap[st] = boolParamDefault(fSpec.Params[st])
 	}
 
-	setA, setB, activeBindings, err := renderCompatibleProbes(
+	// Render the feature once without sentinels so we know the exact set of expected resources
+	// and can promote required Ingress host parameters when `spec.rules` would otherwise be null.
+	noSentinelSet, _ := renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, nil, false, defaultBoolMap)
+	promoteRequiredIngressHost(noSentinelSet, &fSpec, inactiveMap)
+
+	allBindings := BuildSentinelBindings(featureName, fSpec)
+	primaryBindings, optionalBindings, toggleBindings := categorizeBindings(allBindings, defaultBoolMap)
+
+	setA, setB, activePrimary, err := renderCompatibleProbes(
 		in.Chart,
 		in.BaseRequest,
 		in.NormalizeOpts,
 		inactiveMap,
+		noSentinelSet,
 		fSpec,
-		bindings,
+		primaryBindings,
 		defaultBoolMap,
 	)
 	if err != nil {
@@ -233,24 +252,50 @@ func generateSingleFeature(
 		}
 		return nil, err
 	}
-	bindings = activeBindings
+	primaryBindings = activePrimary
 	diags = append(diags, setA.Diagnostics...)
 
-	// Render each nested boolean sub-toggle (e.g. `tls.enabled = true`) to capture conditional sub-patches.
+	// Probe optional (empty/zero-default) parameters so conditional overrides (`priorityClassName`,
+	// `image.tag`, `ingressClassName`, `minAvailable` / `maxUnavailable`, `explicitID`) are captured
+	// either inline (when equivalent at default) or via `when: params.<x> != ...` patches.
+	optSpecs := map[string]kilnv1alpha1.ParamSpec{}
+	for _, ob := range optionalBindings {
+		optSpecs[ob.ParamName] = ob.Spec
+	}
+	optVariants := buildOptionalProbeVariants(
+		in,
+		inactiveMap,
+		noSentinelSet,
+		fSpec,
+		primaryBindings,
+		optionalBindings,
+		defaultBoolMap,
+	)
+
+	// Render each boolean parameter in its flipped state (`false -> true` or `true -> false`)
+	// to capture conditional resources and field patches.
 	type subTogglePair struct {
-		paramName string
-		setA      *NormalizedSet
-		setB      *NormalizedSet
+		paramName      string
+		defaultEnabled bool
+		setA           *NormalizedSet
+		setB           *NormalizedSet
+		bindings       []SentinelBinding
 	}
 	var toggleRenders []subTogglePair
-	for _, st := range subToggles {
+	for _, st := range probedBools {
+		defVal := defaultBoolMap[st]
 		overrides := make(map[string]bool, len(defaultBoolMap))
 		for k, v := range defaultBoolMap {
 			overrides[k] = v
 		}
-		overrides[st] = true
+		overrides[st] = !defVal
 
-		subA, errA := renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, bindings, false, overrides)
+		tBindings := primaryBindings
+		if scoped := toggleBindings[st]; len(scoped) > 0 {
+			tBindings = sortSentinelBindings(append(cloneBindings(primaryBindings), scoped...))
+		}
+
+		subA, errA := renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, tBindings, false, overrides)
 		if errA != nil {
 			if !isAuto {
 				return nil, fmt.Errorf("rendering sub-toggle %q probe a: %w", st, errA)
@@ -258,9 +303,9 @@ func generateSingleFeature(
 			continue
 		}
 		subB := subA
-		if len(bindings) > 0 {
+		if len(tBindings) > 0 {
 			var errB error
-			subB, errB = renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, bindings, true, overrides)
+			subB, errB = renderNormalizedVariant(in.Chart, in.BaseRequest, in.NormalizeOpts, fSpec, tBindings, true, overrides)
 			if errB != nil {
 				if !isAuto {
 					return nil, fmt.Errorf("rendering sub-toggle %q probe b: %w", st, errB)
@@ -269,9 +314,11 @@ func generateSingleFeature(
 			}
 		}
 		toggleRenders = append(toggleRenders, subTogglePair{
-			paramName: st,
-			setA:      subA,
-			setB:      subB,
+			paramName:      st,
+			defaultEnabled: defVal,
+			setA:           subA,
+			setB:           subB,
+			bindings:       tBindings,
 		})
 	}
 
@@ -288,17 +335,45 @@ func generateSingleFeature(
 			return nil, err
 		}
 		var mapB map[string]any
-		if nodeB, ok := setB.Resources[k]; ok {
+		if nodeB, ok := lookupProbeBNode(setB.Resources, k, primaryBindings); ok {
 			mapB, _ = NodeToMap(nodeB)
 		}
 
-		paramMap := ParameterizeValue(mapA, mapB, bindings).(map[string]any)
+		paramMap := ParameterizeValue(mapA, mapB, primaryBindings).(map[string]any)
+		nonDetPaths := map[string]bool{}
+		collectNonDeterministicPaths(mapA, mapB, paramMap, "", nonDetPaths)
+
+		baseParamForToggles := CloneMap(paramMap)
+		var patches []fnv1alpha1.TemplatePatch
+
+		// Reconcile optional empty/zero-default parameter diffs (inline if default-equivalent, else conditional patch).
+		for _, ov := range optVariants {
+			optKeyA, optNodeA, okOptA := lookupVariantResource(setA.Resources, ov.setA.Resources, k)
+			if !okOptA {
+				continue
+			}
+			optMapA, err := NodeToMap(optNodeA)
+			if err != nil {
+				continue
+			}
+			var optMapB map[string]any
+			if optNodeB, okOptB := lookupProbeBNode(ov.setB.Resources, optKeyA, ov.bindings); okOptB {
+				optMapB, _ = NodeToMap(optNodeB)
+			}
+			optParamMap := ParameterizeValue(optMapA, optMapB, ov.bindings).(map[string]any)
+			collectNonDeterministicPaths(optMapA, optMapB, optParamMap, "", nonDetPaths)
+			reconcileOptionalMapDiffs(paramMap, optParamMap, "", optSpecs, ov.singleParam, nonDetPaths, &patches)
+		}
+
 		attachFeatureAnnotation(paramMap, featureName)
 
-		var patches []fnv1alpha1.TemplatePatch
+		var resourceWhen string
 		for _, tr := range toggleRenders {
-			subNodeA, ok := tr.setA.Resources[k]
-			if !ok {
+			subKeyA, subNodeA, hasSubA := lookupVariantResource(setA.Resources, tr.setA.Resources, k)
+			if !hasSubA {
+				if tr.defaultEnabled && resourceWhen == "" {
+					resourceWhen = fmt.Sprintf("params.%s", tr.paramName)
+				}
 				continue
 			}
 			subMapA, err := NodeToMap(subNodeA)
@@ -306,19 +381,17 @@ func generateSingleFeature(
 				continue
 			}
 			var subMapB map[string]any
-			if subNodeB, okB := tr.setB.Resources[k]; okB {
+			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, subKeyA, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
+			subParamMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
+			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
+
 			whenExpr := fmt.Sprintf("params.%s", tr.paramName)
-			subDiffs := diffMaps(mapA, subMapA, subMapB, "", bindings)
-			for _, d := range subDiffs {
-				patches = append(patches, fnv1alpha1.TemplatePatch{
-					When:  whenExpr,
-					Op:    d.op,
-					Path:  d.path,
-					Value: d.value,
-				})
+			if tr.defaultEnabled {
+				whenExpr = fmt.Sprintf("!params.%s", tr.paramName)
 			}
+			diffParameterizedMapsForPatches(baseParamForToggles, subParamMap, "", whenExpr, nonDetPaths, &patches)
 		}
 
 		emittedKeys[k] = true
@@ -326,13 +399,17 @@ func generateSingleFeature(
 			claimedDefaultResources[k] = true
 		}
 		resourceTemplates = append(resourceTemplates, fnv1alpha1.ResourceTemplate{
+			When:     resourceWhen,
 			Template: paramMap,
 			Patches:  patches,
 		})
 	}
 
-	// Capture whole resources synthesized conditionally by nested sub-toggles (e.g. `serviceMonitor.enabled`).
+	// Capture whole resources synthesized conditionally by `default: false` nested sub-toggles.
 	for _, tr := range toggleRenders {
+		if tr.defaultEnabled {
+			continue
+		}
 		subAdded := sortedResourceKeysDiff(tr.setA.Resources, inactiveMap)
 		for _, k := range subAdded {
 			if emittedKeys[k] {
@@ -346,10 +423,10 @@ func generateSingleFeature(
 				continue
 			}
 			var subMapB map[string]any
-			if subNodeB, okB := tr.setB.Resources[k]; okB {
+			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, k, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
-			paramMap := ParameterizeValue(subMapA, subMapB, bindings).(map[string]any)
+			paramMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
 			attachFeatureAnnotation(paramMap, featureName)
 			emittedKeys[k] = true
 			resourceTemplates = append(resourceTemplates, fnv1alpha1.ResourceTemplate{
@@ -374,7 +451,7 @@ func generateSingleFeature(
 			return nil, err
 		}
 		var mapB map[string]any
-		if nodeB, ok := setB.Resources[k]; ok {
+		if nodeB, ok := lookupProbeBNode(setB.Resources, k, primaryBindings); ok {
 			mapB, _ = NodeToMap(nodeB)
 		}
 
@@ -385,8 +462,35 @@ func generateSingleFeature(
 			Name:       k.Name,
 		}
 
-		diffs := diffMaps(baseMap, mapA, mapB, "", bindings)
+		primaryParamMap := ParameterizeValue(mapA, mapB, primaryBindings).(map[string]any)
+		nonDetPaths := map[string]bool{}
+		collectNonDeterministicPaths(mapA, mapB, primaryParamMap, "", nonDetPaths)
+		baseParamForToggles := CloneMap(primaryParamMap)
+
+		var optMutationPatches []fnv1alpha1.TemplatePatch
+		for _, ov := range optVariants {
+			optKeyA, optNodeA, okOptA := lookupVariantResource(setA.Resources, ov.setA.Resources, k)
+			if !okOptA {
+				continue
+			}
+			optMapA, err := NodeToMap(optNodeA)
+			if err != nil {
+				continue
+			}
+			var optMapB map[string]any
+			if optNodeB, okOptB := lookupProbeBNode(ov.setB.Resources, optKeyA, ov.bindings); okOptB {
+				optMapB, _ = NodeToMap(optNodeB)
+			}
+			optParamMap := ParameterizeValue(optMapA, optMapB, ov.bindings).(map[string]any)
+			collectNonDeterministicPaths(optMapA, optMapB, optParamMap, "", nonDetPaths)
+			reconcileOptionalMapDiffs(primaryParamMap, optParamMap, "", optSpecs, ov.singleParam, nonDetPaths, &optMutationPatches)
+		}
+
+		diffs := diffMaps(baseMap, primaryParamMap, nil, "", nil)
 		for _, d := range diffs {
+			if nonDetPaths[d.path] && !valueContainsParamRef(d.value) {
+				continue
+			}
 			mutations = append(mutations, fnv1alpha1.FieldMutation{
 				Target:       target,
 				Op:           d.op,
@@ -395,9 +499,18 @@ func generateSingleFeature(
 				DefaultValue: d.defaultValue,
 			})
 		}
+		for _, op := range optMutationPatches {
+			mutations = append(mutations, fnv1alpha1.FieldMutation{
+				Target: target,
+				When:   op.When,
+				Op:     op.Op,
+				Path:   op.Path,
+				Value:  op.Value,
+			})
+		}
 
 		for _, tr := range toggleRenders {
-			subNodeA, ok := tr.setA.Resources[k]
+			subKeyA, subNodeA, ok := lookupVariantResource(setA.Resources, tr.setA.Resources, k)
 			if !ok {
 				continue
 			}
@@ -406,12 +519,21 @@ func generateSingleFeature(
 				continue
 			}
 			var subMapB map[string]any
-			if subNodeB, okB := tr.setB.Resources[k]; okB {
+			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, subKeyA, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
+			subParamMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
+			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
+
 			whenExpr := fmt.Sprintf("params.%s", tr.paramName)
-			subDiffs := diffMaps(mapA, subMapA, subMapB, "", bindings)
+			if tr.defaultEnabled {
+				whenExpr = fmt.Sprintf("!params.%s", tr.paramName)
+			}
+			subDiffs := diffMaps(baseParamForToggles, subParamMap, nil, "", nil)
 			for _, d := range subDiffs {
+				if nonDetPaths[d.path] && !valueContainsParamRef(d.value) {
+					continue
+				}
 				mutations = append(mutations, fnv1alpha1.FieldMutation{
 					Target:       target,
 					When:         whenExpr,
@@ -488,16 +610,689 @@ func generateSingleFeature(
 	}, nil
 }
 
+func cloneFeatureSpecParams(in kilnv1alpha1.FeatureSpec) kilnv1alpha1.FeatureSpec {
+	out := in
+	if len(in.Params) > 0 {
+		out.Params = make(map[string]kilnv1alpha1.ParamSpec, len(in.Params))
+		for k, v := range in.Params {
+			out.Params[k] = v
+		}
+	}
+	return out
+}
+
+func promoteRequiredIngressHost(
+	noSentSet *NormalizedSet,
+	fSpec *kilnv1alpha1.FeatureSpec,
+	inactiveMap map[ResourceKey]*yaml.RNode,
+) {
+	if noSentSet == nil {
+		return
+	}
+	hostParamName := ""
+	for _, candidate := range []string{"host", "hostname"} {
+		if p, ok := fSpec.Params[candidate]; ok && !p.Required && p.TogglePath == "" && isEmptyDefault(p.Default) {
+			hostParamName = candidate
+			break
+		}
+	}
+	if hostParamName == "" {
+		return
+	}
+
+	added := sortedResourceKeysDiff(noSentSet.Resources, inactiveMap)
+	for _, k := range added {
+		if k.Kind != "Ingress" {
+			continue
+		}
+		m, err := NodeToMap(noSentSet.Resources[k])
+		if err != nil {
+			continue
+		}
+		specMap, _ := m["spec"].(map[string]any)
+		if specMap == nil {
+			p := fSpec.Params[hostParamName]
+			p.Required = true
+			fSpec.Params[hostParamName] = p
+			return
+		}
+		rules, _ := specMap["rules"].([]any)
+		_, hasDefaultBackend := specMap["defaultBackend"]
+		if len(rules) == 0 && !hasDefaultBackend {
+			p := fSpec.Params[hostParamName]
+			p.Required = true
+			fSpec.Params[hostParamName] = p
+			return
+		}
+	}
+}
+
+func categorizeBindings(
+	all []SentinelBinding,
+	defaultBoolMap map[string]bool,
+) (
+	primary []SentinelBinding,
+	optional []SentinelBinding,
+	toggleScoped map[string][]SentinelBinding,
+) {
+	toggleScoped = map[string][]SentinelBinding{}
+	for _, b := range all {
+		// Defer TogglePath-scoped bindings when their gating boolean is OFF by default.
+		if b.Spec.TogglePath != "" && !defaultBoolMap[b.Spec.TogglePath] {
+			if !b.Spec.Required && isZeroOrEmptyParamDefault(b.Spec) && !isSecretOrRequiredSubfield(b.ParamName, b.Spec) {
+				continue
+			}
+			toggleScoped[b.Spec.TogglePath] = append(toggleScoped[b.Spec.TogglePath], b)
+			continue
+		}
+		if !b.Spec.Required && isZeroOrEmptyParamDefault(b.Spec) {
+			optional = append(optional, b)
+			continue
+		}
+		primary = append(primary, b)
+	}
+	return primary, optional, toggleScoped
+}
+
+// collectNonDeterministicPaths identifies leaf paths that differ between ProbeA and ProbeB without
+// resolving to any `${params.<x>}` expression (such as Helm `randAlphaNum`, `genCA`, or `now` outputs).
+func collectNonDeterministicPaths(
+	mapA map[string]any,
+	mapB map[string]any,
+	paramMap map[string]any,
+	prefix string,
+	dst map[string]bool,
+) {
+	if mapA == nil || mapB == nil {
+		return
+	}
+	for k, va := range mapA {
+		vb, hasB := mapB[k]
+		if !hasB || reflect.DeepEqual(va, vb) {
+			continue
+		}
+		currPath := joinFieldPath(prefix, k)
+		var vp any
+		if paramMap != nil {
+			vp = paramMap[k]
+		}
+		subA, okA := va.(map[string]any)
+		subB, okB := vb.(map[string]any)
+		if okA && okB {
+			subP, _ := vp.(map[string]any)
+			collectNonDeterministicPaths(subA, subB, subP, currPath, dst)
+			continue
+		}
+		if !valueContainsParamRef(vp) {
+			dst[currPath] = true
+		}
+	}
+}
+
+func valueContainsParamRef(v any) bool {
+	refs := map[string]bool{}
+	collectValueRefs(v, refs)
+	return len(refs) > 0
+}
+
+func diffParameterizedMapsForPatches(
+	baseMap map[string]any,
+	subMap map[string]any,
+	prefix string,
+	whenExpr string,
+	nonDetPaths map[string]bool,
+	patches *[]fnv1alpha1.TemplatePatch,
+) {
+	keySet := map[string]bool{}
+	for k := range baseMap {
+		keySet[k] = true
+	}
+	for k := range subMap {
+		keySet[k] = true
+	}
+	for _, k := range sortedStringKeys(keySet) {
+		if strings.HasSuffix(prefix, "metadata.annotations") &&
+			(strings.HasPrefix(k, "checksum/") || k == kilnv1alpha1.AnnotationChecksumTargets || k == kilnv1alpha1.AnnotationFeature) {
+			continue
+		}
+		currPath := joinFieldPath(prefix, k)
+		vb, hasBase := baseMap[k]
+		vs, hasSub := subMap[k]
+
+		if hasBase && hasSub && reflect.DeepEqual(vb, vs) {
+			continue
+		}
+		if nonDetPaths[currPath] && !valueContainsParamRef(vs) {
+			continue
+		}
+		if !hasSub && hasBase {
+			*patches = append(*patches, fnv1alpha1.TemplatePatch{
+				When: whenExpr,
+				Op:   "remove",
+				Path: currPath,
+			})
+			continue
+		}
+		if hasSub && !hasBase {
+			*patches = append(*patches, fnv1alpha1.TemplatePatch{
+				When:  whenExpr,
+				Op:    "set",
+				Path:  currPath,
+				Value: vs,
+			})
+			continue
+		}
+
+		bSub, okB := vb.(map[string]any)
+		sSub, okS := vs.(map[string]any)
+		if okB && okS {
+			diffParameterizedMapsForPatches(bSub, sSub, currPath, whenExpr, nonDetPaths, patches)
+			continue
+		}
+
+		bSlice, okBS := vb.([]any)
+		sSlice, okSS := vs.([]any)
+		if okBS && okSS && diffParameterizedSlicesForPatches(bSlice, sSlice, currPath, whenExpr, nonDetPaths, patches) {
+			continue
+		}
+
+		*patches = append(*patches, fnv1alpha1.TemplatePatch{
+			When:  whenExpr,
+			Op:    "set",
+			Path:  currPath,
+			Value: vs,
+		})
+	}
+}
+
+func diffParameterizedSlicesForPatches(
+	baseSlice []any,
+	subSlice []any,
+	slicePath string,
+	whenExpr string,
+	nonDetPaths map[string]bool,
+	patches *[]fnv1alpha1.TemplatePatch,
+) bool {
+	if mergeKey := detectSliceMergeKey(baseSlice, subSlice); mergeKey != "" {
+		baseByKey := indexSliceByKey(baseSlice, mergeKey)
+		subByKey := indexSliceByKey(subSlice, mergeKey)
+		allKeysSet := map[string]bool{}
+		for k := range baseByKey {
+			allKeysSet[k] = true
+		}
+		for k := range subByKey {
+			allKeysSet[k] = true
+		}
+		for _, itemKey := range sortedStringKeys(allKeysSet) {
+			bItem, inBase := baseByKey[itemKey]
+			sItem, inSub := subByKey[itemKey]
+			selPath := fmt.Sprintf("%s[%s=%s]", slicePath, mergeKey, itemKey)
+			if inBase && inSub {
+				diffParameterizedMapsForPatches(bItem, sItem, selPath, whenExpr, nonDetPaths, patches)
+				continue
+			}
+			if inSub && !inBase {
+				*patches = append(*patches, fnv1alpha1.TemplatePatch{
+					When:  whenExpr,
+					Op:    "listAppend",
+					Path:  selPath,
+					Value: sItem,
+				})
+				continue
+			}
+			if !inSub && inBase {
+				*patches = append(*patches, fnv1alpha1.TemplatePatch{
+					When: whenExpr,
+					Op:   "remove",
+					Path: selPath,
+				})
+			}
+		}
+		return true
+	}
+
+	if len(baseSlice) == len(subSlice) && len(baseSlice) > 0 {
+		allMaps := true
+		for i := range baseSlice {
+			_, okB := baseSlice[i].(map[string]any)
+			_, okS := subSlice[i].(map[string]any)
+			if !okB || !okS {
+				allMaps = false
+				break
+			}
+		}
+		if allMaps {
+			for i := range baseSlice {
+				elemPath := fmt.Sprintf("%s[%d]", slicePath, i)
+				diffParameterizedMapsForPatches(
+					baseSlice[i].(map[string]any),
+					subSlice[i].(map[string]any),
+					elemPath,
+					whenExpr,
+					nonDetPaths,
+					patches,
+				)
+			}
+			return true
+		}
+	}
+
+	return false
+}
+
+func isZeroOrEmptyParamDefault(p kilnv1alpha1.ParamSpec) bool {
+	if p.Default == nil {
+		return true
+	}
+	switch v := p.Default.(type) {
+	case string:
+		return strings.TrimSpace(v) == ""
+	case int:
+		return v == 0
+	case int64:
+		return v == 0
+	case float64:
+		return v == 0
+	default:
+		return false
+	}
+}
+
+func buildOptionalProbeVariants(
+	in GenerateInput,
+	inactiveMap map[ResourceKey]*yaml.RNode,
+	noSentinelSet *NormalizedSet,
+	fSpec kilnv1alpha1.FeatureSpec,
+	primaryBindings []SentinelBinding,
+	optionalBindings []SentinelBinding,
+	defaultBoolMap map[string]bool,
+) []optionalProbeVariant {
+	if len(optionalBindings) == 0 {
+		return nil
+	}
+
+	combined := sortSentinelBindings(append(cloneBindings(primaryBindings), optionalBindings...))
+	optA, optB, activeCombined, err := renderCompatibleProbes(
+		in.Chart,
+		in.BaseRequest,
+		in.NormalizeOpts,
+		inactiveMap,
+		noSentinelSet,
+		fSpec,
+		combined,
+		defaultBoolMap,
+	)
+	if err != nil || len(activeCombined) <= len(primaryBindings) {
+		return nil
+	}
+
+	var variants []optionalProbeVariant
+	singleName := ""
+	if len(optionalBindings) == 1 {
+		singleName = optionalBindings[0].ParamName
+	}
+	variants = append(variants, optionalProbeVariant{
+		singleParam: singleName,
+		setA:        optA,
+		setB:        optB,
+		bindings:    activeCombined,
+	})
+
+	// For compact features with mutually exclusive optional fields (such as PDB `minAvailable` vs
+	// `maxUnavailable`), individually probe any optional binding shadowed during the combined run.
+	if len(optionalBindings) > 1 && len(optionalBindings) <= maxIndividualOptionalShadowRuns {
+		seenTokens := collectAppearingTokens(optA.Resources, optionalBindings)
+		for _, ob := range optionalBindings {
+			if seenTokens[ob.ParamName] {
+				continue
+			}
+			solo := sortSentinelBindings(append(cloneBindings(primaryBindings), ob))
+			soloA, soloB, activeSolo, soloErr := renderCompatibleProbes(
+				in.Chart,
+				in.BaseRequest,
+				in.NormalizeOpts,
+				inactiveMap,
+				noSentinelSet,
+				fSpec,
+				solo,
+				defaultBoolMap,
+			)
+			if soloErr != nil || len(activeSolo) <= len(primaryBindings) {
+				continue
+			}
+			variants = append(variants, optionalProbeVariant{
+				singleParam: ob.ParamName,
+				setA:        soloA,
+				setB:        soloB,
+				bindings:    activeSolo,
+			})
+		}
+	}
+
+	return variants
+}
+
+func collectAppearingTokens(resources map[ResourceKey]*yaml.RNode, candidates []SentinelBinding) map[string]bool {
+	found := map[string]bool{}
+	for _, node := range resources {
+		s, err := node.String()
+		if err != nil {
+			continue
+		}
+		for _, c := range candidates {
+			if c.TokenA != "" && strings.Contains(s, c.TokenA) {
+				found[c.ParamName] = true
+			}
+		}
+	}
+	return found
+}
+
+func reconcileOptionalMapDiffs(
+	baseMap map[string]any,
+	optMap map[string]any,
+	prefix string,
+	optSpecs map[string]kilnv1alpha1.ParamSpec,
+	singleParam string,
+	nonDetPaths map[string]bool,
+	patches *[]fnv1alpha1.TemplatePatch,
+) {
+	keySet := map[string]bool{}
+	for k := range baseMap {
+		keySet[k] = true
+	}
+	for k := range optMap {
+		keySet[k] = true
+	}
+	keys := sortedStringKeys(keySet)
+
+	for _, k := range keys {
+		if strings.HasSuffix(prefix, "metadata.annotations") &&
+			(strings.HasPrefix(k, "checksum/") || k == kilnv1alpha1.AnnotationChecksumTargets || k == kilnv1alpha1.AnnotationFeature) {
+			continue
+		}
+		currPath := joinFieldPath(prefix, k)
+		vb, hasBase := baseMap[k]
+		vo, hasOpt := optMap[k]
+
+		if hasBase && hasOpt && reflect.DeepEqual(vb, vo) {
+			continue
+		}
+		if nonDetPaths[currPath] && !valueContainsParamRef(vo) {
+			continue
+		}
+
+		if hasBase && hasOpt {
+			bSub, okB := vb.(map[string]any)
+			oSub, okO := vo.(map[string]any)
+			if okB && okO {
+				reconcileOptionalMapDiffs(bSub, oSub, currPath, optSpecs, singleParam, nonDetPaths, patches)
+				continue
+			}
+
+			bSlice, okBS := vb.([]any)
+			oSlice, okOS := vo.([]any)
+			if okBS && okOS {
+				if reconcileOptionalSlices(bSlice, oSlice, currPath, optSpecs, singleParam, nonDetPaths, patches) {
+					continue
+				}
+			}
+		}
+
+		// Inline Equivalence Rule: if evaluating `vo` at optional parameter defaults yields `vb`,
+		// place `vo` directly inline into `baseMap` rather than emitting an extra `when` patch.
+		optRefs := findReferencedOptParams(vo, optSpecs)
+		if hasBase && hasOpt && len(optRefs) > 0 && evaluatesToBaseAtDefault(vb, vo, optSpecs) {
+			baseMap[k] = vo
+			continue
+		}
+
+		gateParam := ""
+		if len(optRefs) == 1 {
+			gateParam = optRefs[0]
+		} else if len(optRefs) == 0 && singleParam != "" {
+			gateParam = singleParam
+		}
+		if gateParam == "" {
+			continue
+		}
+		whenExpr := buildNonEmptyWhenExpr(gateParam, optSpecs[gateParam])
+		if hasOpt {
+			*patches = append(*patches, fnv1alpha1.TemplatePatch{
+				When:  whenExpr,
+				Op:    "set",
+				Path:  currPath,
+				Value: vo,
+			})
+		} else if hasBase {
+			*patches = append(*patches, fnv1alpha1.TemplatePatch{
+				When: whenExpr,
+				Op:   "remove",
+				Path: currPath,
+			})
+		}
+	}
+}
+
+func reconcileOptionalSlices(
+	baseSlice []any,
+	optSlice []any,
+	slicePath string,
+	optSpecs map[string]kilnv1alpha1.ParamSpec,
+	singleParam string,
+	nonDetPaths map[string]bool,
+	patches *[]fnv1alpha1.TemplatePatch,
+) bool {
+	if mergeKey := detectSliceMergeKey(baseSlice, optSlice); mergeKey != "" {
+		baseByKey := indexSliceByKey(baseSlice, mergeKey)
+		optByKey := indexSliceByKey(optSlice, mergeKey)
+		allKeysSet := map[string]bool{}
+		for k := range baseByKey {
+			allKeysSet[k] = true
+		}
+		for k := range optByKey {
+			allKeysSet[k] = true
+		}
+		for _, itemKey := range sortedStringKeys(allKeysSet) {
+			bItem, inBase := baseByKey[itemKey]
+			oItem, inOpt := optByKey[itemKey]
+			selPath := fmt.Sprintf("%s[%s=%s]", slicePath, mergeKey, itemKey)
+			if inBase && inOpt {
+				reconcileOptionalMapDiffs(bItem, oItem, selPath, optSpecs, singleParam, nonDetPaths, patches)
+				continue
+			}
+			if inOpt && !inBase {
+				refs := findReferencedOptParams(oItem, optSpecs)
+				gate := singleParam
+				if len(refs) == 1 {
+					gate = refs[0]
+				}
+				if gate != "" {
+					*patches = append(*patches, fnv1alpha1.TemplatePatch{
+						When:  buildNonEmptyWhenExpr(gate, optSpecs[gate]),
+						Op:    "listAppend",
+						Path:  selPath,
+						Value: oItem,
+					})
+				}
+			}
+		}
+		return true
+	}
+
+	if len(baseSlice) == len(optSlice) && len(baseSlice) > 0 {
+		allMaps := true
+		for i := range baseSlice {
+			_, okB := baseSlice[i].(map[string]any)
+			_, okO := optSlice[i].(map[string]any)
+			if !okB || !okO {
+				allMaps = false
+				break
+			}
+		}
+		if allMaps {
+			for i := range baseSlice {
+				elemPath := fmt.Sprintf("%s[%d]", slicePath, i)
+				reconcileOptionalMapDiffs(
+					baseSlice[i].(map[string]any),
+					optSlice[i].(map[string]any),
+					elemPath,
+					optSpecs,
+					singleParam,
+					nonDetPaths,
+					patches,
+				)
+			}
+			return true
+		}
+	}
+
+	return false
+}
+
+func findReferencedOptParams(val any, optSpecs map[string]kilnv1alpha1.ParamSpec) []string {
+	refs := map[string]bool{}
+	collectValueRefs(val, refs)
+	var out []string
+	for name := range refs {
+		if _, isOpt := optSpecs[name]; isOpt {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func evaluatesToBaseAtDefault(vb, vo any, optSpecs map[string]kilnv1alpha1.ParamSpec) bool {
+	voStr, ok := vo.(string)
+	if !ok {
+		return false
+	}
+
+	if m := paramPlaceholderRegex.FindStringSubmatch(voStr); len(m) == 2 && m[0] == voStr {
+		if p, isOpt := optSpecs[m[1]]; isOpt && (p.Type == "integer" || p.Type == "number") {
+			switch n := vb.(type) {
+			case int:
+				return n == 0
+			case int64:
+				return n == 0
+			case float64:
+				return n == 0
+			}
+		}
+	}
+
+	vbStr, okB := vb.(string)
+	if !okB {
+		return false
+	}
+	evaluated := paramPlaceholderRegex.ReplaceAllStringFunc(voStr, func(tok string) string {
+		sub := paramPlaceholderRegex.FindStringSubmatch(tok)
+		if len(sub) != 2 {
+			return tok
+		}
+		p, isOpt := optSpecs[sub[1]]
+		if !isOpt {
+			return tok
+		}
+		if p.Type == "integer" || p.Type == "number" {
+			return "0"
+		}
+		return ""
+	})
+	return evaluated == vbStr
+}
+
+func buildNonEmptyWhenExpr(paramName string, spec kilnv1alpha1.ParamSpec) string {
+	if spec.Type == "integer" || spec.Type == "number" {
+		return fmt.Sprintf("params.%s != 0", paramName)
+	}
+	return fmt.Sprintf(`params.%s != ""`, paramName)
+}
+
+func cloneBindings(in []SentinelBinding) []SentinelBinding {
+	out := make([]SentinelBinding, len(in))
+	copy(out, in)
+	return out
+}
+
+func sortSentinelBindings(in []SentinelBinding) []SentinelBinding {
+	sort.Slice(in, func(i, j int) bool {
+		if len(in[i].TokenA) != len(in[j].TokenA) {
+			return len(in[i].TokenA) > len(in[j].TokenA)
+		}
+		return in[i].ParamName < in[j].ParamName
+	})
+	return in
+}
+
+func lookupVariantResource(
+	baseSet map[ResourceKey]*yaml.RNode,
+	variantSet map[ResourceKey]*yaml.RNode,
+	key ResourceKey,
+) (ResourceKey, *yaml.RNode, bool) {
+	if node, ok := variantSet[key]; ok {
+		return key, node, true
+	}
+	// If an optional or toggle parameter altered `metadata.name`, match by Group+Kind+Namespace
+	// when unambiguous (single resource of that Group+Kind in both sets).
+	baseCount := 0
+	for bk := range baseSet {
+		if bk.Group == key.Group && bk.Kind == key.Kind && bk.Namespace == key.Namespace {
+			baseCount++
+		}
+	}
+	if baseCount != 1 {
+		return ResourceKey{}, nil, false
+	}
+	var matchedKey ResourceKey
+	var matchedNode *yaml.RNode
+	variantCount := 0
+	for vk, vn := range variantSet {
+		if vk.Group == key.Group && vk.Kind == key.Kind && vk.Namespace == key.Namespace {
+			matchedKey = vk
+			matchedNode = vn
+			variantCount++
+		}
+	}
+	if variantCount == 1 {
+		return matchedKey, matchedNode, true
+	}
+	return ResourceKey{}, nil, false
+}
+
+func lookupProbeBNode(
+	resourcesB map[ResourceKey]*yaml.RNode,
+	keyA ResourceKey,
+	bindings []SentinelBinding,
+) (*yaml.RNode, bool) {
+	if node, ok := resourcesB[keyA]; ok {
+		return node, true
+	}
+	keyB := ResourceKey{
+		Group:     keyA.Group,
+		Kind:      keyA.Kind,
+		Namespace: TranslateTokensAtoB(keyA.Namespace, bindings),
+		Name:      TranslateTokensAtoB(keyA.Name, bindings),
+	}
+	node, ok := resourcesB[keyB]
+	return node, ok
+}
+
 func renderCompatibleProbes(
 	chrt *chart.Chart,
 	baseReq RenderRequest,
 	normOpts NormalizeOptions,
 	inactiveMap map[ResourceKey]*yaml.RNode,
+	noSentinelSet *NormalizedSet,
 	fSpec kilnv1alpha1.FeatureSpec,
 	bindings []SentinelBinding,
 	boolOverrides map[string]bool,
 ) (*NormalizedSet, *NormalizedSet, []SentinelBinding, error) {
 	if len(bindings) == 0 {
+		if noSentinelSet != nil {
+			return noSentinelSet, noSentinelSet, nil, nil
+		}
 		setA, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("rendering feature variant: %w", err)
@@ -506,28 +1301,30 @@ func renderCompatibleProbes(
 	}
 
 	var expectedKeys []ResourceKey
+	emptySetA := noSentinelSet
+	var baseErr error
+	if emptySetA == nil {
+		emptySetA, baseErr = renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
+	}
+	if emptySetA != nil {
+		expectedKeys = sortedResourceKeysDiff(emptySetA.Resources, inactiveMap)
+	}
+
 	setA, errA := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
-	needsFallbackCheck := errA != nil || len(sortedResourceKeysDiff(setA.Resources, inactiveMap)) == 0
-	if needsFallbackCheck {
-		emptySetA, baseErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
-		if errA != nil && baseErr != nil {
+	if errA != nil || (len(expectedKeys) > 0 && !containsAllExpectedResources(setA.Resources, expectedKeys)) {
+		if errA != nil && emptySetA == nil && baseErr != nil {
 			return nil, nil, nil, fmt.Errorf("rendering sentinel probe a: %w", errA)
 		}
-		if baseErr == nil {
-			expectedKeys = sortedResourceKeysDiff(emptySetA.Resources, inactiveMap)
+		bindings = filterWorkingBindings(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides, expectedKeys)
+		if len(bindings) == 0 && emptySetA != nil {
+			return emptySetA, emptySetA, nil, nil
 		}
-		if errA != nil || (len(expectedKeys) > 0 && !containsAllKeys(setA.Resources, expectedKeys)) {
-			bindings = filterWorkingBindings(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides, expectedKeys)
-			if len(bindings) == 0 && baseErr == nil {
+		setA, errA = renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
+		if errA != nil {
+			if emptySetA != nil {
 				return emptySetA, emptySetA, nil, nil
 			}
-			setA, errA = renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
-			if errA != nil {
-				if baseErr == nil {
-					return emptySetA, emptySetA, nil, nil
-				}
-				return nil, nil, nil, fmt.Errorf("rendering sentinel probe a: %w", errA)
-			}
+			return nil, nil, nil, fmt.Errorf("rendering sentinel probe a: %w", errA)
 		}
 	}
 
@@ -536,23 +1333,21 @@ func renderCompatibleProbes(
 	}
 
 	setB, errB := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides)
-	if errB != nil || (len(expectedKeys) > 0 && !containsAllKeys(setB.Resources, expectedKeys)) {
+	if errB != nil || (len(expectedKeys) > 0 && !containsAllExpectedResources(setB.Resources, expectedKeys)) {
 		bindings = filterWorkingBindings(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides, expectedKeys)
 		if len(bindings) == 0 {
-			emptySet, emptyErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
-			if emptyErr != nil {
-				return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
+			if emptySetA != nil {
+				return emptySetA, emptySetA, nil, nil
 			}
-			return emptySet, emptySet, nil, nil
+			return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
 		}
 		reA, reErrA := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, false, boolOverrides)
 		reB, reErrB := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, bindings, true, boolOverrides)
 		if reErrA != nil || reErrB != nil {
-			emptySet, emptyErr := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, nil, false, boolOverrides)
-			if emptyErr != nil {
-				return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
+			if emptySetA != nil {
+				return emptySetA, emptySetA, nil, nil
 			}
-			return emptySet, emptySet, nil, nil
+			return nil, nil, nil, fmt.Errorf("rendering sentinel probe b: %w", errB)
 		}
 		return reA, reB, bindings, nil
 	}
@@ -574,7 +1369,7 @@ func filterWorkingBindings(
 		return nil
 	}
 	if set, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, candidates, useProbeB, boolOverrides); err == nil &&
-		containsAllKeys(set.Resources, expectedKeys) {
+		containsAllExpectedResources(set.Resources, expectedKeys) {
 		return candidates
 	}
 	if len(candidates) == 1 {
@@ -588,7 +1383,7 @@ func filterWorkingBindings(
 	combined = append(combined, right...)
 	if len(combined) > 0 {
 		if set, err := renderNormalizedVariant(chrt, baseReq, normOpts, fSpec, combined, useProbeB, boolOverrides); err != nil ||
-			!containsAllKeys(set.Resources, expectedKeys) {
+			!containsAllExpectedResources(set.Resources, expectedKeys) {
 			if len(left) >= len(right) {
 				return left
 			}
@@ -598,9 +1393,26 @@ func filterWorkingBindings(
 	return combined
 }
 
-func containsAllKeys(resources map[ResourceKey]*yaml.RNode, required []ResourceKey) bool {
+func containsAllExpectedResources(resources map[ResourceKey]*yaml.RNode, required []ResourceKey) bool {
+	if len(required) == 0 {
+		return true
+	}
+	// Count by Group+Kind so parameters that legitimately rename `metadata.name` (e.g. `server.name`)
+	// are not mistaken for missing resources.
+	type gk struct {
+		group string
+		kind  string
+	}
+	haveGK := map[gk]int{}
+	for k := range resources {
+		haveGK[gk{group: k.Group, kind: k.Kind}]++
+	}
+	needGK := map[gk]int{}
 	for _, k := range required {
-		if _, ok := resources[k]; !ok {
+		needGK[gk{group: k.Group, kind: k.Kind}]++
+	}
+	for g, count := range needGK {
+		if haveGK[g] < count {
 			return false
 		}
 	}
@@ -998,6 +1810,10 @@ func buildDefaultParamsMap(fSpec kilnv1alpha1.FeatureSpec) map[string]any {
 			switch p.Type {
 			case "boolean":
 				defVal = false
+			case "integer":
+				defVal = 0
+			case "number":
+				defVal = 0.0
 			case "array":
 				defVal = []any{}
 			default:
@@ -1009,24 +1825,45 @@ func buildDefaultParamsMap(fSpec kilnv1alpha1.FeatureSpec) map[string]any {
 	return out
 }
 
-func findBooleanSubToggles(fSpec kilnv1alpha1.FeatureSpec) []string {
+func boolParamDefault(p kilnv1alpha1.ParamSpec) bool {
+	b, ok := p.Default.(bool)
+	return ok && b
+}
+
+func findProbedBooleans(fSpec kilnv1alpha1.FeatureSpec) []string {
 	var out []string
 	for name, p := range fSpec.Params {
 		if p.Type != "boolean" {
 			continue
 		}
-		if defB, ok := p.Default.(bool); ok && defB {
-			continue
-		}
-		if strings.HasSuffix(name, ".enabled") || strings.HasSuffix(name, ".create") || strings.HasSuffix(name, ".install") {
-			out = append(out, name)
-		}
+		out = append(out, name)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool {
+		pi := isPriorityBooleanName(out[i])
+		pj := isPriorityBooleanName(out[j])
+		if pi != pj {
+			return pi && !pj
+		}
+		di := strings.Count(out[i], ".")
+		dj := strings.Count(out[j], ".")
+		if di != dj {
+			return di < dj
+		}
+		return out[i] < out[j]
+	})
 	if len(out) > maxSubTogglesPerFeature {
 		out = out[:maxSubTogglesPerFeature]
 	}
+	sort.Strings(out)
 	return out
+}
+
+func isPriorityBooleanName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".enabled") ||
+		strings.HasSuffix(lower, ".create") ||
+		strings.HasSuffix(lower, ".install") ||
+		lower == "tls" || strings.HasSuffix(lower, ".tls")
 }
 
 func attachFeatureAnnotation(res map[string]any, featureName string) {

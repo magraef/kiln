@@ -8,6 +8,8 @@ import (
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
 )
 
+const maxScalarBindingsPerFeature = 45
+
 // SentinelBinding stores the dual-probe sentinel values injected for a single feature parameter
 // so AST diffs can trace exact scalar and substring dataflow without false-positive constant matches.
 type SentinelBinding struct {
@@ -23,17 +25,35 @@ type SentinelBinding struct {
 // in a FeatureSpec, sorted longest-token-first to prevent prefix shadowing during replacement.
 func BuildSentinelBindings(featureName string, spec kilnv1alpha1.FeatureSpec) []SentinelBinding {
 	names := make([]string, 0, len(spec.Params))
-	for name := range spec.Params {
+	for name, p := range spec.Params {
+		if p.Type == "boolean" || p.HelmPath == "" {
+			continue
+		}
 		names = append(names, name)
+	}
+
+	// Prioritize required and shallow parameters first if a large subchart exceeds the binding cap.
+	sort.Slice(names, func(i, j int) bool {
+		pi := spec.Params[names[i]]
+		pj := spec.Params[names[j]]
+		if pi.Required != pj.Required {
+			return pi.Required && !pj.Required
+		}
+		di := strings.Count(names[i], ".")
+		dj := strings.Count(names[j], ".")
+		if di != dj {
+			return di < dj
+		}
+		return names[i] < names[j]
+	})
+	if len(names) > maxScalarBindingsPerFeature {
+		names = names[:maxScalarBindingsPerFeature]
 	}
 	sort.Strings(names)
 
 	bindings := make([]SentinelBinding, 0, len(names))
 	for idx, name := range names {
 		p := spec.Params[name]
-		if p.Type == "boolean" {
-			continue
-		}
 		b := makeSentinelBinding(featureName, name, idx, p)
 		bindings = append(bindings, b)
 	}
@@ -58,7 +78,7 @@ func InjectSentinels(
 ) (map[string]any, error) {
 	vals := MergeMaps(baseValues, spec.EnableValues)
 
-	// Set boolean parameters to their chart defaults unless explicitly overridden.
+	effectiveBools := map[string]bool{}
 	paramNames := make([]string, 0, len(spec.Params))
 	for name := range spec.Params {
 		paramNames = append(paramNames, name)
@@ -76,12 +96,34 @@ func InjectSentinels(
 		if override, hasOverride := boolOverrides[name]; hasOverride {
 			boolVal = override
 		}
+		effectiveBools[name] = boolVal
+		if p.HelmPath == "" {
+			continue
+		}
 		if err := SetHelmPath(vals, p.HelmPath, boolVal); err != nil {
 			return nil, err
 		}
 	}
 
+	var hostProbe any
 	for _, b := range bindings {
+		if b.ParamName == "host" || b.ParamName == "hostname" || strings.HasSuffix(b.ParamName, ".host") {
+			if useProbeB {
+				hostProbe = b.ProbeB
+			} else {
+				hostProbe = b.ProbeA
+			}
+			break
+		}
+	}
+
+	for _, b := range bindings {
+		if b.Spec.HelmPath == "" {
+			continue
+		}
+		if b.Spec.TogglePath != "" && !effectiveBools[b.Spec.TogglePath] && strings.Contains(b.Spec.HelmPath, "[") {
+			continue
+		}
 		probeVal := b.ProbeA
 		if useProbeB {
 			probeVal = b.ProbeB
@@ -89,8 +131,27 @@ func InjectSentinels(
 		if err := SetHelmPath(vals, b.Spec.HelmPath, probeVal); err != nil {
 			return nil, err
 		}
+		if strings.HasSuffix(b.Spec.HelmPath, ".tls[0].secretName") && hostProbe != nil {
+			hostsPath := strings.TrimSuffix(b.Spec.HelmPath, ".secretName") + ".hosts[0]"
+			_ = SetHelmPath(vals, hostsPath, hostProbe)
+		}
 	}
 	return vals, nil
+}
+
+// TranslateTokensAtoB replaces ProbeA sentinel tokens with ProbeB tokens in a string
+// (such as a Kubernetes resource name or namespace) so resources can be paired across probes.
+func TranslateTokensAtoB(raw string, bindings []SentinelBinding) string {
+	if raw == "" || len(bindings) == 0 {
+		return raw
+	}
+	out := raw
+	for _, bind := range bindings {
+		if bind.TokenA != "" && bind.TokenB != "" && strings.Contains(out, bind.TokenA) {
+			out = strings.ReplaceAll(out, bind.TokenA, bind.TokenB)
+		}
+	}
+	return out
 }
 
 func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.ParamSpec) SentinelBinding {
@@ -257,7 +318,7 @@ func ParameterizeValue(valA, valB any, bindings []SentinelBinding) any {
 		aStr := fmt.Sprint(a)
 		bStr := fmt.Sprint(valB)
 		for _, bind := range bindings {
-			if aStr == bind.TokenA && bStr == bind.TokenB {
+			if aStr == bind.TokenA && (bStr == bind.TokenB || valB == nil) {
 				return fmt.Sprintf("${params.%s}", bind.ParamName)
 			}
 		}
