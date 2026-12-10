@@ -1,0 +1,178 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: packagedeployments.kiln.dev
+spec:
+  group: kiln.dev
+  names:
+    kind: PackageDeployment
+    listKind: PackageDeploymentList
+    plural: packagedeployments
+    shortNames:
+      - pkgdep
+    singular: packagedeployment
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Revision
+          type: string
+          jsonPath: .status.lastAppliedRevision
+        - name: Ready
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - sourceRef
+              properties:
+                sourceRef:
+                  type: object
+                  required:
+                    - name
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                path:
+                  type: string
+                targetNamespace:
+                  type: string
+                interval:
+                  type: string
+                retryInterval:
+                  type: string
+                timeout:
+                  type: string
+                suspend:
+                  type: boolean
+                prune:
+                  type: boolean
+                force:
+                  type: boolean
+                wait:
+                  type: boolean
+                dependsOn:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - name
+                    properties:
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                configOverrides:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - kind
+                      - name
+                      - patch
+                    properties:
+                      kind:
+                        type: string
+                      name:
+                        type: string
+                      patch:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                decryption:
+                  type: object
+                  required:
+                    - provider
+                  properties:
+                    provider:
+                      type: string
+                    secretRef:
+                      type: object
+                      required:
+                        - name
+                      properties:
+                        name:
+                          type: string
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                lastAttemptedRevision:
+                  type: string
+                lastAppliedRevision:
+                  type: string
+                configHash:
+                  type: string
+                lastAppliedKey:
+                  type: string
+                lastReconcileTime:
+                  type: string
+                  format: date-time
+                inventory:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - version
+                      - kind
+                      - name
+                    properties:
+                      group:
+                        type: string
+                      version:
+                        type: string
+                      kind:
+                        type: string
+                      namespace:
+                        type: string
+                      name:
+                        type: string
+                      wave:
+                        type: integer
+                      specHash:
+                        type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - reason
+                      - message
+                      - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string

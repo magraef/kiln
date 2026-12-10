@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestControllerNeverLinksHelmOrImporter(t *testing.T) {
+func TestControllerNeverLinksForbiddenHeavyDependencies(t *testing.T) {
 	cmd := exec.Command("go", "list", "-deps", "github.com/magraef/kiln/cmd/kilnd")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -16,6 +16,7 @@ func TestControllerNeverLinksHelmOrImporter(t *testing.T) {
 	forbiddenPrefixes := []string{
 		"helm.sh/helm",
 		"github.com/magraef/kiln/internal/importer",
+		"sigs.k8s.io/kustomize/api",
 	}
 
 	for _, pkg := range strings.Split(string(out), "\n") {

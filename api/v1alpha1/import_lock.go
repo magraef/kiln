@@ -23,6 +23,21 @@ const (
 
 	// AnnotationChecksumTargets records ConfigMap/Secret names whose content hashes drive pod rollouts.
 	AnnotationChecksumTargets = "kiln.dev/checksum-targets"
+
+	// LabelManagedBy identifies Kubernetes resources applied by Kiln.
+	LabelManagedBy = "kiln.dev/managed-by"
+
+	// LabelInventory marks ConfigMaps used to store CLI/CI package inventories.
+	LabelInventory = "kiln.dev/inventory"
+
+	// AnnotationOwner identifies the owning PackageDeployment or CLI inventory (`<namespace>/<name>`).
+	AnnotationOwner = "kiln.dev/owner"
+
+	// AnnotationPrune controls pruning behavior on a resource (set to "disabled" to opt out of pruning).
+	AnnotationPrune = "kiln.dev/prune"
+
+	// AnnotationSpecHash records the desired spec hash for replace-immutable resources such as Jobs.
+	AnnotationSpecHash = "kiln.dev/spec-hash"
 )
 
 // TypeMeta describes the API version and kind of a KRM resource.

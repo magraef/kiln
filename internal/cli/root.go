@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/magraef/kiln/internal/importer/helm"
+	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/spf13/cobra"
 )
 
@@ -12,9 +13,12 @@ import (
 type RootOption func(*rootConfig)
 
 type rootConfig struct {
-	helmAdapter *helm.Adapter
-	out         io.Writer
-	errOut      io.Writer
+	helmAdapter        *helm.Adapter
+	runner             *pipeline.Runner
+	applyClientFactory ApplyClientFactory
+	decrypterFactory   DecrypterFactory
+	out                io.Writer
+	errOut             io.Writer
 }
 
 // WithHelmAdapter injects a custom Helm import Adapter (for example with a test HTTP fetcher).
@@ -22,6 +26,33 @@ func WithHelmAdapter(adapter *helm.Adapter) RootOption {
 	return func(cfg *rootConfig) {
 		if adapter != nil {
 			cfg.helmAdapter = adapter
+		}
+	}
+}
+
+// WithPipelineRunner injects a custom Kptfile pipeline Runner.
+func WithPipelineRunner(runner *pipeline.Runner) RootOption {
+	return func(cfg *rootConfig) {
+		if runner != nil {
+			cfg.runner = runner
+		}
+	}
+}
+
+// WithApplyClientFactory overrides Kubernetes client creation for diff/apply/destroy commands.
+func WithApplyClientFactory(factory ApplyClientFactory) RootOption {
+	return func(cfg *rootConfig) {
+		if factory != nil {
+			cfg.applyClientFactory = factory
+		}
+	}
+}
+
+// WithDecrypterFactory overrides SOPS decrypter construction for render/diff/apply commands.
+func WithDecrypterFactory(factory DecrypterFactory) RootOption {
+	return func(cfg *rootConfig) {
+		if factory != nil {
+			cfg.decrypterFactory = factory
 		}
 	}
 }
@@ -41,7 +72,10 @@ func WithOutput(out, errOut io.Writer) RootOption {
 // NewRootCommand constructs the top-level `kiln` Cobra command.
 func NewRootCommand(opts ...RootOption) *cobra.Command {
 	cfg := &rootConfig{
-		helmAdapter: helm.New(),
+		helmAdapter:        helm.New(),
+		runner:             pipeline.New(),
+		applyClientFactory: defaultApplyClientFactory,
+		decrypterFactory:   defaultDecrypterFactory,
 	}
 	for _, opt := range opts {
 		opt(cfg)
@@ -60,6 +94,16 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 		rootCmd.SetErr(cfg.errOut)
 	}
 
-	rootCmd.AddCommand(newImportCommand(cfg.helmAdapter))
+	rootCmd.AddCommand(
+		newImportCommand(cfg.helmAdapter),
+		newFeatureCommand(),
+		newRenderCommand(cfg.runner, cfg.decrypterFactory),
+		newValidateCommand(cfg.runner),
+		newDiffCommand(cfg.runner, cfg.applyClientFactory, cfg.decrypterFactory),
+		newApplyCommand(cfg.runner, cfg.applyClientFactory, cfg.decrypterFactory),
+		newDestroyCommand(cfg.applyClientFactory),
+		newPkgCommand(),
+		newBootstrapCommand(cfg.runner, cfg.applyClientFactory),
+	)
 	return rootCmd
 }

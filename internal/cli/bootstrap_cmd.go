@@ -1,0 +1,295 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
+	deploykilnd "github.com/magraef/kiln/deploy/kilnd"
+	"github.com/magraef/kiln/internal/apply"
+	"github.com/magraef/kiln/internal/inventory"
+	"github.com/magraef/kiln/internal/pipeline"
+	"github.com/magraef/kiln/internal/pkgmodel"
+	"github.com/spf13/cobra"
+	"sigs.k8s.io/kustomize/kyaml/yaml"
+)
+
+func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFactory) *cobra.Command {
+	var (
+		namespace  string
+		pkgDir     string
+		image      string
+		sourceURL  string
+		sourceName string
+		sourceType string
+		sourceRef  string
+		insecure   bool
+		rootPath   string
+		rootName   string
+		wait       bool
+		timeout    time.Duration
+		dryRun     bool
+		kubeconfig string
+		kubeCtx    string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "bootstrap",
+		Short: "Install kilnd CRDs and controller onto a cluster and optionally seed the root GitOps source",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var (
+				pkg *pkgmodel.Package
+				err error
+			)
+			if pkgDir != "" {
+				pkg, err = pkgmodel.LoadPackage(pkgDir)
+			} else {
+				pkg, err = pkgmodel.LoadPackageFromFS(deploykilnd.FS)
+			}
+			if err != nil {
+				return fmt.Errorf("loading kilnd deployment package: %w", err)
+			}
+
+			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{})
+			if err != nil {
+				return err
+			}
+			nodes := pkgmodel.StripLocalConfig(runRes.Items)
+
+			if err := customizeBootstrapNodes(nodes, namespace, image); err != nil {
+				return err
+			}
+
+			if sourceURL != "" {
+				seedNodes, err := buildBootstrapSeedNodes(
+					namespace,
+					sourceName,
+					sourceURL,
+					sourceType,
+					sourceRef,
+					insecure,
+					rootName,
+					rootPath,
+				)
+				if err != nil {
+					return err
+				}
+				nodes = append(nodes, seedNodes...)
+			}
+
+			client, err := clientFactory(kubeconfig, kubeCtx)
+			if err != nil {
+				return err
+			}
+
+			invStore := inventory.NewConfigMapStore(client.Dynamic, namespace, "kilnd", "kiln-bootstrap")
+			engine := apply.NewEngine(client)
+
+			res, err := engine.Apply(cmd.Context(), nodes, apply.Options{
+				Owner:            namespace + "/kilnd",
+				FieldManager:     "kiln-bootstrap",
+				DefaultNamespace: namespace,
+				Force:            true,
+				DryRun:           dryRun,
+				Wait:             wait,
+				Timeout:          timeout,
+				InventoryStore:   invStore,
+			})
+			if err != nil {
+				return err
+			}
+
+			_, err = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"bootstrapped kilnd in namespace %s (%d resources applied)\n",
+				namespace,
+				len(res.Applied),
+			)
+			return err
+		},
+	}
+
+	cmd.Flags().StringVarP(&namespace, "namespace", "n", "kiln-system", "Namespace where kilnd and initial GitOps CRs are installed")
+	cmd.Flags().StringVar(&pkgDir, "package-dir", "", "Optional local deploy/kilnd package directory overriding embedded manifests")
+	cmd.Flags().StringVar(&image, "image", "", "Optional override for the kilnd controller container image")
+	cmd.Flags().StringVar(&sourceURL, "source-url", "", "Optional OCI (oci://...) or Git URL to create an initial PackageSource")
+	cmd.Flags().StringVar(&sourceName, "source-name", "platform", "Name of the initial PackageSource when --source-url is set")
+	cmd.Flags().StringVar(&sourceType, "source-type", "", "Source type (oci or git); auto-detected from oci:// prefix when omitted")
+	cmd.Flags().StringVar(&sourceRef, "source-ref", "", "OCI tag/digest or Git branch for the initial PackageSource")
+	cmd.Flags().BoolVar(&insecure, "insecure", false, "Allow plain HTTP for OCI PackageSource")
+	cmd.Flags().StringVar(&rootPath, "root-path", "", "Optional package path inside --source-url for a root App-of-Apps PackageDeployment")
+	cmd.Flags().StringVar(&rootName, "root-name", "root", "Name of the initial root PackageDeployment when --root-path is set")
+	cmd.Flags().BoolVar(&wait, "wait", true, "Wait for CRDs and kilnd Deployment to report Ready")
+	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum time to wait for bootstrap readiness")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Run server-side dry-run without persisting changes")
+	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	cmd.Flags().StringVar(&kubeCtx, "context", "", "Kubeconfig context name")
+	return cmd
+}
+
+func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		switch n.GetKind() {
+		case "Namespace":
+			if namespace != "" && n.GetName() == "kiln-system" {
+				if err := n.PipeE(yaml.SetField("metadata", yaml.MustParse("name: "+namespace))); err != nil {
+					return err
+				}
+			}
+		case "ServiceAccount":
+			if namespace != "" {
+				if err := n.SetNamespace(namespace); err != nil {
+					return err
+				}
+			}
+		case "ClusterRoleBinding":
+			if namespace != "" && namespace != "kiln-system" {
+				doc, err := pkgmodel.NodeToMap(n)
+				if err != nil {
+					return err
+				}
+				if subjects, ok := doc["subjects"].([]any); ok {
+					for _, rawSub := range subjects {
+						if sub, okMap := rawSub.(map[string]any); okMap {
+							sub["namespace"] = namespace
+						}
+					}
+				}
+				rebuilt, err := pkgmodel.MapToNode(doc)
+				if err != nil {
+					return err
+				}
+				*n = *rebuilt
+			}
+		case "Deployment":
+			if namespace != "" {
+				if err := n.SetNamespace(namespace); err != nil {
+					return err
+				}
+			}
+			if image != "" {
+				doc, err := pkgmodel.NodeToMap(n)
+				if err != nil {
+					return err
+				}
+				if spec, ok := doc["spec"].(map[string]any); ok {
+					if tmpl, ok := spec["template"].(map[string]any); ok {
+						if podSpec, ok := tmpl["spec"].(map[string]any); ok {
+							if containers, ok := podSpec["containers"].([]any); ok && len(containers) > 0 {
+								if c0, ok := containers[0].(map[string]any); ok {
+									c0["image"] = image
+								}
+							}
+						}
+					}
+				}
+				rebuilt, err := pkgmodel.MapToNode(doc)
+				if err != nil {
+					return err
+				}
+				*n = *rebuilt
+			}
+		}
+	}
+	return nil
+}
+
+func buildBootstrapSeedNodes(
+	namespace, sourceName, sourceURL, sourceType, sourceRef string,
+	insecure bool,
+	rootName, rootPath string,
+) ([]*yaml.RNode, error) {
+	resolvedType := strings.ToLower(strings.TrimSpace(sourceType))
+	if resolvedType == "" {
+		if strings.HasPrefix(sourceURL, "oci://") {
+			resolvedType = "oci"
+		} else {
+			resolvedType = "git"
+		}
+	}
+
+	srcSpec := map[string]any{
+		"interval": "5m",
+	}
+	switch resolvedType {
+	case "oci":
+		ociMap := map[string]any{
+			"url":      sourceURL,
+			"insecure": insecure,
+		}
+		ref := strings.TrimSpace(sourceRef)
+		if ref != "" {
+			if strings.HasPrefix(ref, "sha256:") {
+				ociMap["ref"] = map[string]any{"digest": ref}
+			} else {
+				ociMap["ref"] = map[string]any{"tag": ref}
+			}
+		}
+		srcSpec["oci"] = ociMap
+	case "git":
+		branch := strings.TrimSpace(sourceRef)
+		if branch == "" {
+			branch = "main"
+		}
+		srcSpec["git"] = map[string]any{
+			"url": sourceURL,
+			"ref": map[string]any{"branch": branch},
+		}
+	default:
+		return nil, fmt.Errorf("unsupported --source-type %q (expected oci or git)", sourceType)
+	}
+
+	srcObj := map[string]any{
+		"apiVersion": kilnv1alpha1.APIVersion,
+		"kind":       "PackageSource",
+		"metadata": map[string]any{
+			"name":      sourceName,
+			"namespace": namespace,
+			"annotations": map[string]any{
+				kilnv1alpha1.AnnotationApplyWave: "5",
+			},
+		},
+		"spec": srcSpec,
+	}
+	srcNode, err := pkgmodel.MapToNode(srcObj)
+	if err != nil {
+		return nil, err
+	}
+	out := []*yaml.RNode{srcNode}
+
+	if strings.TrimSpace(rootPath) != "" {
+		depObj := map[string]any{
+			"apiVersion": kilnv1alpha1.APIVersion,
+			"kind":       "PackageDeployment",
+			"metadata": map[string]any{
+				"name":      rootName,
+				"namespace": namespace,
+				"annotations": map[string]any{
+					kilnv1alpha1.AnnotationApplyWave: "6",
+				},
+			},
+			"spec": map[string]any{
+				"sourceRef": map[string]any{
+					"name":      sourceName,
+					"namespace": namespace,
+				},
+				"path":     rootPath,
+				"interval": "10m",
+				"prune":    true,
+				"wait":     true,
+			},
+		}
+		depNode, err := pkgmodel.MapToNode(depObj)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, depNode)
+	}
+
+	return out, nil
+}

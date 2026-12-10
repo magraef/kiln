@@ -1,0 +1,141 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: packagesources.kiln.dev
+spec:
+  group: kiln.dev
+  names:
+    kind: PackageSource
+    listKind: PackageSourceList
+    plural: packagesources
+    shortNames:
+      - pkgsrc
+    singular: packagesource
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Revision
+          type: string
+          jsonPath: .status.artifact.revision
+        - name: Ready
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              properties:
+                interval:
+                  type: string
+                suspend:
+                  type: boolean
+                git:
+                  type: object
+                  required:
+                    - url
+                  properties:
+                    url:
+                      type: string
+                    sparsePath:
+                      type: string
+                    secretRef:
+                      type: object
+                      required:
+                        - name
+                      properties:
+                        name:
+                          type: string
+                    ref:
+                      type: object
+                      properties:
+                        branch:
+                          type: string
+                        tag:
+                          type: string
+                        commit:
+                          type: string
+                oci:
+                  type: object
+                  required:
+                    - url
+                  properties:
+                    url:
+                      type: string
+                    insecure:
+                      type: boolean
+                    secretRef:
+                      type: object
+                      required:
+                        - name
+                      properties:
+                        name:
+                          type: string
+                    ref:
+                      type: object
+                      properties:
+                        tag:
+                          type: string
+                        digest:
+                          type: string
+                        semver:
+                          type: string
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                artifact:
+                  type: object
+                  properties:
+                    revision:
+                      type: string
+                    digest:
+                      type: string
+                    lastUpdateTime:
+                      type: string
+                      format: date-time
+                    size:
+                      type: integer
+                      format: int64
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - reason
+                      - message
+                      - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string
