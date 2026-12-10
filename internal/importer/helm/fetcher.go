@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/cli"
@@ -80,14 +81,15 @@ func (f *ChartFetcher) Fetch(ctx context.Context, src ChartSource) (*LoadedChart
 	}
 
 	chartRef := strings.TrimSpace(src.Chart)
-	if chartRef == "" {
+	repoRef := strings.TrimSpace(src.Repo)
+	if chartRef == "" && !registry.IsOCI(repoRef) {
 		return nil, fmt.Errorf("helm: chart reference is required")
 	}
 
 	switch {
-	case registry.IsOCI(chartRef):
+	case registry.IsOCI(chartRef) || registry.IsOCI(repoRef):
 		return f.fetchOCI(ctx, src)
-	case strings.TrimSpace(src.Repo) != "":
+	case repoRef != "":
 		return f.fetchHTTPChartRepo(ctx, src)
 	default:
 		return f.fetchLocal(src)
@@ -193,21 +195,175 @@ func (f *ChartFetcher) fetchOCI(ctx context.Context, src ChartSource) (*LoadedCh
 		return nil, fmt.Errorf("creating helm oci registry client: %w", err)
 	}
 
-	ref := strings.TrimPrefix(strings.TrimSpace(src.Chart), fmt.Sprintf("%s://", registry.OCIScheme))
-	if src.Version != "" && !strings.Contains(filepath.Base(ref), ":") && !strings.Contains(ref, "@") {
-		ref = ref + ":" + src.Version
+	rawRef, err := resolveOCIRepositoryRef(src.Repo, src.Chart)
+	if err != nil {
+		return nil, err
 	}
 
-	pullRes, err := regClient.Pull(ref, registry.PullOptWithChart(true))
+	baseRepo := stripOCITagOrDigest(rawRef)
+	version := strings.TrimSpace(src.Version)
+
+	var (
+		resolvedRef string
+		pullRes     *registry.PullResult
+	)
+
+	switch {
+	case hasOCITagOrDigest(rawRef) && version == "":
+		resolvedRef = rawRef
+		pullRes, err = regClient.Pull(resolvedRef, registry.PullOptWithChart(true))
+	case version == "" || isSemverRangeConstraint(version):
+		tags, tagErr := regClient.Tags(baseRepo)
+		if tagErr != nil {
+			return nil, fmt.Errorf("listing tags for oci chart %q: %w", baseRepo, tagErr)
+		}
+		tag, selErr := selectOCITag(tags, version)
+		if selErr != nil {
+			return nil, fmt.Errorf("resolving version %q for oci chart %q: %w", version, baseRepo, selErr)
+		}
+		resolvedRef = baseRepo + ":" + tag
+		pullRes, err = regClient.Pull(resolvedRef, registry.PullOptWithChart(true))
+	default:
+		resolvedRef = baseRepo + ":" + version
+		pullRes, err = regClient.Pull(resolvedRef, registry.PullOptWithChart(true))
+		if err != nil {
+			// Fall back to tag lookup so e.g. --version 1.16.2 matches tag v1.16.2.
+			if tags, tagErr := regClient.Tags(baseRepo); tagErr == nil {
+				if tag, selErr := selectOCITag(tags, "="+version); selErr == nil && tag != version {
+					resolvedRef = baseRepo + ":" + tag
+					pullRes, err = regClient.Pull(resolvedRef, registry.PullOptWithChart(true))
+				}
+			}
+		}
+	}
 	if err != nil {
-		return nil, fmt.Errorf("pulling oci chart %q: %w", ref, err)
+		return nil, fmt.Errorf("pulling oci chart %q: %w", resolvedRef, err)
 	}
 	if pullRes.Chart == nil || len(pullRes.Chart.Data) == 0 {
-		return nil, fmt.Errorf("helm: oci pull for %q returned empty chart payload", ref)
+		return nil, fmt.Errorf("helm: oci pull for %q returned empty chart payload", resolvedRef)
 	}
 
-	ociRef := fmt.Sprintf("%s://%s", registry.OCIScheme, ref)
-	return loadFromArchiveBytes(pullRes.Chart.Data, SourceOCI, "", src.Chart, ociRef)
+	chartURI := fmt.Sprintf("%s://%s", registry.OCIScheme, baseRepo)
+	ociRef := fmt.Sprintf("%s://%s", registry.OCIScheme, resolvedRef)
+	return loadFromArchiveBytes(pullRes.Chart.Data, SourceOCI, "", chartURI, ociRef)
+}
+
+func resolveOCIRepositoryRef(repoRef, chartRef string) (string, error) {
+	prefix := registry.OCIScheme + "://"
+	trimmedChart := strings.TrimSpace(chartRef)
+	trimmedRepo := strings.TrimSpace(repoRef)
+
+	if registry.IsOCI(trimmedChart) {
+		ref := strings.TrimRight(strings.TrimPrefix(trimmedChart, prefix), "/")
+		if ref == "" {
+			return "", fmt.Errorf("helm: empty oci chart reference")
+		}
+		return ref, nil
+	}
+
+	if registry.IsOCI(trimmedRepo) {
+		base := strings.TrimRight(strings.TrimPrefix(trimmedRepo, prefix), "/")
+		if base == "" {
+			return "", fmt.Errorf("helm: empty oci repository reference")
+		}
+		chart := strings.Trim(trimmedChart, "/")
+		if chart == "" {
+			return base, nil
+		}
+		baseNoTag := stripOCITagOrDigest(base)
+		if baseNoTag == chart || strings.HasSuffix(baseNoTag, "/"+chart) {
+			return base, nil
+		}
+		return base + "/" + chart, nil
+	}
+
+	return "", fmt.Errorf("helm: expected oci:// reference in chart or repo")
+}
+
+func hasOCITagOrDigest(ref string) bool {
+	if strings.Contains(ref, "@") {
+		return true
+	}
+	lastSlash := strings.LastIndexByte(ref, '/')
+	lastColon := strings.LastIndexByte(ref, ':')
+	return lastColon > lastSlash
+}
+
+func stripOCITagOrDigest(ref string) string {
+	s := ref
+	if atIdx := strings.IndexByte(s, '@'); atIdx >= 0 {
+		s = s[:atIdx]
+	}
+	lastSlash := strings.LastIndexByte(s, '/')
+	if colonIdx := strings.LastIndexByte(s, ':'); colonIdx > lastSlash {
+		s = s[:colonIdx]
+	}
+	return s
+}
+
+func isSemverRangeConstraint(version string) bool {
+	return strings.ContainsAny(version, "^~><*xX,| ")
+}
+
+func selectOCITag(tags []string, constraint string) (string, error) {
+	if len(tags) == 0 {
+		return "", fmt.Errorf("no tags published in repository (specify an explicit --version)")
+	}
+
+	trimmedConstraint := strings.TrimSpace(constraint)
+	if trimmedConstraint != "" {
+		c, err := semver.NewConstraint(trimmedConstraint)
+		if err != nil {
+			return "", fmt.Errorf("invalid semver constraint %q: %w", trimmedConstraint, err)
+		}
+		var (
+			bestVer *semver.Version
+			bestTag string
+		)
+		for _, tag := range tags {
+			v, err := semver.NewVersion(tag)
+			if err != nil || !c.Check(v) {
+				continue
+			}
+			if bestVer == nil || v.GreaterThan(bestVer) {
+				bestVer = v
+				bestTag = tag
+			}
+		}
+		if bestTag == "" {
+			return "", fmt.Errorf("no tag matches constraint %q", trimmedConstraint)
+		}
+		return bestTag, nil
+	}
+
+	// No version requested: prefer the highest stable semver tag, falling back to prereleases.
+	var (
+		bestStableVer *semver.Version
+		bestStableTag string
+		bestAnyVer    *semver.Version
+		bestAnyTag    string
+	)
+	for _, tag := range tags {
+		v, err := semver.NewVersion(tag)
+		if err != nil {
+			continue
+		}
+		if bestAnyVer == nil || v.GreaterThan(bestAnyVer) {
+			bestAnyVer = v
+			bestAnyTag = tag
+		}
+		if v.Prerelease() == "" && (bestStableVer == nil || v.GreaterThan(bestStableVer)) {
+			bestStableVer = v
+			bestStableTag = tag
+		}
+	}
+	if bestStableTag != "" {
+		return bestStableTag, nil
+	}
+	if bestAnyTag != "" {
+		return bestAnyTag, nil
+	}
+	return "", fmt.Errorf("no valid semver tags found (specify an explicit --version)")
 }
 
 func (f *ChartFetcher) httpGet(ctx context.Context, targetURL string) ([]byte, error) {

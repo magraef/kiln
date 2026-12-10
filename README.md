@@ -2,6 +2,8 @@
 
 **A lightweight, strictly Kpt-compliant package execution engine with a CLI, Helm-to-KRM function generator and low-overhead GitOps controller.**
 
+> Ready to try Kiln? Follow the step-by-step [Getting Started Guide](docs/getting-started.md).
+
 ## Overview
 
 The goal of Kiln is to build a lightweight GitOps engine strictly around the [Kpt v1](https://kpt.dev) and [KRM Functions Specification](https://kpt.dev/book/04-using-functions/00-creating-functions), combining the composability of Kpt packages with the operational ergonomics of Argo CD and Kluctl—without their runtime resource overhead.

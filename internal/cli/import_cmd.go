@@ -73,7 +73,7 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&flags.repo, "repo", "", "Helm HTTP(S) chart repository URL")
+	f.StringVar(&flags.repo, "repo", "", "Helm HTTP(S) or OCI (oci://...) chart repository URL")
 	f.StringVar(&flags.chart, "chart", "", "Chart name, OCI URI (oci://...), .tgz archive, or local directory")
 	f.StringVar(&flags.version, "version", "", "Chart version or semver constraint")
 	f.StringVarP(&flags.outputDir, "output", "o", "", "Output directory for the generated Kpt package")
@@ -226,7 +226,7 @@ func newImportInspectCommand(adapter *helm.Adapter) *cobra.Command {
 	}
 
 	f := helmCmd.Flags()
-	f.StringVar(&repo, "repo", "", "Helm HTTP(S) chart repository URL")
+	f.StringVar(&repo, "repo", "", "Helm HTTP(S) or OCI (oci://...) chart repository URL")
 	f.StringVar(&chart, "chart", "", "Chart name, OCI URI (oci://...), .tgz archive, or local directory")
 	f.StringVar(&version, "version", "", "Chart version or semver constraint")
 	f.StringVar(&kubeVersion, "kube-version", helm.DefaultKubeVersion, "Target Kubernetes version")
