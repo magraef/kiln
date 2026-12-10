@@ -17,6 +17,7 @@ func TestControllerNeverLinksForbiddenHeavyDependencies(t *testing.T) {
 		"helm.sh/helm",
 		"github.com/magraef/kiln/internal/importer",
 		"sigs.k8s.io/kustomize/api",
+		"github.com/testcontainers/testcontainers-go",
 	}
 
 	for _, pkg := range strings.Split(string(out), "\n") {
