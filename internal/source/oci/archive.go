@@ -88,7 +88,35 @@ func PackDir(dir string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("oci: walking package dir %q: %w", dir, err)
 	}
 
-	sort.Strings(relPaths)
+	files := make(map[string][]byte, len(relPaths))
+	for _, rel := range relPaths {
+		fullPath := filepath.Join(dir, filepath.FromSlash(rel))
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return nil, "", fmt.Errorf("oci: reading %q: %w", rel, err)
+		}
+		files[rel] = data
+	}
+
+	return PackFiles(files)
+}
+
+// PackFiles packs a map of slash-separated relative paths to file contents into a deterministic
+// tar.gz byte slice (sorted paths, zeroed timestamps, normalized mode) and returns the archive
+// alongside its sha256 digest (`sha256:<hex>`).
+func PackFiles(files map[string][]byte) ([]byte, string, error) {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		cleaned, err := cleanArchivePath(p)
+		if err != nil {
+			return nil, "", err
+		}
+		if cleaned == "" {
+			continue
+		}
+		paths = append(paths, cleaned)
+	}
+	sort.Strings(paths)
 
 	var buf bytes.Buffer
 	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
@@ -102,15 +130,12 @@ func PackDir(dir string) ([]byte, string, error) {
 	tw := tar.NewWriter(gw)
 	epoch := time.Unix(0, 0).UTC()
 
-	for _, rel := range relPaths {
-		fullPath := filepath.Join(dir, filepath.FromSlash(rel))
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			_ = tw.Close()
-			_ = gw.Close()
-			return nil, "", fmt.Errorf("oci: reading %q: %w", rel, err)
+	for _, rel := range paths {
+		data := files[rel]
+		if data == nil {
+			// Handle keys that had leading "./" before cleanArchivePath normalization.
+			data = files["./"+rel]
 		}
-
 		hdr := &tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     rel,

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -16,6 +18,9 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 )
+
+// ErrNoMatchingSemverTag is returned when no repository tag satisfies a semver constraint.
+var ErrNoMatchingSemverTag = errors.New("oci: no tag matches semver constraint")
 
 // ClientOptions configures an OCI package registry Client.
 type ClientOptions struct {
@@ -171,6 +176,65 @@ func (c *Client) ResolveDigest(ctx context.Context, rawRef string) (string, erro
 		return "", fmt.Errorf("oci: resolving %q: %w", rawRef, err)
 	}
 	return desc.Digest.String(), nil
+}
+
+// ListTags enumerates all tags available in the OCI repository at rawURL.
+func (c *Client) ListTags(ctx context.Context, rawURL string) ([]string, error) {
+	ref, err := ParseReference(rawURL)
+	if err != nil {
+		return nil, err
+	}
+
+	repo, err := c.openRepository(ref)
+	if err != nil {
+		return nil, err
+	}
+
+	var allTags []string
+	if err := repo.Tags(ctx, "", func(tags []string) error {
+		allTags = append(allTags, tags...)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("oci: listing tags for %q: %w", rawURL, err)
+	}
+	return allTags, nil
+}
+
+// ResolveSemverTag lists tags in rawURL and returns the highest semantic version tag
+// satisfying constraint (for example "^1.0.0" or ">=1.2.0 <2.0.0").
+func (c *Client) ResolveSemverTag(ctx context.Context, rawURL, constraint string) (string, error) {
+	parsedConstraint, err := semver.NewConstraint(strings.TrimSpace(constraint))
+	if err != nil {
+		return "", fmt.Errorf("oci: invalid semver constraint %q: %w", constraint, err)
+	}
+
+	tags, err := c.ListTags(ctx, rawURL)
+	if err != nil {
+		return "", err
+	}
+
+	var (
+		bestVer *semver.Version
+		bestTag string
+	)
+	for _, tag := range tags {
+		v, err := semver.NewVersion(tag)
+		if err != nil {
+			continue
+		}
+		if !parsedConstraint.Check(v) {
+			continue
+		}
+		if bestVer == nil || v.GreaterThan(bestVer) {
+			bestVer = v
+			bestTag = tag
+		}
+	}
+
+	if bestVer == nil {
+		return "", fmt.Errorf("%w: %q in %q", ErrNoMatchingSemverTag, constraint, rawURL)
+	}
+	return bestTag, nil
 }
 
 // Pull fetches and strictly verifies a Kiln package artifact from rawRef.

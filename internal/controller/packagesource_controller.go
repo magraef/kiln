@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -125,9 +126,13 @@ func (r *PackageSourceReconciler) reconcileOCI(
 	src *kilnv1alpha1.PackageSource,
 ) (*kilnv1alpha1.Artifact, bool, error) {
 	spec := src.Spec.OCI
-	fullRef := buildOCIReference(spec)
 
-	creds, cleanup, err := r.loadCredentials(ctx, src.Namespace, spec.SecretRef)
+	targetRegistry := ""
+	if parsedRef, err := oci.ParseReference(spec.URL); err == nil {
+		targetRegistry = parsedRef.Registry
+	}
+
+	creds, cleanup, err := r.loadCredentials(ctx, src.Namespace, spec.SecretRef, targetRegistry)
 	if err != nil {
 		return nil, false, err
 	}
@@ -143,6 +148,11 @@ func (r *PackageSourceReconciler) reconcileOCI(
 		Password:  creds.password,
 		Token:     creds.token,
 	})
+
+	fullRef, resolvedTag, err := resolveOCIReference(ctx, ociClient, spec)
+	if err != nil {
+		return nil, false, err
+	}
 
 	// Cheap manifest HEAD check before downloading blobs.
 	resolvedDigest, err := ociClient.ResolveDigest(ctx, fullRef)
@@ -167,8 +177,13 @@ func (r *PackageSourceReconciler) reconcileOCI(
 		}
 	}
 
+	revision := pulled.Revision
+	if resolvedTag != "" && (revision == "" || revision == pulled.Digest) {
+		revision = resolvedTag + "@" + pulled.Digest
+	}
+
 	return &kilnv1alpha1.Artifact{
-		Revision:       pulled.Revision,
+		Revision:       revision,
 		Digest:         pulled.Digest,
 		LastUpdateTime: metav1.Now(),
 		Size:           pulled.Size,
@@ -180,7 +195,7 @@ func (r *PackageSourceReconciler) reconcileGit(
 	src *kilnv1alpha1.PackageSource,
 ) (*kilnv1alpha1.Artifact, bool, error) {
 	spec := src.Spec.Git
-	creds, cleanup, err := r.loadCredentials(ctx, src.Namespace, spec.SecretRef)
+	creds, cleanup, err := r.loadCredentials(ctx, src.Namespace, spec.SecretRef, "")
 	if err != nil {
 		return nil, false, err
 	}
@@ -192,15 +207,19 @@ func (r *PackageSourceReconciler) reconcileGit(
 	}
 
 	opts := git.FetchOptions{
-		URL:        spec.URL,
-		Branch:     spec.Ref.Branch,
-		Tag:        spec.Ref.Tag,
-		Commit:     spec.Ref.Commit,
-		SparsePath: spec.SparsePath,
-		Username:   creds.username,
-		Password:   creds.password,
-		Token:      creds.token,
-		WorkDir:    r.GitWorkDir,
+		URL:            spec.URL,
+		Branch:         spec.Ref.Branch,
+		Tag:            spec.Ref.Tag,
+		Commit:         spec.Ref.Commit,
+		SparsePath:     spec.SparsePath,
+		Username:       creds.username,
+		Password:       creds.password,
+		Token:          creds.token,
+		SSHPrivateKey:  creds.sshPrivateKey,
+		SSHKeyPassword: creds.sshKeyPassword,
+		SSHUser:        creds.sshUser,
+		KnownHosts:     creds.knownHosts,
+		WorkDir:        r.GitWorkDir,
 	}
 
 	commit, err := gitClient.ResolveCommit(ctx, opts)
@@ -234,15 +253,20 @@ func (r *PackageSourceReconciler) reconcileGit(
 }
 
 type sourceCredentials struct {
-	username string
-	password string
-	token    string
+	username       string
+	password       string
+	token          string
+	sshPrivateKey  []byte
+	sshKeyPassword string
+	sshUser        string
+	knownHosts     []byte
 }
 
 func (r *PackageSourceReconciler) loadCredentials(
 	ctx context.Context,
 	namespace string,
 	ref *kilnv1alpha1.LocalObjectReference,
+	targetRegistry string,
 ) (sourceCredentials, func(), error) {
 	if ref == nil || strings.TrimSpace(ref.Name) == "" {
 		return sourceCredentials{}, func() {}, nil
@@ -257,51 +281,121 @@ func (r *PackageSourceReconciler) loadCredentials(
 		return sourceCredentials{}, func() {}, fmt.Errorf("reading source credentials secret %s/%s: %w", namespace, ref.Name, err)
 	}
 
-	cleanup := func() {
-		for _, v := range sec.Data {
-			secrets.ZeroBytes(v)
-		}
+	creds := sourceCredentials{
+		username:       strings.TrimSpace(string(sec.Data["username"])),
+		password:       strings.TrimSpace(string(sec.Data["password"])),
+		token:          strings.TrimSpace(string(sec.Data["token"])),
+		sshKeyPassword: strings.TrimSpace(string(firstNonEmpty(sec.Data["identityPassword"], sec.Data["passphrase"]))),
+		sshUser:        strings.TrimSpace(string(sec.Data["sshUser"])),
 	}
 
-	creds := sourceCredentials{
-		username: strings.TrimSpace(string(sec.Data["username"])),
-		password: strings.TrimSpace(string(sec.Data["password"])),
-		token:    strings.TrimSpace(string(sec.Data["token"])),
+	if rawKey := firstNonEmpty(sec.Data["identity"], sec.Data["sshPrivateKey"]); len(rawKey) > 0 {
+		creds.sshPrivateKey = append([]byte(nil), rawKey...)
+	}
+	if rawKH := sec.Data["known_hosts"]; len(rawKH) > 0 {
+		creds.knownHosts = append([]byte(nil), rawKH...)
 	}
 
 	// Support standard Kubernetes dockerconfigjson Secrets for OCI registries.
 	if creds.username == "" && creds.password == "" && creds.token == "" {
 		if rawDockerCfg, ok := sec.Data[corev1.DockerConfigJsonKey]; ok && len(rawDockerCfg) > 0 {
-			var parsed struct {
-				Auths map[string]struct {
-					Username string `json:"username"`
-					Password string `json:"password"`
-				} `json:"auths"`
-			}
-			if err := json.Unmarshal(rawDockerCfg, &parsed); err == nil {
-				for _, entry := range parsed.Auths {
-					if entry.Username != "" || entry.Password != "" {
-						creds.username = entry.Username
-						creds.password = entry.Password
-						break
-					}
-				}
-			}
+			creds.username, creds.password = parseDockerConfigAuth(rawDockerCfg, targetRegistry)
 		}
+	}
+
+	cleanup := func() {
+		for _, v := range sec.Data {
+			secrets.ZeroBytes(v)
+		}
+		secrets.ZeroBytes(creds.sshPrivateKey)
+		secrets.ZeroBytes(creds.knownHosts)
 	}
 
 	return creds, cleanup, nil
 }
 
-func buildOCIReference(spec *kilnv1alpha1.OCISource) string {
+func firstNonEmpty(candidates ...[]byte) []byte {
+	for _, c := range candidates {
+		if len(c) > 0 {
+			return c
+		}
+	}
+	return nil
+}
+
+func parseDockerConfigAuth(raw []byte, targetRegistry string) (string, string) {
+	var parsed struct {
+		Auths map[string]struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Auth     string `json:"auth"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", ""
+	}
+
+	extract := func(entry struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Auth     string `json:"auth"`
+	}) (string, string) {
+		if entry.Username != "" || entry.Password != "" {
+			return entry.Username, entry.Password
+		}
+		if entry.Auth != "" {
+			decoded, err := base64.StdEncoding.DecodeString(entry.Auth)
+			if err == nil {
+				defer secrets.ZeroBytes(decoded)
+				if u, p, ok := strings.Cut(string(decoded), ":"); ok {
+					return u, p
+				}
+			}
+		}
+		return "", ""
+	}
+
+	// Prefer exact or host-matching registry entry first.
+	if targetRegistry != "" {
+		for host, entry := range parsed.Auths {
+			normHost := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+			normHost = strings.TrimSuffix(strings.SplitN(normHost, "/", 2)[0], "/")
+			if strings.EqualFold(normHost, targetRegistry) {
+				if u, p := extract(entry); u != "" || p != "" {
+					return u, p
+				}
+			}
+		}
+	}
+
+	for _, entry := range parsed.Auths {
+		if u, p := extract(entry); u != "" || p != "" {
+			return u, p
+		}
+	}
+	return "", ""
+}
+
+func resolveOCIReference(
+	ctx context.Context,
+	ociClient *oci.Client,
+	spec *kilnv1alpha1.OCISource,
+) (string, string, error) {
 	base := strings.TrimSpace(spec.URL)
-	if spec.Ref.Digest != "" {
-		return base + "@" + strings.TrimSpace(spec.Ref.Digest)
+	if digestRef := strings.TrimSpace(spec.Ref.Digest); digestRef != "" {
+		return base + "@" + digestRef, "", nil
 	}
-	if spec.Ref.Tag != "" {
-		return base + ":" + strings.TrimSpace(spec.Ref.Tag)
+	if semverExpr := strings.TrimSpace(spec.Ref.Semver); semverExpr != "" {
+		tag, err := ociClient.ResolveSemverTag(ctx, base, semverExpr)
+		if err != nil {
+			return "", "", err
+		}
+		return base + ":" + tag, tag, nil
 	}
-	return base
+	if tag := strings.TrimSpace(spec.Ref.Tag); tag != "" {
+		return base + ":" + tag, tag, nil
+	}
+	return base, "", nil
 }
 
 func (r *PackageSourceReconciler) setCondition(

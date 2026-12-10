@@ -17,21 +17,22 @@ import (
 
 func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFactory) *cobra.Command {
 	var (
-		namespace  string
-		pkgDir     string
-		image      string
-		sourceURL  string
-		sourceName string
-		sourceType string
-		sourceRef  string
-		insecure   bool
-		rootPath   string
-		rootName   string
-		wait       bool
-		timeout    time.Duration
-		dryRun     bool
-		kubeconfig string
-		kubeCtx    string
+		namespace    string
+		pkgDir       string
+		image        string
+		sourceURL    string
+		sourceName   string
+		sourceType   string
+		sourceRef    string
+		sourceSemver string
+		insecure     bool
+		rootPath     string
+		rootName     string
+		wait         bool
+		timeout      time.Duration
+		dryRun       bool
+		kubeconfig   string
+		kubeCtx      string
 	)
 
 	cmd := &cobra.Command{
@@ -69,6 +70,7 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 					sourceURL,
 					sourceType,
 					sourceRef,
+					sourceSemver,
 					insecure,
 					rootName,
 					rootPath,
@@ -118,6 +120,7 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 	cmd.Flags().StringVar(&sourceName, "source-name", "platform", "Name of the initial PackageSource when --source-url is set")
 	cmd.Flags().StringVar(&sourceType, "source-type", "", "Source type (oci or git); auto-detected from oci:// prefix when omitted")
 	cmd.Flags().StringVar(&sourceRef, "source-ref", "", "OCI tag/digest or Git branch for the initial PackageSource")
+	cmd.Flags().StringVar(&sourceSemver, "source-semver", "", "Optional OCI semver range constraint (e.g. ^1.0.0) for the initial PackageSource")
 	cmd.Flags().BoolVar(&insecure, "insecure", false, "Allow plain HTTP for OCI PackageSource")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Optional package path inside --source-url for a root App-of-Apps PackageDeployment")
 	cmd.Flags().StringVar(&rootName, "root-name", "root", "Name of the initial root PackageDeployment when --root-path is set")
@@ -200,7 +203,7 @@ func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error
 }
 
 func buildBootstrapSeedNodes(
-	namespace, sourceName, sourceURL, sourceType, sourceRef string,
+	namespace, sourceName, sourceURL, sourceType, sourceRef, sourceSemver string,
 	insecure bool,
 	rootName, rootPath string,
 ) ([]*yaml.RNode, error) {
@@ -223,12 +226,14 @@ func buildBootstrapSeedNodes(
 			"insecure": insecure,
 		}
 		ref := strings.TrimSpace(sourceRef)
-		if ref != "" {
-			if strings.HasPrefix(ref, "sha256:") {
-				ociMap["ref"] = map[string]any{"digest": ref}
-			} else {
-				ociMap["ref"] = map[string]any{"tag": ref}
-			}
+		semverExpr := strings.TrimSpace(sourceSemver)
+		switch {
+		case strings.HasPrefix(ref, "sha256:"):
+			ociMap["ref"] = map[string]any{"digest": ref}
+		case semverExpr != "":
+			ociMap["ref"] = map[string]any{"semver": semverExpr}
+		case ref != "":
+			ociMap["ref"] = map[string]any{"tag": ref}
 		}
 		srcSpec["oci"] = ociMap
 	case "git":

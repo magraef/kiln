@@ -2,20 +2,33 @@ package controller_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"filippo.io/age"
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	fnv1alpha1 "github.com/magraef/kiln/api/fn/v1alpha1"
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
 	"github.com/magraef/kiln/internal/apply"
 	"github.com/magraef/kiln/internal/controller"
 	"github.com/magraef/kiln/internal/secrets/sops"
 	"github.com/magraef/kiln/internal/source"
+	"github.com/magraef/kiln/internal/source/oci"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -34,11 +47,7 @@ import (
 func TestControllers_EndToEndReconcileOverridesDependsOnShortCircuitAndPrune(t *testing.T) {
 	t.Parallel()
 
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
-
-	// 1. Build a real local Git repo containing a Kpt package with an ApplyFeature + SOPS-encrypted Secret.
+	// 1. Build a real local Git repo using pure-Go go-git containing a Kpt package with ApplyFeature + SOPS Secret.
 	ageID, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatalf("generating age identity: %v", err)
@@ -56,9 +65,14 @@ stringData:
 	}
 
 	repoDir := t.TempDir()
-	runGit(t, repoDir, "init", "-b", "main")
-	runGit(t, repoDir, "config", "user.email", "test@kiln.dev")
-	runGit(t, repoDir, "config", "user.name", "Kiln Test")
+	repo, err := gogit.PlainInitWithOptions(repoDir, &gogit.PlainInitOptions{
+		InitOptions: gogit.InitOptions{
+			DefaultBranch: plumbing.NewBranchReferenceName("main"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
 
 	pkgRoot := filepath.Join(repoDir, "packages", "demo")
 	writeFile(t, filepath.Join(pkgRoot, "Kptfile"), `apiVersion: kpt.dev/v1
@@ -118,8 +132,17 @@ spec:
           rules:
             - host: ${params.host}
 `)
-	runGit(t, repoDir, "add", ".")
-	runGit(t, repoDir, "commit", "-m", "initial demo package")
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if _, err := wt.Add("."); err != nil {
+		t.Fatalf("wt.Add: %v", err)
+	}
+	sig := &object.Signature{Name: "Kiln Test", Email: "test@kiln.dev", When: time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)}
+	if _, err := wt.Commit("initial demo package", &gogit.CommitOptions{Author: sig, Committer: sig}); err != nil {
+		t.Fatalf("wt.Commit: %v", err)
+	}
 
 	// 2. Setup controller-runtime fake client for CRDs + cacheless fake dynamic apply client.
 	scheme := runtime.NewScheme()
@@ -387,13 +410,280 @@ func newFakeApplyClient(t *testing.T) (*apply.Client, *int) {
 	return apply.NewClient(dyn, mapper), &patchCount
 }
 
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, string(out))
+func TestControllers_OCISemverSourceReconcileAndUpgrade(t *testing.T) {
+	t.Parallel()
+
+	srv := newTestOCIRegistry(t)
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	repoURL := fmt.Sprintf("oci://%s/platform/demo", host)
+	pushClient := oci.NewClient(oci.ClientOptions{
+		PlainHTTP:  true,
+		HTTPClient: srv.Client(),
+	})
+
+	pushVersion := func(tag, versionVal string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "Kptfile"), "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: demo\n")
+		writeFile(t, filepath.Join(dir, "cm.yaml"), fmt.Sprintf(
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oci-cfg\n  namespace: demo\ndata:\n  release: %s\n",
+			versionVal,
+		))
+		if _, err := pushClient.Push(context.Background(), dir, repoURL+":"+tag, oci.PushOptions{
+			PackageName: "demo",
+		}); err != nil {
+			t.Fatalf("Push(%s): %v", tag, err)
+		}
 	}
+
+	pushVersion("v1.0.0", "1.0.0")
+	pushVersion("v1.2.0", "1.2.0")
+	pushVersion("v2.0.0", "2.0.0")
+	pushVersion("latest", "latest")
+
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = kilnv1alpha1.AddToScheme(scheme)
+
+	waitFalse := false
+	dockerCfg := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, host, base64.StdEncoding.EncodeToString([]byte("robot:secret")))
+	regSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci-creds", Namespace: "kiln-system"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(dockerCfg)},
+	}
+	ociSrc := &kilnv1alpha1.PackageSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci-demo", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageSourceSpec{
+			Interval: metav1.Duration{Duration: 5 * time.Minute},
+			OCI: &kilnv1alpha1.OCISource{
+				URL:       repoURL,
+				Insecure:  true,
+				SecretRef: &kilnv1alpha1.LocalObjectReference{Name: "oci-creds"},
+				Ref:       kilnv1alpha1.OCIRef{Semver: "^1.0.0"},
+			},
+		},
+	}
+	ociDep := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci-demo-app", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "oci-demo"},
+			TargetNamespace: "demo",
+			Wait:            &waitFalse,
+		},
+	}
+
+	ctrlClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&kilnv1alpha1.PackageSource{}, &kilnv1alpha1.PackageDeployment{}).
+		WithObjects(regSecret, ociSrc, ociDep).
+		Build()
+
+	artifacts, err := source.NewArtifactStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	applyClient, _ := newFakeApplyClient(t)
+
+	srcRec := &controller.PackageSourceReconciler{
+		Client:    ctrlClient,
+		APIReader: ctrlClient,
+		Artifacts: artifacts,
+		OCIClientFactory: func(opts oci.ClientOptions) *oci.Client {
+			opts.HTTPClient = srv.Client()
+			return oci.NewClient(opts)
+		},
+		Recorder: record.NewFakeRecorder(16),
+	}
+	depRec := &controller.PackageDeploymentReconciler{
+		Client:      ctrlClient,
+		APIReader:   ctrlClient,
+		ApplyClient: applyClient,
+		Artifacts:   artifacts,
+		Recorder:    record.NewFakeRecorder(16),
+	}
+
+	ctx := context.Background()
+	srcReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "oci-demo"}}
+	depReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "oci-demo-app"}}
+
+	// 1. Initial reconcile resolves v1.2.0 (highest matching ^1.0.0, skipping v2.0.0 and latest)
+	if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+		t.Fatalf("OCI PackageSource Reconcile #1: %v", err)
+	}
+	var gotSrc kilnv1alpha1.PackageSource
+	_ = ctrlClient.Get(ctx, srcReq.NamespacedName, &gotSrc)
+	if gotSrc.Status.Artifact == nil || !strings.HasPrefix(gotSrc.Status.Artifact.Revision, "v1.2.0@sha256:") {
+		t.Fatalf("expected artifact revision starting with v1.2.0@sha256:, got %+v", gotSrc.Status.Artifact)
+	}
+
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("OCI PackageDeployment Reconcile #1: %v", err)
+	}
+	cm, err := applyClient.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).
+		Namespace("demo").Get(ctx, "oci-cfg", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting applied ConfigMap: %v", err)
+	}
+	if cm.Object["data"].(map[string]any)["release"] != "1.2.0" {
+		t.Fatalf("ConfigMap release = %v, want 1.2.0", cm.Object["data"])
+	}
+
+	// 2. Push v1.3.0 -> next source + deployment reconcile upgrades cleanly to 1.3.0
+	pushVersion("v1.3.0", "1.3.0")
+	if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+		t.Fatalf("OCI PackageSource Reconcile #2: %v", err)
+	}
+	_ = ctrlClient.Get(ctx, srcReq.NamespacedName, &gotSrc)
+	if !strings.HasPrefix(gotSrc.Status.Artifact.Revision, "v1.3.0@sha256:") {
+		t.Fatalf("expected artifact revision upgraded to v1.3.0, got %+v", gotSrc.Status.Artifact)
+	}
+
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("OCI PackageDeployment Reconcile #2: %v", err)
+	}
+	cm, err = applyClient.Dynamic.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).
+		Namespace("demo").Get(ctx, "oci-cfg", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting upgraded ConfigMap: %v", err)
+	}
+	if cm.Object["data"].(map[string]any)["release"] != "1.3.0" {
+		t.Fatalf("upgraded ConfigMap release = %v, want 1.3.0", cm.Object["data"])
+	}
+}
+
+func newTestOCIRegistry(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	type storedManifest struct {
+		mediaType string
+		data      []byte
+		digest    string
+	}
+	var (
+		mu        sync.Mutex
+		blobs     = make(map[string][]byte)
+		uploads   = make(map[string][]byte)
+		manifests = make(map[string]storedManifest)
+		repoTags  = make(map[string]map[string]bool)
+		uploadSeq int
+	)
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/v2/" || p == "/v2" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		trimmed := strings.TrimPrefix(p, "/v2/")
+
+		if strings.HasSuffix(trimmed, "/tags/list") && r.Method == http.MethodGet {
+			repo := strings.TrimSuffix(trimmed, "/tags/list")
+			mu.Lock()
+			var tags []string
+			for tag := range repoTags[repo] {
+				tags = append(tags, tag)
+			}
+			mu.Unlock()
+			sort.Strings(tags)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": repo, "tags": tags})
+			return
+		}
+		if strings.HasSuffix(trimmed, "/blobs/uploads/") && r.Method == http.MethodPost {
+			mu.Lock()
+			uploadSeq++
+			id := fmt.Sprintf("u-%d", uploadSeq)
+			uploads[id] = nil
+			mu.Unlock()
+			w.Header().Set("Location", r.URL.Path+id)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if idx := strings.Index(trimmed, "/blobs/uploads/"); idx > 0 {
+			id := trimmed[idx+len("/blobs/uploads/"):]
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploads[id] = append(uploads[id], body...)
+			if r.Method == http.MethodPut {
+				dgst := r.URL.Query().Get("digest")
+				blobs[dgst] = uploads[id]
+				delete(uploads, id)
+				mu.Unlock()
+				w.Header().Set("Docker-Content-Digest", dgst)
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			mu.Unlock()
+			w.Header().Set("Location", r.URL.Path)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if idx := strings.Index(trimmed, "/blobs/"); idx > 0 {
+			dgst := trimmed[idx+len("/blobs/"):]
+			mu.Lock()
+			data, ok := blobs[dgst]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Docker-Content-Digest", dgst)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(data)
+			}
+			return
+		}
+		if idx := strings.Index(trimmed, "/manifests/"); idx > 0 {
+			repo := trimmed[:idx]
+			ref := trimmed[idx+len("/manifests/"):]
+			switch r.Method {
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				sum := sha256.Sum256(body)
+				dgst := "sha256:" + hex.EncodeToString(sum[:])
+				ct := r.Header.Get("Content-Type")
+				if ct == "" {
+					ct = "application/vnd.oci.image.manifest.v1+json"
+				}
+				entry := storedManifest{mediaType: ct, data: body, digest: dgst}
+				mu.Lock()
+				manifests[repo+":"+ref] = entry
+				manifests[repo+":"+dgst] = entry
+				if !strings.HasPrefix(ref, "sha256:") {
+					if repoTags[repo] == nil {
+						repoTags[repo] = make(map[string]bool)
+					}
+					repoTags[repo][ref] = true
+				}
+				mu.Unlock()
+				w.Header().Set("Docker-Content-Digest", dgst)
+				w.WriteHeader(http.StatusCreated)
+				return
+			case http.MethodHead, http.MethodGet:
+				mu.Lock()
+				entry, ok := manifests[repo+":"+ref]
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", entry.mediaType)
+				w.Header().Set("Docker-Content-Digest", entry.digest)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(entry.data)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(entry.data)
+				}
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
 }
 
 func writeFile(t *testing.T, p, body string) {

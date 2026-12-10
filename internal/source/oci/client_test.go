@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -158,6 +160,58 @@ func TestClient_PushResolvePullRoundTrip(t *testing.T) {
 	}
 }
 
+func TestClient_ListTagsAndResolveSemver(t *testing.T) {
+	t.Parallel()
+
+	srv := newMemoryOCIRegistry(t)
+	defer srv.Close()
+
+	pkgDir := t.TempDir()
+	writeFile(t, filepath.Join(pkgDir, "Kptfile"), "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: argo\n")
+	writeFile(t, filepath.Join(pkgDir, "cm.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n")
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	repoURL := fmt.Sprintf("oci://%s/org/packages/argo", host)
+	client := oci.NewClient(oci.ClientOptions{
+		PlainHTTP:  true,
+		HTTPClient: srv.Client(),
+	})
+
+	for _, tag := range []string{"v1.0.0", "v1.2.3", "v1.10.0", "v2.0.0", "latest", "sha-abc123"} {
+		if _, err := client.Push(context.Background(), pkgDir, repoURL+":"+tag, oci.PushOptions{PackageName: "argo"}); err != nil {
+			t.Fatalf("Push(%s): %v", tag, err)
+		}
+	}
+
+	tags, err := client.ListTags(context.Background(), repoURL)
+	if err != nil {
+		t.Fatalf("ListTags: %v", err)
+	}
+	if len(tags) != 6 {
+		t.Fatalf("ListTags len = %d, want 6: %v", len(tags), tags)
+	}
+
+	got, err := client.ResolveSemverTag(context.Background(), repoURL, "^1.0.0")
+	if err != nil {
+		t.Fatalf("ResolveSemverTag(^1.0.0): %v", err)
+	}
+	if got != "v1.10.0" {
+		t.Errorf("ResolveSemverTag(^1.0.0) = %q, want v1.10.0", got)
+	}
+
+	got2, err := client.ResolveSemverTag(context.Background(), repoURL, ">=1.0.0 <1.5.0")
+	if err != nil {
+		t.Fatalf("ResolveSemverTag(>=1.0.0 <1.5.0): %v", err)
+	}
+	if got2 != "v1.2.3" {
+		t.Errorf("ResolveSemverTag(>=1.0.0 <1.5.0) = %q, want v1.2.3", got2)
+	}
+
+	if _, err := client.ResolveSemverTag(context.Background(), repoURL, "^3.0.0"); !errors.Is(err, oci.ErrNoMatchingSemverTag) {
+		t.Fatalf("expected ErrNoMatchingSemverTag for ^3.0.0, got %v", err)
+	}
+}
+
 func writeFile(t *testing.T, p, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -183,6 +237,7 @@ func newMemoryOCIRegistry(t *testing.T) *httptest.Server {
 		blobs     = make(map[string][]byte)
 		uploads   = make(map[string][]byte)
 		manifests = make(map[string]storedManifest) // key: repo + ":" + refOrDigest
+		repoTags  = make(map[string]map[string]bool)
 		uploadSeq int
 	)
 
@@ -193,6 +248,26 @@ func newMemoryOCIRegistry(t *testing.T) *httptest.Server {
 			return
 		}
 		trimmed := strings.TrimPrefix(p, "/v2/")
+
+		// Tag list: GET /v2/<repo>/tags/list
+		if strings.HasSuffix(trimmed, "/tags/list") && r.Method == http.MethodGet {
+			repo := strings.TrimSuffix(trimmed, "/tags/list")
+			mu.Lock()
+			tagSet := repoTags[repo]
+			tags := make([]string, 0, len(tagSet))
+			for tag := range tagSet {
+				tags = append(tags, tag)
+			}
+			mu.Unlock()
+			sort.Strings(tags)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": repo,
+				"tags": tags,
+			})
+			return
+		}
 
 		// Blob upload start: POST /v2/<repo>/blobs/uploads/
 		if strings.HasSuffix(trimmed, "/blobs/uploads/") && r.Method == http.MethodPost {
@@ -266,6 +341,12 @@ func newMemoryOCIRegistry(t *testing.T) *httptest.Server {
 				mu.Lock()
 				manifests[repo+":"+ref] = entry
 				manifests[repo+":"+dgst] = entry
+				if !strings.HasPrefix(ref, "sha256:") {
+					if repoTags[repo] == nil {
+						repoTags[repo] = make(map[string]bool)
+					}
+					repoTags[repo][ref] = true
+				}
 				mu.Unlock()
 				w.Header().Set("Docker-Content-Digest", dgst)
 				w.WriteHeader(http.StatusCreated)

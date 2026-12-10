@@ -86,6 +86,7 @@ func newPkgPushCommand() *cobra.Command {
 func newPkgPullCommand() *cobra.Command {
 	var (
 		outDir   string
+		semver   string
 		insecure bool
 		username string
 		password string
@@ -108,6 +109,13 @@ func newPkgPullCommand() *cobra.Command {
 				Password:  password,
 				Token:     token,
 			})
+			if semver != "" {
+				tag, err := client.ResolveSemverTag(cmd.Context(), rawRef, semver)
+				if err != nil {
+					return err
+				}
+				rawRef = rawRef + ":" + tag
+			}
 			res, err := client.Pull(cmd.Context(), rawRef)
 			if err != nil {
 				return err
@@ -128,6 +136,7 @@ func newPkgPullCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&outDir, "output", "o", "", "Destination directory for the extracted Kpt package (required)")
+	cmd.Flags().StringVar(&semver, "semver", "", "Optional semver range constraint (e.g. ^1.0.0) resolved from repository tags")
 	cmd.Flags().BoolVar(&insecure, "insecure", false, "Allow plain HTTP connections to the OCI registry")
 	cmd.Flags().StringVar(&username, "username", "", "Registry username")
 	cmd.Flags().StringVar(&password, "password", "", "Registry password")
