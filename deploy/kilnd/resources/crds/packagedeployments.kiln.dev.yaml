@@ -132,6 +132,8 @@ spec:
                 lastReconcileTime:
                   type: string
                   format: date-time
+                lastHandledReconcileAt:
+                  type: string
                 inventory:
                   type: array
                   items:

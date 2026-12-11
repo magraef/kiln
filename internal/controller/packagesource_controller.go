@@ -61,6 +61,11 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	requestedAt := ""
+	if src.Annotations != nil {
+		requestedAt = src.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation]
+	}
+
 	hasOCI := src.Spec.OCI != nil
 	hasGit := src.Spec.Git != nil
 	if hasOCI == hasGit {
@@ -68,9 +73,17 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.setCondition(&src, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
 		r.setCondition(&src, kilnv1alpha1.ConditionStalled, metav1.ConditionTrue, "InvalidSpec", err.Error())
 		src.Status.ObservedGeneration = src.Generation
+		if requestedAt != "" {
+			src.Status.LastHandledReconcileAt = requestedAt
+		}
 		_ = r.Client.Status().Update(ctx, &src)
 		r.emitEvent(&src, corev1.EventTypeWarning, "InvalidSpec", err.Error())
 		return ctrl.Result{}, nil
+	}
+
+	if requestedAt != "" && requestedAt != src.Status.LastHandledReconcileAt {
+		r.setCondition(&src, kilnv1alpha1.ConditionReconciling, metav1.ConditionTrue, "Reconciling", "refreshing package source")
+		_ = r.Client.Status().Update(ctx, &src)
 	}
 
 	var (
@@ -89,12 +102,18 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.setCondition(&src, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "FetchFailed", err.Error())
 		r.setCondition(&src, kilnv1alpha1.ConditionReconciling, metav1.ConditionFalse, "FetchFailed", err.Error())
 		src.Status.ObservedGeneration = src.Generation
+		if requestedAt != "" {
+			src.Status.LastHandledReconcileAt = requestedAt
+		}
 		_ = r.Client.Status().Update(ctx, &src)
 		r.emitEvent(&src, corev1.EventTypeWarning, "FetchFailed", err.Error())
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
 	src.Status.ObservedGeneration = src.Generation
+	if requestedAt != "" {
+		src.Status.LastHandledReconcileAt = requestedAt
+	}
 	if artifact != nil {
 		src.Status.Artifact = artifact
 	}

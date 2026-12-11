@@ -284,8 +284,11 @@ func (e *Engine) diffSingle(
 	}, invEntry, nil
 }
 
-// renderDiffYAML normalizes server-managed fields and redacts Secret payloads before producing YAML.
-func renderDiffYAML(obj *unstructured.Unstructured) (string, error) {
+// RenderSafeYAML normalizes server-managed fields and redacts Secret payloads before producing YAML.
+func RenderSafeYAML(obj *unstructured.Unstructured) (string, error) {
+	if obj == nil {
+		return "", nil
+	}
 	cp := obj.DeepCopy()
 	stripServerNoise(cp)
 	if cp.GetKind() == "Secret" {
@@ -293,9 +296,14 @@ func renderDiffYAML(obj *unstructured.Unstructured) (string, error) {
 	}
 	raw, err := sigsyaml.Marshal(cp.Object)
 	if err != nil {
-		return "", fmt.Errorf("marshaling object for diff: %w", err)
+		return "", fmt.Errorf("marshaling object to yaml: %w", err)
 	}
 	return string(raw), nil
+}
+
+// renderDiffYAML normalizes server-managed fields and redacts Secret payloads before producing YAML.
+func renderDiffYAML(obj *unstructured.Unstructured) (string, error) {
+	return RenderSafeYAML(obj)
 }
 
 func stripServerNoise(obj *unstructured.Unstructured) {

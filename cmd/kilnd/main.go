@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/magraef/kiln/internal/controller"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/source"
+	"github.com/magraef/kiln/internal/ui"
 	"github.com/magraef/kiln/internal/version"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,6 +32,9 @@ func main() {
 	var (
 		metricsAddr      string
 		probeAddr        string
+		uiAddr           string
+		uiReadOnly       bool
+		uiDevStaticDir   string
 		concurrency      int
 		watchNamespace   string
 		cacheDir         string
@@ -41,6 +46,9 @@ func main() {
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the Prometheus metrics endpoint binds to (0 to disable)")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the /healthz and /readyz probe endpoint binds to")
+	flag.StringVar(&uiAddr, "ui-bind-address", ui.DefaultBindAddress, "Address the embedded web UI binds to (0 to disable)")
+	flag.BoolVar(&uiReadOnly, "ui-read-only", false, "Disable mutating sync/suspend actions in the web UI")
+	flag.StringVar(&uiDevStaticDir, "ui-dev-static-dir", "", "Optional directory to serve UI static assets from disk during development")
 	flag.IntVar(&concurrency, "concurrency", 2, "Maximum concurrent reconciles per controller")
 	flag.StringVar(&watchNamespace, "namespace", "", "Optional single namespace to watch for single-namespace tenancy mode")
 	flag.StringVar(&cacheDir, "cache-dir", filepath.Join(os.TempDir(), "kiln-cache"), "Directory for bounded digest-keyed artifact cache and ephemeral git worktrees")
@@ -132,12 +140,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	runner := pipeline.New()
 	depReconciler := &controller.PackageDeploymentReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
 		ApplyClient:             applyClient,
 		Artifacts:               artifacts,
-		Runner:                  pipeline.New(),
+		Runner:                  runner,
 		Recorder:                mgr.GetEventRecorderFor("kilnd-deployment-controller"),
 		Logger:                  logger,
 		MaxConcurrentReconciles: concurrency,
@@ -145,6 +154,33 @@ func main() {
 	if err := depReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("failed to setup PackageDeployment controller", "error", err)
 		os.Exit(1)
+	}
+
+	if uiAddr != "" && uiAddr != "0" {
+		uiServer, err := ui.New(ui.Options{
+			BindAddress:  uiAddr,
+			Version:      verInfo.Version,
+			IsReadOnly:   uiReadOnly,
+			Client:       mgr.GetClient(),
+			APIReader:    mgr.GetAPIReader(),
+			ApplyClient:  applyClient,
+			Artifacts:    artifacts,
+			Runner:       runner,
+			Logger:       logger,
+			DevStaticDir: uiDevStaticDir,
+		})
+		if err != nil {
+			logger.Error("failed to initialize ui server", "error", err)
+			os.Exit(1)
+		}
+		if err := uiServer.Broker().AttachToManager(context.Background(), mgr); err != nil {
+			logger.Error("failed to attach ui sse broker to manager informers", "error", err)
+			os.Exit(1)
+		}
+		if err := mgr.Add(uiServer); err != nil {
+			logger.Error("failed to register ui server with manager", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -161,6 +197,8 @@ func main() {
 		"commit", verInfo.Commit,
 		"metricsAddr", metricsAddr,
 		"probeAddr", probeAddr,
+		"uiAddr", uiAddr,
+		"uiReadOnly", uiReadOnly,
 		"concurrency", concurrency,
 		"namespace", watchNamespace,
 		"gomemlimit", debug.SetMemoryLimit(-1),

@@ -1,0 +1,64 @@
+package components
+
+func statusBadgeClass(status string) string {
+	switch status {
+	case "Ready", "ArtifactReady", "Current":
+		return "kiln-badge kiln-badge-ready"
+	case "Syncing", "InProgress", "Reconciling":
+		return "kiln-badge kiln-badge-syncing"
+	case "Failed", "Degraded", "Missing":
+		return "kiln-badge kiln-badge-failed"
+	case "Suspended", "Terminating":
+		return "kiln-badge kiln-badge-suspended"
+	default:
+		return "kiln-badge"
+	}
+}
+
+templ StatusBadge(status string) {
+	<span class={ statusBadgeClass(status) }>
+		if status == "Syncing" || status == "InProgress" || status == "Reconciling" {
+			@IconSync(true)
+		}
+		{ status }
+	</span>
+}
+
+templ SourceTypeBadge(sourceType string) {
+	<span class="kiln-chip">
+		if sourceType == "oci" {
+			@IconOCI()
+			OCI
+		} else if sourceType == "git" {
+			@IconGit()
+			Git
+		} else {
+			{ sourceType }
+		}
+	</span>
+}
+
+templ DiffActionBadge(action string) {
+	switch action {
+		case "CREATE":
+			<span class="kiln-badge kiln-badge-ready">+ Create</span>
+		case "UPDATE":
+			<span class="kiln-badge kiln-badge-suspended">~ Update</span>
+		case "PRUNE":
+			<span class="kiln-badge kiln-badge-failed">- Prune</span>
+		default:
+			<span class="kiln-badge">Unchanged</span>
+	}
+}
+
+templ ToastOOB(toast ToastData) {
+	<div id="toast-container" hx-swap-oob="beforeend">
+		<div
+			class={ "kiln-toast", templ.KV("toast-success", toast.Variant == "success"), templ.KV("toast-error", toast.Variant == "error") }
+			role="status"
+			data-kiln-toast="true"
+		>
+			<span>{ toast.Message }</span>
+		</div>
+	</div>
+}

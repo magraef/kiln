@@ -1,0 +1,220 @@
+// Package components contains reusable templ UI components for the Kiln controller dashboard.
+package components
+
+// NavState carries shared header metadata rendered across all UI pages.
+type NavState struct {
+	ActiveTab       string
+	Version         string
+	DeploymentCount int
+	SourceCount     int
+	IsReadOnly      bool
+}
+
+// DeploymentFilter holds active query filter state for the deployments overview.
+type DeploymentFilter struct {
+	Query      string
+	Namespace  string
+	Status     string
+	Namespaces []string
+}
+
+// DeploymentSummary aggregates status totals for the overview metric strip.
+type DeploymentSummary struct {
+	Total     int
+	Ready     int
+	Syncing   int
+	Failed    int
+	Suspended int
+}
+
+// DependencyRef represents a PackageDeployment dependency and its current status.
+type DependencyRef struct {
+	Name      string
+	Namespace string
+	Status    string
+	Href      string
+}
+
+// DeploymentCard holds display fields for a single application card on the overview page.
+type DeploymentCard struct {
+	Name          string
+	Namespace     string
+	Status        string
+	StatusReason  string
+	StatusMessage string
+	SourceType    string
+	SourceSummary string
+	Revision      string
+	ResourceCount int
+	WaveCount     int
+	LastReconcile string
+	IsSuspended   bool
+	DependsOn     []DependencyRef
+	Href          string
+}
+
+// DeploymentsView is the view model for the deployments overview page and partial.
+type DeploymentsView struct {
+	Nav     NavState
+	Filter  DeploymentFilter
+	Summary DeploymentSummary
+	Cards   []DeploymentCard
+}
+
+// ConditionRow represents a Kubernetes status condition row.
+type ConditionRow struct {
+	Type           string
+	Status         string
+	Reason         string
+	Message        string
+	LastTransition string
+}
+
+// OverrideRow represents a formatted ConfigOverride entry.
+type OverrideRow struct {
+	APIVersion string
+	Kind       string
+	Name       string
+	Namespace  string
+	PatchYAML  string
+}
+
+// EventRow represents a formatted Kubernetes Event row.
+type EventRow struct {
+	Type      string
+	Reason    string
+	Message   string
+	Count     int32
+	LastSeen  string
+	Component string
+}
+
+// ResourceCardData holds live health and identity for a single deployed inventory resource.
+type ResourceCardData struct {
+	Group         string
+	Version       string
+	Kind          string
+	Namespace     string
+	Name          string
+	Wave          int
+	Health        string
+	HealthMessage string
+	IsSecret      bool
+	InspectURL    string
+}
+
+// WaveColumn groups deployed resources belonging to a single apply wave.
+type WaveColumn struct {
+	Wave      int
+	Label     string
+	Resources []ResourceCardData
+}
+
+// ResourceInspectorData holds the live YAML and conditions for the slide-over inspector drawer.
+type ResourceInspectorData struct {
+	Kind       string
+	APIVersion string
+	Namespace  string
+	Name       string
+	Health     string
+	Message    string
+	IsSecret   bool
+	YAML       string
+	Conditions []ConditionRow
+	Error      string
+}
+
+// DiffLine represents a single formatted line in a unified diff block.
+type DiffLine struct {
+	Class string
+	Text  string
+}
+
+// DiffEntryView represents a single changed resource in a live SSA dry-run diff.
+type DiffEntryView struct {
+	Kind      string
+	Namespace string
+	Name      string
+	Action    string
+	Lines     []DiffLine
+}
+
+// DiffView holds the result of an on-demand live SSA dry-run diff.
+type DiffView struct {
+	CreatedCount   int
+	UpdatedCount   int
+	PrunedCount    int
+	UnchangedCount int
+	Entries        []DiffEntryView
+	Error          string
+}
+
+// DeploymentDetail holds full metadata for a PackageDeployment detail page.
+type DeploymentDetail struct {
+	Nav            NavState
+	Name           string
+	Namespace      string
+	Status         string
+	StatusReason   string
+	StatusMessage  string
+	SourceName     string
+	SourceNS       string
+	SourceType     string
+	SourceURL      string
+	Path           string
+	TargetNS       string
+	Interval       string
+	Revision       string
+	LastReconcile  string
+	IsSuspended    bool
+	Prune          bool
+	Wait           bool
+	Force          bool
+	ResourceCount  int
+	OverrideCount  int
+	ActiveTab      string
+	DependsOn      []DependencyRef
+	Conditions     []ConditionRow
+	Overrides      []OverrideRow
+	Waves          []WaveColumn
+	Events         []EventRow
+	Diff           *DiffView
+	SSEEventName   string
+	SyncURL        string
+	SyncWithSrcURL string
+	SuspendURL     string
+}
+
+// SourceCardData holds display fields for a single PackageSource row.
+type SourceCardData struct {
+	Name            string
+	Namespace       string
+	SourceType      string
+	URL             string
+	RefLabel        string
+	Revision        string
+	DigestShort     string
+	ArtifactSize    string
+	LastUpdate      string
+	Interval        string
+	Status          string
+	StatusReason    string
+	StatusMessage   string
+	IsSuspended     bool
+	DeploymentCount int
+	SyncURL         string
+	SuspendURL      string
+}
+
+// SourcesView is the view model for the sources page and partial.
+type SourcesView struct {
+	Nav     NavState
+	Query   string
+	Sources []SourceCardData
+}
+
+// ToastData configures a transient feedback toast swapped out-of-band via HTMX.
+type ToastData struct {
+	Variant string
+	Message string
+}

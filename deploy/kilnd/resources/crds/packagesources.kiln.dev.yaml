@@ -101,6 +101,8 @@ spec:
                 observedGeneration:
                   type: integer
                   format: int64
+                lastHandledReconcileAt:
+                  type: string
                 artifact:
                   type: object
                   properties:

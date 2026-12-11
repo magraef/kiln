@@ -1,0 +1,451 @@
+package components
+
+import (
+	"fmt"
+	"net/url"
+	"strconv"
+)
+
+func deploymentTabURL(ns, name, tab string) string {
+	return fmt.Sprintf("/deployments/%s/%s?tab=%s", url.PathEscape(ns), url.PathEscape(name), url.QueryEscape(tab))
+}
+
+templ DeploymentDetailPage(detail DeploymentDetail) {
+	@Layout(detail.Name, detail.Nav) {
+		<div
+			id="deployment-detail-header"
+			hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/header?tab=%s", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name), url.QueryEscape(detail.ActiveTab)) }
+			hx-trigger={ fmt.Sprintf("sse:%s", detail.SSEEventName) }
+			hx-swap="innerHTML"
+		>
+			@DeploymentDetailHeader(detail)
+		</div>
+		<div class="kiln-tabs" role="tablist">
+			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "resources")) }
+				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "resources") }
+			>
+				<span>Resources</span>
+				<span class="kiln-count">{ strconv.Itoa(detail.ResourceCount) }</span>
+			</a>
+			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "diff")) }
+				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "diff") }
+			>
+				<span>Diff</span>
+			</a>
+			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "overrides")) }
+				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "overrides") }
+			>
+				<span>Overrides &amp; Conditions</span>
+				if detail.OverrideCount > 0 {
+					<span class="kiln-count">{ strconv.Itoa(detail.OverrideCount) }</span>
+				}
+			</a>
+			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "events")) }
+				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "events") }
+			>
+				<span>Events</span>
+			</a>
+		</div>
+		switch detail.ActiveTab {
+			case "diff":
+				<div id="deployment-diff-panel">
+					if detail.Diff != nil {
+						@DiffPanel(*detail.Diff)
+					} else {
+						<div
+							hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/diff", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name)) }
+							hx-trigger="load"
+							hx-swap="innerHTML"
+						>
+							<div class="kiln-empty">Running live SSA dry-run diff...</div>
+						</div>
+					}
+				</div>
+			case "overrides":
+				@OverridesPanel(detail)
+			case "events":
+				<div
+					id="deployment-events-panel"
+					hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/events", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name)) }
+					hx-trigger={ fmt.Sprintf("sse:%s, every 10s", detail.SSEEventName) }
+					hx-swap="innerHTML"
+				>
+					@EventsPanel(detail.Events)
+				</div>
+			default:
+				<div
+					id="deployment-resources-panel"
+					hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/resources", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name)) }
+					hx-trigger={ fmt.Sprintf("sse:%s, every 5s", detail.SSEEventName) }
+					hx-swap="innerHTML"
+				>
+					@SyncWaveBoard(detail.Waves)
+				</div>
+		}
+	}
+}
+
+templ DeploymentDetailHeader(detail DeploymentDetail) {
+	<div class="kiln-breadcrumb" role="navigation" aria-label="Breadcrumb">
+		<a href="/">Deployments</a>
+		<span aria-hidden="true">/</span>
+		<span>{ detail.Namespace }</span>
+		<span aria-hidden="true">/</span>
+		<strong>{ detail.Name }</strong>
+	</div>
+	<div class="kiln-detail-head">
+		<div class="kiln-detail-title-row">
+			<h1>{ detail.Name }</h1>
+			<span class="kiln-chip">{ detail.Namespace }</span>
+			@StatusBadge(detail.Status)
+			if detail.Revision != "" {
+				<span class="kiln-chip" title={ detail.Revision }>{ detail.Revision }</span>
+			}
+		</div>
+		<div class="kiln-action-bar">
+			if !detail.Nav.IsReadOnly {
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-primary"
+					hx-post={ detail.SyncURL }
+					hx-swap="none"
+					disabled?={ detail.IsSuspended }
+				>
+					@IconSync(false)
+					<span>Sync</span>
+				</button>
+				<button
+					type="button"
+					class="kiln-btn"
+					hx-post={ detail.SyncWithSrcURL }
+					hx-swap="none"
+					disabled?={ detail.IsSuspended }
+				>
+					@IconSync(false)
+					<span>Sync Source + App</span>
+				</button>
+			}
+			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "diff")) }
+				class="kiln-btn"
+			>
+				@IconDiff()
+				<span>Diff</span>
+			</a>
+			if !detail.Nav.IsReadOnly {
+				<button
+					type="button"
+					class="kiln-btn"
+					hx-post={ detail.SuspendURL }
+					hx-swap="none"
+				>
+					if detail.IsSuspended {
+						@IconPlay()
+						<span>Resume</span>
+					} else {
+						@IconPause()
+						<span>Suspend</span>
+					}
+				</button>
+			}
+		</div>
+	</div>
+	if detail.Status == "Failed" && detail.StatusMessage != "" {
+		<div class="kiln-card-error" style="margin-bottom:0.85rem;">
+			if detail.StatusReason != "" {
+				<strong>{ detail.StatusReason }:</strong>
+				{ " " }
+			}
+			{ detail.StatusMessage }
+		</div>
+	}
+	<div class="kiln-meta-strip">
+		<span class="kiln-meta-item">
+			<span>Source:</span>
+			<a href="/sources"><strong>{ detail.SourceName }</strong></a>
+			if detail.SourceType != "" {
+				@SourceTypeBadge(detail.SourceType)
+			}
+		</span>
+		if detail.Path != "" {
+			<span class="kiln-meta-item"><span>Path:</span> <code>{ detail.Path }</code></span>
+		}
+		if detail.TargetNS != "" {
+			<span class="kiln-meta-item"><span>Target NS:</span> <strong>{ detail.TargetNS }</strong></span>
+		}
+		<span class="kiln-meta-item"><span>Interval:</span> <strong>{ detail.Interval }</strong></span>
+		<span class="kiln-meta-item"><span>Last Reconcile:</span> <strong>{ detail.LastReconcile }</strong></span>
+		if len(detail.DependsOn) > 0 {
+			<span class="kiln-meta-item">
+				<span>Depends On:</span>
+				for _, dep := range detail.DependsOn {
+					<a href={ templ.SafeURL(dep.Href) } class="kiln-chip" style="text-decoration:none;">
+						{ dep.Name } ({ dep.Status })
+					</a>
+				}
+			</span>
+		}
+	</div>
+}
+
+templ SyncWaveBoard(waves []WaveColumn) {
+	if len(waves) == 0 {
+		<div class="kiln-empty">
+			<p>No resources recorded in <code>status.inventory</code> yet.</p>
+		</div>
+	} else {
+		<div class="kiln-wave-board">
+			for _, wave := range waves {
+				<div class="kiln-wave-col">
+					<div class="kiln-wave-header">
+						<span>{ wave.Label }</span>
+						<span class="kiln-count">{ strconv.Itoa(len(wave.Resources)) }</span>
+					</div>
+					for _, res := range wave.Resources {
+						@ResourceCardItem(res)
+					}
+				</div>
+			}
+		</div>
+	}
+}
+
+templ ResourceCardItem(res ResourceCardData) {
+	<button
+		type="button"
+		class={ "kiln-resource-card", templ.KV("res-failed", res.Health == "Failed" || res.Health == "Missing") }
+		hx-get={ res.InspectURL }
+		hx-target="#drawer-root"
+		hx-swap="innerHTML"
+	>
+		<div class="kiln-res-kind-row">
+			<span>
+				{ res.Kind }
+				if res.Namespace != "" {
+					{ " · " }{ res.Namespace }
+				}
+			</span>
+			if res.IsSecret {
+				<span title="Secret data is always redacted">@IconLock()</span>
+			}
+		</div>
+		<div class="kiln-res-name">{ res.Name }</div>
+		<div class="kiln-res-foot">
+			@StatusBadge(res.Health)
+			if res.HealthMessage != "" {
+				<span class="kiln-res-msg" title={ res.HealthMessage }>{ res.HealthMessage }</span>
+			}
+		</div>
+	</button>
+}
+
+templ ResourceInspectorDrawer(data ResourceInspectorData) {
+	<div
+		class="kiln-drawer-backdrop"
+		onclick="if (event.target === this) document.getElementById('drawer-root').innerHTML = '';"
+	>
+		<aside class="kiln-drawer" role="dialog" aria-modal="true" aria-label="Resource inspector">
+			<div class="kiln-drawer-head">
+				<div>
+					<h2>{ data.Kind } / { data.Name }</h2>
+					<div class="kiln-card-ns">
+						if data.Namespace != "" {
+							{ data.Namespace }{ " · " }
+						}
+						{ data.APIVersion }
+					</div>
+				</div>
+				<div style="display:flex;align-items:center;gap:0.5rem;">
+					@StatusBadge(data.Health)
+					<button
+						type="button"
+						class="kiln-theme-btn"
+						aria-label="Close inspector"
+						onclick="document.getElementById('drawer-root').innerHTML = '';"
+					>
+						@IconClose()
+					</button>
+				</div>
+			</div>
+			<div class="kiln-drawer-body">
+				if data.IsSecret {
+					<div class="kiln-notice">
+						@IconLock()
+						<span>Secret data fields are redacted with SHA-256 digests and never exposed in the UI.</span>
+					</div>
+				}
+				if data.Error != "" {
+					<div class="kiln-card-error">{ data.Error }</div>
+				} else {
+					if data.Message != "" {
+						<div class="kiln-card-ns">Health: <strong>{ data.Message }</strong></div>
+					}
+					if len(data.Conditions) > 0 {
+						<div class="kiln-panel" style="margin-bottom:0;">
+							<h3>Conditions</h3>
+							<table class="kiln-table">
+								<thead>
+									<tr>
+										<th>Type</th>
+										<th>Status</th>
+										<th>Reason</th>
+										<th>Message</th>
+									</tr>
+								</thead>
+								<tbody>
+									for _, c := range data.Conditions {
+										<tr>
+											<td><strong>{ c.Type }</strong></td>
+											<td>{ c.Status }</td>
+											<td>{ c.Reason }</td>
+											<td>{ c.Message }</td>
+										</tr>
+									}
+								</tbody>
+							</table>
+						</div>
+					}
+					<div>
+						<h3 style="font-size:0.9rem;margin:0 0 0.45rem;">Live YAML</h3>
+						<pre class="kiln-code"><code>{ data.YAML }</code></pre>
+					</div>
+				}
+			</div>
+		</aside>
+	</div>
+}
+
+templ DiffPanel(diff DiffView) {
+	if diff.Error != "" {
+		<div class="kiln-card-error">{ diff.Error }</div>
+	} else {
+		<div class="kiln-diff-summary">
+			<span class="kiln-badge kiln-badge-ready">+{ strconv.Itoa(diff.CreatedCount) } Create</span>
+			<span class="kiln-badge kiln-badge-suspended">~{ strconv.Itoa(diff.UpdatedCount) } Update</span>
+			<span class="kiln-badge kiln-badge-failed">-{ strconv.Itoa(diff.PrunedCount) } Prune</span>
+			<span class="kiln-badge">{ strconv.Itoa(diff.UnchangedCount) } Unchanged</span>
+		</div>
+		if len(diff.Entries) == 0 {
+			<div class="kiln-empty">
+				<p>Cluster state matches the rendered package. No drift detected.</p>
+			</div>
+		} else {
+			for _, entry := range diff.Entries {
+				<div class="kiln-diff-entry">
+					<div class="kiln-diff-entry-head">
+						<span>
+							{ entry.Kind }/
+							if entry.Namespace != "" {
+								{ entry.Namespace }/
+							}
+							{ entry.Name }
+						</span>
+						@DiffActionBadge(entry.Action)
+					</div>
+					if len(entry.Lines) > 0 {
+						<pre class="kiln-diff-pre">
+							for _, line := range entry.Lines {
+								<span class={ "kiln-diff-line", line.Class }>{ line.Text }</span>
+							}
+						</pre>
+					}
+				</div>
+			}
+		}
+	}
+}
+
+templ OverridesPanel(detail DeploymentDetail) {
+	<div class="kiln-panel">
+		<h3>Status Conditions</h3>
+		if len(detail.Conditions) == 0 {
+			<p class="kiln-card-ns">No status conditions reported yet.</p>
+		} else {
+			<table class="kiln-table">
+				<thead>
+					<tr>
+						<th>Type</th>
+						<th>Status</th>
+						<th>Reason</th>
+						<th>Message</th>
+						<th>Updated</th>
+					</tr>
+				</thead>
+				<tbody>
+					for _, c := range detail.Conditions {
+						<tr>
+							<td><strong>{ c.Type }</strong></td>
+							<td>{ c.Status }</td>
+							<td><code>{ c.Reason }</code></td>
+							<td>{ c.Message }</td>
+							<td>{ c.LastTransition }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	</div>
+	<div class="kiln-panel">
+		<h3>Config Overrides ({ strconv.Itoa(len(detail.Overrides)) })</h3>
+		if len(detail.Overrides) == 0 {
+			<p class="kiln-card-ns">No <code>spec.configOverrides</code> configured on this deployment.</p>
+		} else {
+			for _, ov := range detail.Overrides {
+				<div style="margin-bottom:0.8rem;">
+					<div style="margin-bottom:0.35rem;font-size:0.84rem;">
+						<strong>{ ov.Kind } / { ov.Name }</strong>
+						if ov.Namespace != "" {
+							<span class="kiln-chip" style="margin-left:0.4rem;">{ ov.Namespace }</span>
+						}
+						if ov.APIVersion != "" {
+							<span class="kiln-card-ns" style="margin-left:0.4rem;">{ ov.APIVersion }</span>
+						}
+					</div>
+					<pre class="kiln-code"><code>{ ov.PatchYAML }</code></pre>
+				</div>
+			}
+		}
+	</div>
+}
+
+templ EventsPanel(events []EventRow) {
+	<div class="kiln-panel">
+		<h3>Recent Kubernetes Events</h3>
+		if len(events) == 0 {
+			<p class="kiln-card-ns">No recent Kubernetes Events found for this deployment.</p>
+		} else {
+			<table class="kiln-table">
+				<thead>
+					<tr>
+						<th>Type</th>
+						<th>Reason</th>
+						<th>Message</th>
+						<th>Count</th>
+						<th>Last Seen</th>
+					</tr>
+				</thead>
+				<tbody>
+					for _, ev := range events {
+						<tr>
+							<td>
+								if ev.Type == "Warning" {
+									<span class="kiln-badge kiln-badge-failed">Warning</span>
+								} else {
+									<span class="kiln-badge kiln-badge-ready">{ ev.Type }</span>
+								}
+							</td>
+							<td><code>{ ev.Reason }</code></td>
+							<td>{ ev.Message }</td>
+							<td>{ strconv.Itoa(int(ev.Count)) }</td>
+							<td>{ ev.LastSeen }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	</div>
+}

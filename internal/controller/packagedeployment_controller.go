@@ -129,16 +129,26 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	configHash := computeConfigHash(&pd.Spec)
 	effectiveKey := src.Status.Artifact.Digest + ":" + src.Status.Artifact.Revision + ":" + configHash
 	interval := pd.Spec.EffectiveInterval()
+	requestedAt := ""
+	if pd.Annotations != nil {
+		requestedAt = pd.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation]
+	}
+	isForcedReconcile := requestedAt != "" && requestedAt != pd.Status.LastHandledReconcileAt
 
-	if pd.Status.LastAppliedKey == effectiveKey &&
+	isUnchanged := pd.Status.LastAppliedKey == effectiveKey &&
 		pd.Status.ObservedGeneration == pd.Generation &&
 		pd.Status.LastReconcileTime != nil &&
-		apimeta.IsStatusConditionTrue(pd.Status.Conditions, kilnv1alpha1.ConditionReady) {
+		apimeta.IsStatusConditionTrue(pd.Status.Conditions, kilnv1alpha1.ConditionReady)
+	if !isForcedReconcile && isUnchanged {
 		elapsed := now.Sub(pd.Status.LastReconcileTime.Time)
 		if elapsed >= 0 && elapsed < interval {
 			return ctrl.Result{RequeueAfter: interval - elapsed}, nil
 		}
 	}
+
+	// Mark actively reconciling so live UI/watchers observe in-flight syncs.
+	r.setCondition(&pd, kilnv1alpha1.ConditionReconciling, metav1.ConditionTrue, "Reconciling", "reconciling package deployment")
+	_ = r.Client.Status().Update(ctx, &pd)
 
 	// 6. Load Kpt package from bounded artifact store.
 	if r.Artifacts == nil {
@@ -222,6 +232,9 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	pd.Status.ConfigHash = configHash
 	pd.Status.LastAppliedKey = effectiveKey
 	pd.Status.LastReconcileTime = &reconcileTime
+	if requestedAt != "" {
+		pd.Status.LastHandledReconcileAt = requestedAt
+	}
 	pd.Status.Inventory = fromInventoryEntries(applyRes.Inventory)
 
 	msg := fmt.Sprintf(
@@ -370,6 +383,11 @@ func (r *PackageDeploymentReconciler) failReconcile(
 	err error,
 ) (ctrl.Result, error) {
 	pd.Status.ObservedGeneration = pd.Generation
+	if pd.Annotations != nil {
+		if requestedAt := pd.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation]; requestedAt != "" {
+			pd.Status.LastHandledReconcileAt = requestedAt
+		}
+	}
 	if revision != "" {
 		pd.Status.LastAttemptedRevision = revision
 	}

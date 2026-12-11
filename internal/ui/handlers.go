@@ -1,0 +1,552 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/a-h/templ"
+	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
+	"github.com/magraef/kiln/internal/ui/components"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const sseHeartbeatInterval = 25 * time.Second
+
+func (s *Server) registerRoutes(mux *http.ServeMux) {
+	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS)))
+	mux.Handle("GET /static/{path...}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		staticHandler.ServeHTTP(w, r)
+	}))
+
+	mux.HandleFunc("GET /events", s.handleSSE)
+
+	// Deployments overview
+	mux.HandleFunc("GET /{$}", s.handleDeploymentsPage)
+	mux.HandleFunc("GET /partials/deployments", s.handleDeploymentsPartial)
+
+	// Deployment detail & tabs
+	mux.HandleFunc("GET /deployments/{namespace}/{name}", s.handleDeploymentDetailPage)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/header", s.handleDeploymentHeaderPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resources", s.handleDeploymentResourcesPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/diff", s.handleDeploymentDiffPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/events", s.handleDeploymentEventsPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resource", s.handleResourceInspectorPartial)
+
+	// Sources
+	mux.HandleFunc("GET /sources", s.handleSourcesPage)
+	mux.HandleFunc("GET /partials/sources", s.handleSourcesPartial)
+
+	// Mutating actions (HTMX POST)
+	mux.HandleFunc("POST /actions/deployments/sync-all", s.handleSyncAllDeployments)
+	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/sync", s.handleSyncDeployment)
+	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/suspend", s.handleToggleSuspendDeployment)
+	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/sync", s.handleSyncSource)
+	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/suspend", s.handleToggleSuspendSource)
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	subCh, unsubscribe := s.broker.Subscribe()
+	defer unsubscribe()
+
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+
+	heartbeat := time.NewTicker(sseHeartbeatInterval)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-subCh:
+			if !open {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Name, ev.Data)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleDeploymentsPage(w http.ResponseWriter, r *http.Request) {
+	view, err := s.loadDeploymentsView(r)
+	if err != nil {
+		s.renderServerError(w, "loading deployments", err)
+		return
+	}
+	s.renderComponent(w, r, components.DeploymentsPage(view))
+}
+
+func (s *Server) handleDeploymentsPartial(w http.ResponseWriter, r *http.Request) {
+	view, err := s.loadDeploymentsView(r)
+	if err != nil {
+		s.renderServerError(w, "loading deployments partial", err)
+		return
+	}
+	s.renderComponent(w, r, components.DeploymentCardsList(view))
+}
+
+func (s *Server) handleDeploymentDetailPage(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+	tab := sanitizeDetailTab(r.URL.Query().Get("tab"))
+
+	pd, src, allDeps, nav, err := s.loadDeploymentContext(r.Context(), ns, name, "deployments")
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "loading deployment detail", err)
+		return
+	}
+
+	detail := buildDeploymentDetailBase(pd, src, allDeps, nav, tab, s.now())
+	switch tab {
+	case "resources":
+		detail.Waves = s.fetchLiveWaveColumns(r.Context(), pd)
+	case "events":
+		detail.Events = s.fetchDeploymentEvents(r.Context(), ns, name)
+	}
+
+	s.renderComponent(w, r, components.DeploymentDetailPage(detail))
+}
+
+func (s *Server) handleDeploymentHeaderPartial(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+	tab := sanitizeDetailTab(r.URL.Query().Get("tab"))
+
+	pd, src, allDeps, nav, err := s.loadDeploymentContext(r.Context(), ns, name, "deployments")
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "loading deployment header", err)
+		return
+	}
+
+	detail := buildDeploymentDetailBase(pd, src, allDeps, nav, tab, s.now())
+	s.renderComponent(w, r, components.DeploymentDetailHeader(detail))
+}
+
+func (s *Server) handleDeploymentResourcesPartial(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &pd); err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "loading deployment resources", err)
+		return
+	}
+
+	waves := s.fetchLiveWaveColumns(r.Context(), &pd)
+	s.renderComponent(w, r, components.SyncWaveBoard(waves))
+}
+
+func (s *Server) handleDeploymentDiffPartial(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	pd, src, _, _, err := s.loadDeploymentContext(r.Context(), ns, name, "deployments")
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "loading deployment diff", err)
+		return
+	}
+
+	diffView := s.computeDeploymentDiff(r.Context(), pd, src)
+	s.renderComponent(w, r, components.DiffPanel(diffView))
+}
+
+func (s *Server) handleDeploymentEventsPartial(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+	events := s.fetchDeploymentEvents(r.Context(), ns, name)
+	s.renderComponent(w, r, components.EventsPanel(events))
+}
+
+func (s *Server) handleResourceInspectorPartial(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	gvk := schema.GroupVersionKind{
+		Group:   q.Get("group"),
+		Version: q.Get("version"),
+		Kind:    q.Get("kind"),
+	}
+	resNS := q.Get("namespace")
+	resName := q.Get("name")
+
+	if gvk.Version == "" || gvk.Kind == "" || resName == "" {
+		http.Error(w, "version, kind, and name query parameters are required", http.StatusBadRequest)
+		return
+	}
+
+	// Ensure the requested resource belongs to the deployment's inventory so the UI
+	// cannot be used as an arbitrary cluster resource browser.
+	depNS := r.PathValue("namespace")
+	depName := r.PathValue("name")
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: depNS, Name: depName}, &pd); err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "verifying resource ownership", err)
+		return
+	}
+
+	if !inventoryContains(pd.Status.Inventory, gvk, resNS, resName) {
+		http.Error(w, "resource is not tracked in this deployment's inventory", http.StatusNotFound)
+		return
+	}
+
+	data := s.inspectLiveResource(r.Context(), gvk, resNS, resName)
+	s.renderComponent(w, r, components.ResourceInspectorDrawer(data))
+}
+
+func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {
+	view, err := s.loadSourcesView(r)
+	if err != nil {
+		s.renderServerError(w, "loading sources", err)
+		return
+	}
+	s.renderComponent(w, r, components.SourcesPage(view))
+}
+
+func (s *Server) handleSourcesPartial(w http.ResponseWriter, r *http.Request) {
+	view, err := s.loadSourcesView(r)
+	if err != nil {
+		s.renderServerError(w, "loading sources partial", err)
+		return
+	}
+	s.renderComponent(w, r, components.SourcesList(view))
+}
+
+func (s *Server) handleSyncDeployment(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+	withSource := strings.EqualFold(r.URL.Query().Get("withSource"), "true")
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &pd); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to find deployment %s/%s", ns, name), err)
+		return
+	}
+
+	nowStamp := s.now().UTC().Format(time.RFC3339Nano)
+	if withSource {
+		srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
+		if err := s.patchReconcileAnnotation(r.Context(), &kilnv1alpha1.PackageSource{}, srcNS, pd.Spec.SourceRef.Name, nowStamp); err != nil {
+			s.renderToastError(w, r, fmt.Sprintf("Failed to trigger source refresh for %s", pd.Spec.SourceRef.Name), err)
+			return
+		}
+		s.broker.Publish(Event{Name: eventSourcesChanged, Data: "sync-requested"})
+	}
+
+	if err := s.patchReconcileAnnotation(r.Context(), &kilnv1alpha1.PackageDeployment{}, ns, name, nowStamp); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to trigger sync for %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "sync-requested"})
+	s.broker.Publish(Event{Name: deploymentSSEEvent(ns, name), Data: "sync-requested"})
+
+	msg := fmt.Sprintf("Sync triggered for %s/%s", ns, name)
+	if withSource {
+		msg = fmt.Sprintf("Source refresh & sync triggered for %s/%s", ns, name)
+	}
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{Variant: "success", Message: msg}))
+}
+
+func (s *Server) handleSyncAllDeployments(w http.ResponseWriter, r *http.Request) {
+	var list kilnv1alpha1.PackageDeploymentList
+	if err := s.client.List(r.Context(), &list); err != nil {
+		s.renderToastError(w, r, "Failed to list deployments", err)
+		return
+	}
+
+	nowStamp := s.now().UTC().Format(time.RFC3339Nano)
+	triggered := 0
+	for i := range list.Items {
+		pd := &list.Items[i]
+		if pd.Spec.Suspend {
+			continue
+		}
+		if err := s.patchReconcileAnnotation(r.Context(), &kilnv1alpha1.PackageDeployment{}, pd.Namespace, pd.Name, nowStamp); err != nil {
+			s.logger.Warn("failed triggering sync during sync-all",
+				"deployment", pd.Namespace+"/"+pd.Name,
+				"error", err,
+			)
+			continue
+		}
+		triggered++
+	}
+
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "sync-all"})
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("Sync triggered for %d deployment(s)", triggered),
+	}))
+}
+
+func (s *Server) handleToggleSuspendDeployment(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &pd); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to load deployment %s/%s", ns, name), err)
+		return
+	}
+
+	orig := pd.DeepCopy()
+	pd.Spec.Suspend = !pd.Spec.Suspend
+	if err := s.client.Patch(r.Context(), &pd, client.MergeFrom(orig)); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to update suspend state for %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "suspend-toggled"})
+	s.broker.Publish(Event{Name: deploymentSSEEvent(ns, name), Data: "suspend-toggled"})
+
+	actionLabel := "Resumed"
+	if pd.Spec.Suspend {
+		actionLabel = "Suspended"
+	}
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("%s %s/%s", actionLabel, ns, name),
+	}))
+}
+
+func (s *Server) handleSyncSource(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	nowStamp := s.now().UTC().Format(time.RFC3339Nano)
+	if err := s.patchReconcileAnnotation(r.Context(), &kilnv1alpha1.PackageSource{}, ns, name, nowStamp); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to refresh source %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventSourcesChanged, Data: "sync-requested"})
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("Refresh triggered for source %s/%s", ns, name),
+	}))
+}
+
+func (s *Server) handleToggleSuspendSource(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var src kilnv1alpha1.PackageSource
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &src); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to load source %s/%s", ns, name), err)
+		return
+	}
+
+	orig := src.DeepCopy()
+	src.Spec.Suspend = !src.Spec.Suspend
+	if err := s.client.Patch(r.Context(), &src, client.MergeFrom(orig)); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to update suspend state for %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventSourcesChanged, Data: "suspend-toggled"})
+	actionLabel := "Resumed"
+	if src.Spec.Suspend {
+		actionLabel = "Suspended"
+	}
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("%s source %s/%s", actionLabel, ns, name),
+	}))
+}
+
+func (s *Server) patchReconcileAnnotation(
+	ctx context.Context,
+	obj client.Object,
+	namespace, name, timestamp string,
+) error {
+	if err := s.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, obj); err != nil {
+		return fmt.Errorf("fetching object %s/%s: %w", namespace, name, err)
+	}
+	orig := obj.DeepCopyObject().(client.Object)
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation] = timestamp
+	obj.SetAnnotations(annotations)
+	if err := s.client.Patch(ctx, obj, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("patching reconcile annotation on %s/%s: %w", namespace, name, err)
+	}
+	return nil
+}
+
+func (s *Server) loadDeploymentsView(r *http.Request) (components.DeploymentsView, error) {
+	var depList kilnv1alpha1.PackageDeploymentList
+	if err := s.client.List(r.Context(), &depList); err != nil {
+		return components.DeploymentsView{}, fmt.Errorf("listing package deployments: %w", err)
+	}
+
+	var srcList kilnv1alpha1.PackageSourceList
+	if err := s.client.List(r.Context(), &srcList); err != nil {
+		return components.DeploymentsView{}, fmt.Errorf("listing package sources: %w", err)
+	}
+
+	q := r.URL.Query()
+	filter := components.DeploymentFilter{
+		Query:     strings.TrimSpace(q.Get("q")),
+		Namespace: strings.TrimSpace(q.Get("namespace")),
+		Status:    strings.TrimSpace(q.Get("status")),
+	}
+	nav := components.NavState{
+		ActiveTab:       "deployments",
+		Version:         s.version,
+		DeploymentCount: len(depList.Items),
+		SourceCount:     len(srcList.Items),
+		IsReadOnly:      s.isReadOnly,
+	}
+
+	return buildDeploymentsView(depList.Items, srcList.Items, filter, nav, s.now()), nil
+}
+
+func (s *Server) loadSourcesView(r *http.Request) (components.SourcesView, error) {
+	var srcList kilnv1alpha1.PackageSourceList
+	if err := s.client.List(r.Context(), &srcList); err != nil {
+		return components.SourcesView{}, fmt.Errorf("listing package sources: %w", err)
+	}
+
+	var depList kilnv1alpha1.PackageDeploymentList
+	if err := s.client.List(r.Context(), &depList); err != nil {
+		return components.SourcesView{}, fmt.Errorf("listing package deployments: %w", err)
+	}
+
+	nav := components.NavState{
+		ActiveTab:       "sources",
+		Version:         s.version,
+		DeploymentCount: len(depList.Items),
+		SourceCount:     len(srcList.Items),
+		IsReadOnly:      s.isReadOnly,
+	}
+
+	return buildSourcesView(srcList.Items, depList.Items, r.URL.Query().Get("q"), nav, s.now()), nil
+}
+
+func (s *Server) loadDeploymentContext(
+	ctx context.Context,
+	namespace, name, activeNav string,
+) (*kilnv1alpha1.PackageDeployment, *kilnv1alpha1.PackageSource, []kilnv1alpha1.PackageDeployment, components.NavState, error) {
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pd); err != nil {
+		return nil, nil, nil, components.NavState{}, err
+	}
+
+	var depList kilnv1alpha1.PackageDeploymentList
+	if err := s.client.List(ctx, &depList); err != nil {
+		return nil, nil, nil, components.NavState{}, fmt.Errorf("listing deployments: %w", err)
+	}
+
+	var srcList kilnv1alpha1.PackageSourceList
+	if err := s.client.List(ctx, &srcList); err != nil {
+		return nil, nil, nil, components.NavState{}, fmt.Errorf("listing sources: %w", err)
+	}
+
+	var srcPtr *kilnv1alpha1.PackageSource
+	srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
+	for i := range srcList.Items {
+		if srcList.Items[i].Namespace == srcNS && srcList.Items[i].Name == pd.Spec.SourceRef.Name {
+			cp := srcList.Items[i]
+			srcPtr = &cp
+			break
+		}
+	}
+
+	nav := components.NavState{
+		ActiveTab:       activeNav,
+		Version:         s.version,
+		DeploymentCount: len(depList.Items),
+		SourceCount:     len(srcList.Items),
+		IsReadOnly:      s.isReadOnly,
+	}
+
+	return &pd, srcPtr, depList.Items, nav, nil
+}
+
+func (s *Server) renderComponent(w http.ResponseWriter, r *http.Request, c templ.Component) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := c.Render(r.Context(), w); err != nil {
+		s.logger.Error("rendering ui template failed", "path", r.URL.Path, "error", err)
+	}
+}
+
+func (s *Server) renderServerError(w http.ResponseWriter, action string, err error) {
+	s.logger.Error("ui handler error", "action", action, "error", err)
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+func (s *Server) renderToastError(w http.ResponseWriter, r *http.Request, message string, err error) {
+	s.logger.Error("ui action failed", "message", message, "error", err)
+	w.WriteHeader(http.StatusInternalServerError)
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "error",
+		Message: message,
+	}))
+}
+
+func sanitizeDetailTab(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "diff", "overrides", "events":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "resources"
+	}
+}
+
+func inventoryContains(
+	entries []kilnv1alpha1.InventoryEntry,
+	gvk schema.GroupVersionKind,
+	namespace, name string,
+) bool {
+	for _, e := range entries {
+		if e.Group == gvk.Group &&
+			e.Version == gvk.Version &&
+			e.Kind == gvk.Kind &&
+			e.Namespace == namespace &&
+			e.Name == name {
+			return true
+		}
+	}
+	return false
+}

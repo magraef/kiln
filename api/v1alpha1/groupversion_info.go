@@ -18,6 +18,9 @@ const (
 	// FinalizerName protects PackageDeployments during deletion until owned resources are pruned.
 	FinalizerName = "kiln.dev/finalizer"
 
+	// ReconcileRequestedAtAnnotation triggers an immediate reconciliation when patched with a new timestamp.
+	ReconcileRequestedAtAnnotation = "kiln.dev/reconcile-requested-at"
+
 	// ConditionReady reports whether a PackageSource or PackageDeployment has successfully reconciled.
 	ConditionReady = "Ready"
 	// ConditionStalled reports whether reconciliation is blocked on a persistent error or dependency.

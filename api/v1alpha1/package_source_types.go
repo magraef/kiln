@@ -68,9 +68,10 @@ type Artifact struct {
 
 // PackageSourceStatus records observed state for a PackageSource.
 type PackageSourceStatus struct {
-	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
-	Artifact           *Artifact          `json:"artifact,omitempty"`
-	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+	ObservedGeneration     int64              `json:"observedGeneration,omitempty"`
+	LastHandledReconcileAt string             `json:"lastHandledReconcileAt,omitempty"`
+	Artifact               *Artifact          `json:"artifact,omitempty"`
+	Conditions             []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

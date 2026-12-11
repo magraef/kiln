@@ -29,6 +29,7 @@ spec:
           args:
             - --metrics-bind-address=:8080
             - --health-probe-bind-address=:8081
+            - --ui-bind-address=:8082
             - --concurrency=2
             - --cache-dir=/tmp/kiln-cache
             - --cache-max-bytes=33554432
@@ -43,6 +44,9 @@ spec:
               protocol: TCP
             - name: probes
               containerPort: 8081
+              protocol: TCP
+            - name: ui
+              containerPort: 8082
               protocol: TCP
           livenessProbe:
             httpGet:

@@ -1,0 +1,129 @@
+package components
+
+import (
+	"fmt"
+	"net/url"
+)
+
+templ DeploymentsPage(view DeploymentsView) {
+	@Layout("Deployments", view.Nav) {
+		<form
+			id="deployments-filter-form"
+			class="kiln-toolbar"
+			hx-get="/partials/deployments"
+			hx-target="#deployments-list"
+			hx-swap="innerHTML"
+			hx-trigger="submit, change from:select, input changed delay:200ms from:input[type=search]"
+		>
+			<input
+				type="search"
+				name="q"
+				value={ view.Filter.Query }
+				placeholder="Filter deployments by name, namespace, or source..."
+				aria-label="Filter deployments"
+				autocomplete="off"
+			/>
+			<select name="namespace" aria-label="Filter by namespace">
+				<option value="" selected?={ view.Filter.Namespace == "" }>All namespaces</option>
+				for _, ns := range view.Filter.Namespaces {
+					<option value={ ns } selected?={ view.Filter.Namespace == ns }>{ ns }</option>
+				}
+			</select>
+			<select name="status" aria-label="Filter by status">
+				<option value="" selected?={ view.Filter.Status == "" }>All statuses</option>
+				<option value="Ready" selected?={ view.Filter.Status == "Ready" }>Ready</option>
+				<option value="Syncing" selected?={ view.Filter.Status == "Syncing" }>Syncing</option>
+				<option value="Failed" selected?={ view.Filter.Status == "Failed" }>Failed</option>
+				<option value="Suspended" selected?={ view.Filter.Status == "Suspended" }>Suspended</option>
+			</select>
+			if !view.Nav.IsReadOnly {
+				<button
+					type="button"
+					class="kiln-btn"
+					hx-post="/actions/deployments/sync-all"
+					hx-swap="none"
+				>
+					@IconSync(false)
+					<span>Sync All</span>
+				</button>
+			}
+		</form>
+		<section
+			id="deployments-list"
+			hx-get="/partials/deployments"
+			hx-trigger="sse:deployments-changed"
+			hx-include="#deployments-filter-form"
+			hx-swap="innerHTML"
+		>
+			@DeploymentCardsList(view)
+		</section>
+	}
+}
+
+templ DeploymentCardsList(view DeploymentsView) {
+	if len(view.Cards) == 0 {
+		<div class="kiln-empty">
+			<p>No <code>PackageDeployment</code> resources match the current filter.</p>
+		</div>
+	} else {
+		<div class="kiln-cards-grid">
+			for _, card := range view.Cards {
+				@DeploymentCardItem(card, view.Nav.IsReadOnly)
+			}
+		</div>
+	}
+}
+
+templ DeploymentCardItem(card DeploymentCard, isReadOnly bool) {
+	<article class={ "kiln-card", templ.KV("card-failed", card.Status == "Failed") }>
+		<div>
+			<div class="kiln-card-head">
+				<div>
+					<a class="kiln-card-title" href={ templ.SafeURL(card.Href) }>{ card.Name }</a>
+					<div class="kiln-card-ns">{ card.Namespace }</div>
+				</div>
+				@StatusBadge(card.Status)
+			</div>
+			if card.Status == "Failed" && card.StatusMessage != "" {
+				<div class="kiln-card-error" style="margin-top:0.55rem;">
+					if card.StatusReason != "" {
+						<strong>{ card.StatusReason }:</strong>
+						{ " " }
+					}
+					{ card.StatusMessage }
+				</div>
+			}
+		</div>
+		<div class="kiln-card-meta">
+			<div class="kiln-mono-line" title={ card.SourceSummary }>
+				{ card.SourceSummary }
+			</div>
+			if len(card.DependsOn) > 0 {
+				<div class="kiln-chip-row">
+					for _, dep := range card.DependsOn {
+						<a class="kiln-chip kiln-chip-link" href={ templ.SafeURL(dep.Href) }>
+							depends: { dep.Name }
+						</a>
+					}
+				</div>
+			}
+			<div>
+				{ fmt.Sprintf("%d resources · %d waves", card.ResourceCount, card.WaveCount) }
+			</div>
+		</div>
+		<div class="kiln-card-foot">
+			<span>{ card.LastReconcile }</span>
+			if !isReadOnly && !card.IsSuspended {
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-sm"
+					hx-post={ fmt.Sprintf("/actions/deployments/%s/%s/sync", url.PathEscape(card.Namespace), url.PathEscape(card.Name)) }
+					hx-swap="none"
+				>
+					@IconSync(false)
+					<span>Sync</span>
+				</button>
+			}
+		</div>
+	</article>
+}

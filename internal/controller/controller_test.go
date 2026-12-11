@@ -552,6 +552,29 @@ func TestControllers_OCISemverSourceReconcileAndUpgrade(t *testing.T) {
 	if cm.Object["data"].(map[string]any)["release"] != "1.3.0" {
 		t.Fatalf("upgraded ConfigMap release = %v, want 1.3.0", cm.Object["data"])
 	}
+
+	// 3. Patching kiln.dev/reconcile-requested-at forces re-apply even inside interval and records LastHandledReconcileAt.
+	var currentDep kilnv1alpha1.PackageDeployment
+	if err := ctrlClient.Get(ctx, depReq.NamespacedName, &currentDep); err != nil {
+		t.Fatalf("Get PackageDeployment: %v", err)
+	}
+	if currentDep.Annotations == nil {
+		currentDep.Annotations = map[string]string{}
+	}
+	const manualStamp = "2026-12-11T22:30:00Z"
+	currentDep.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation] = manualStamp
+	if err := ctrlClient.Update(ctx, &currentDep); err != nil {
+		t.Fatalf("Update PackageDeployment annotation: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("forced PackageDeployment Reconcile: %v", err)
+	}
+	if err := ctrlClient.Get(ctx, depReq.NamespacedName, &currentDep); err != nil {
+		t.Fatalf("Get PackageDeployment after forced reconcile: %v", err)
+	}
+	if currentDep.Status.LastHandledReconcileAt != manualStamp {
+		t.Fatalf("LastHandledReconcileAt = %q, want %q", currentDep.Status.LastHandledReconcileAt, manualStamp)
+	}
 }
 
 func newTestOCIRegistry(t *testing.T) *httptest.Server {

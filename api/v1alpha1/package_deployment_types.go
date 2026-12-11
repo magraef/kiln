@@ -104,14 +104,15 @@ func (s *PackageDeploymentSpec) EffectiveTimeout() time.Duration {
 
 // PackageDeploymentStatus records observed reconciliation state and owned resource inventory.
 type PackageDeploymentStatus struct {
-	ObservedGeneration    int64              `json:"observedGeneration,omitempty"`
-	LastAttemptedRevision string             `json:"lastAttemptedRevision,omitempty"`
-	LastAppliedRevision   string             `json:"lastAppliedRevision,omitempty"`
-	ConfigHash            string             `json:"configHash,omitempty"`
-	LastAppliedKey        string             `json:"lastAppliedKey,omitempty"`
-	LastReconcileTime     *metav1.Time       `json:"lastReconcileTime,omitempty"`
-	Inventory             []InventoryEntry   `json:"inventory,omitempty"`
-	Conditions            []metav1.Condition `json:"conditions,omitempty"`
+	ObservedGeneration     int64              `json:"observedGeneration,omitempty"`
+	LastAttemptedRevision  string             `json:"lastAttemptedRevision,omitempty"`
+	LastAppliedRevision    string             `json:"lastAppliedRevision,omitempty"`
+	ConfigHash             string             `json:"configHash,omitempty"`
+	LastAppliedKey         string             `json:"lastAppliedKey,omitempty"`
+	LastReconcileTime      *metav1.Time       `json:"lastReconcileTime,omitempty"`
+	LastHandledReconcileAt string             `json:"lastHandledReconcileAt,omitempty"`
+	Inventory              []InventoryEntry   `json:"inventory,omitempty"`
+	Conditions             []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -1,0 +1,115 @@
+package components
+
+import "fmt"
+
+templ SourcesPage(view SourcesView) {
+	@Layout("Sources", view.Nav) {
+		<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.85rem;">
+			<h1 style="margin:0;font-size:1.35rem;">Package Sources</h1>
+		</div>
+		<form
+			id="sources-filter-form"
+			class="kiln-toolbar"
+			hx-get="/partials/sources"
+			hx-target="#sources-list"
+			hx-swap="innerHTML"
+			hx-trigger="submit, input changed delay:200ms from:input[type=search]"
+		>
+			<input
+				type="search"
+				name="q"
+				value={ view.Query }
+				placeholder="Filter sources by name, namespace, or URL..."
+				aria-label="Filter sources"
+				autocomplete="off"
+			/>
+		</form>
+		<section
+			id="sources-list"
+			hx-get="/partials/sources"
+			hx-trigger="sse:sources-changed"
+			hx-include="#sources-filter-form"
+			hx-swap="innerHTML"
+		>
+			@SourcesList(view)
+		</section>
+	}
+}
+
+templ SourcesList(view SourcesView) {
+	if len(view.Sources) == 0 {
+		<div class="kiln-empty">
+			<p>No <code>PackageSource</code> resources match the current filter.</p>
+		</div>
+	} else {
+		<div class="kiln-source-list">
+			for _, src := range view.Sources {
+				@SourceCardItem(src, view.Nav.IsReadOnly)
+			}
+		</div>
+	}
+}
+
+templ SourceCardItem(src SourceCardData, isReadOnly bool) {
+	<article class={ "kiln-source-card", templ.KV("card-failed", src.Status == "Failed") }>
+		<div class="kiln-source-main">
+			<div class="kiln-source-title">
+				@SourceTypeBadge(src.SourceType)
+				<span>{ src.Name }</span>
+				<span class="kiln-card-ns">{ src.Namespace }</span>
+			</div>
+			<div class="kiln-source-url">{ src.URL }</div>
+			<div class="kiln-chip-row" style="margin-top:0.2rem;">
+				if src.RefLabel != "" {
+					<span class="kiln-chip">{ src.RefLabel }</span>
+				}
+				if src.Revision != "" {
+					<span class="kiln-chip" title={ src.Revision }>{ src.Revision }</span>
+				}
+				if src.ArtifactSize != "" {
+					<span class="kiln-chip">{ src.ArtifactSize } · { src.LastUpdate }</span>
+				}
+				<span class="kiln-chip">{ fmt.Sprintf("%d deployments", src.DeploymentCount) }</span>
+			</div>
+			if src.Status == "Failed" && src.StatusMessage != "" {
+				<div class="kiln-card-error" style="margin-top:0.35rem;">
+					if src.StatusReason != "" {
+						<strong>{ src.StatusReason }:</strong>
+						{ " " }
+					}
+					{ src.StatusMessage }
+				</div>
+			}
+		</div>
+		<div class="kiln-source-right">
+			@StatusBadge(src.Status)
+			if !isReadOnly {
+				if !src.IsSuspended {
+					<button
+						type="button"
+						class="kiln-btn kiln-btn-sm"
+						hx-post={ src.SyncURL }
+						hx-swap="none"
+					>
+						@IconSync(false)
+						<span>Refresh</span>
+					</button>
+				}
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-sm"
+					hx-post={ src.SuspendURL }
+					hx-swap="none"
+				>
+					if src.IsSuspended {
+						@IconPlay()
+						<span>Resume</span>
+					} else {
+						@IconPause()
+						<span>Suspend</span>
+					}
+				</button>
+			}
+		</div>
+	</article>
+}

@@ -1,0 +1,139 @@
+package components
+
+import "strconv"
+
+templ Layout(title string, nav NavState) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>{ title } · kiln</title>
+			<script>
+				(function () {
+					var saved = null;
+					try { saved = localStorage.getItem("kiln-theme"); } catch (e) {}
+					var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+					var theme = (saved === "dark" || saved === "light") ? saved : (prefersDark ? "dark" : "light");
+					document.documentElement.setAttribute("data-theme", theme);
+				})();
+			</script>
+			<link rel="stylesheet" href="/static/pico.min.css"/>
+			<link rel="stylesheet" href="/static/kiln.css"/>
+			<script src="/static/htmx.min.js" defer></script>
+			<script src="/static/sse.js" defer></script>
+		</head>
+		<body hx-ext="sse" sse-connect="/events">
+			<header class="kiln-header">
+				<div class="kiln-header-inner">
+					<div class="kiln-brand-group">
+						<a class="kiln-brand" href="/">
+							@IconKiln()
+							<span>kiln</span>
+							if nav.Version != "" {
+								<span class="kiln-version">{ nav.Version }</span>
+							}
+						</a>
+						<nav class="kiln-nav" aria-label="Primary">
+							<a href="/" class={ templ.KV("active", nav.ActiveTab == "deployments") }>
+								<span>Deployments</span>
+								<span class="kiln-count">{ strconv.Itoa(nav.DeploymentCount) }</span>
+							</a>
+							<a href="/sources" class={ templ.KV("active", nav.ActiveTab == "sources") }>
+								<span>Sources</span>
+								<span class="kiln-count">{ strconv.Itoa(nav.SourceCount) }</span>
+							</a>
+						</nav>
+					</div>
+					<div class="kiln-header-right">
+						if nav.IsReadOnly {
+							<span class="kiln-readonly-pill" title="Mutating actions are disabled">Read-Only</span>
+						}
+						<span id="kiln-sse-status" class="kiln-sse-pill" title="Live updates via Server-Sent Events">
+							<span class="kiln-sse-dot"></span>
+							<span id="kiln-sse-label">SSE Live</span>
+						</span>
+						<button
+							type="button"
+							id="kiln-theme-toggle"
+							class="kiln-theme-btn"
+							title="Toggle light/dark mode"
+							aria-label="Toggle light/dark mode"
+						>
+							<span class="kiln-theme-icon-dark">@IconSun()</span>
+							<span class="kiln-theme-icon-light">@IconMoon()</span>
+						</button>
+					</div>
+				</div>
+			</header>
+			<main class="kiln-shell">
+				{ children... }
+			</main>
+			<div id="drawer-root"></div>
+			<div id="toast-container" class="kiln-toast-container" aria-live="polite"></div>
+			<script>
+				(function () {
+					function applyThemeIcon() {
+						var isDark = document.documentElement.getAttribute("data-theme") === "dark";
+						var darkIcon = document.querySelector(".kiln-theme-icon-dark");
+						var lightIcon = document.querySelector(".kiln-theme-icon-light");
+						if (darkIcon) darkIcon.style.display = isDark ? "inline-flex" : "none";
+						if (lightIcon) lightIcon.style.display = isDark ? "none" : "inline-flex";
+					}
+					applyThemeIcon();
+
+					var btn = document.getElementById("kiln-theme-toggle");
+					if (btn) {
+						btn.addEventListener("click", function () {
+							var cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+							var next = cur === "dark" ? "light" : "dark";
+							document.documentElement.setAttribute("data-theme", next);
+							try { localStorage.setItem("kiln-theme", next); } catch (e) {}
+							applyThemeIcon();
+						});
+					}
+
+					if (window.matchMedia) {
+						window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function (e) {
+							var saved = null;
+							try { saved = localStorage.getItem("kiln-theme"); } catch (err) {}
+							if (!saved) {
+								document.documentElement.setAttribute("data-theme", e.matches ? "dark" : "light");
+								applyThemeIcon();
+							}
+						});
+					}
+
+					document.body.addEventListener("htmx:sseOpen", function () {
+						var pill = document.getElementById("kiln-sse-status");
+						var lbl = document.getElementById("kiln-sse-label");
+						if (pill) pill.classList.remove("disconnected");
+						if (lbl) lbl.textContent = "SSE Live";
+					});
+
+					document.body.addEventListener("htmx:sseError", function () {
+						var pill = document.getElementById("kiln-sse-status");
+						var lbl = document.getElementById("kiln-sse-label");
+						if (pill) pill.classList.add("disconnected");
+						if (lbl) lbl.textContent = "Reconnecting";
+					});
+
+					document.body.addEventListener("htmx:afterSettle", function () {
+						document.querySelectorAll("[data-kiln-toast='true']").forEach(function (el) {
+							if (el.dataset.kilnToastTimer) return;
+							el.dataset.kilnToastTimer = "1";
+							setTimeout(function () { el.remove(); }, 3500);
+						});
+					});
+
+					document.addEventListener("keydown", function (e) {
+						if (e.key === "Escape") {
+							var drawer = document.getElementById("drawer-root");
+							if (drawer) drawer.innerHTML = "";
+						}
+					});
+				})();
+			</script>
+		</body>
+	</html>
+}

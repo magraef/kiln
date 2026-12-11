@@ -57,13 +57,13 @@ func TestCLI_BootstrapDeploysKilndCRDsAndRootGitOpsResources(t *testing.T) {
 		t.Fatalf("kiln bootstrap failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
 
-	if !strings.Contains(stdout.String(), "bootstrapped kilnd in namespace kiln-system (9 resources applied)") {
+	if !strings.Contains(stdout.String(), "bootstrapped kilnd in namespace kiln-system (10 resources applied)") {
 		t.Fatalf("unexpected bootstrap output:\n%s", stdout.String())
 	}
 
 	// Verify CRDs were applied first (wave -10), Namespace before workloads, PackageSource/PackageDeployment after, and inventory ConfigMap last.
-	if len(*appliedOrder) != 10 {
-		t.Fatalf("expected 10 SSA patches (9 resources + inventory ConfigMap), got %d: %v", len(*appliedOrder), *appliedOrder)
+	if len(*appliedOrder) != 11 {
+		t.Fatalf("expected 11 SSA patches (10 resources + inventory ConfigMap), got %d: %v", len(*appliedOrder), *appliedOrder)
 	}
 	if (*appliedOrder)[0] != "CustomResourceDefinition/packagedeployments.kiln.dev" ||
 		(*appliedOrder)[1] != "CustomResourceDefinition/packagesources.kiln.dev" {
@@ -72,10 +72,10 @@ func TestCLI_BootstrapDeploysKilndCRDsAndRootGitOpsResources(t *testing.T) {
 	if (*appliedOrder)[2] != "Namespace/kiln-system" {
 		t.Errorf("expected Namespace applied right after CRDs, got order: %v", *appliedOrder)
 	}
-	if (*appliedOrder)[7] != "PackageSource/platform" || (*appliedOrder)[8] != "PackageDeployment/root" {
+	if (*appliedOrder)[8] != "PackageSource/platform" || (*appliedOrder)[9] != "PackageDeployment/root" {
 		t.Errorf("expected PackageSource and PackageDeployment applied after workloads, got order: %v", *appliedOrder)
 	}
-	if (*appliedOrder)[9] != "ConfigMap/kiln-inventory-kilnd" {
+	if (*appliedOrder)[10] != "ConfigMap/kiln-inventory-kilnd" {
 		t.Errorf("expected inventory ConfigMap saved last, got order: %v", *appliedOrder)
 	}
 
@@ -111,6 +111,7 @@ func newBootstrapFakeClient(t *testing.T) (*apply.Client, *[]string) {
 	}
 	add("", "v1", "Namespace", "namespaces", apimeta.RESTScopeRoot)
 	add("", "v1", "ServiceAccount", "serviceaccounts", apimeta.RESTScopeNamespace)
+	add("", "v1", "Service", "services", apimeta.RESTScopeNamespace)
 	add("", "v1", "ConfigMap", "configmaps", apimeta.RESTScopeNamespace)
 	add("apps", "v1", "Deployment", "deployments", apimeta.RESTScopeNamespace)
 	add("rbac.authorization.k8s.io", "v1", "ClusterRole", "clusterroles", apimeta.RESTScopeRoot)
