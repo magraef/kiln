@@ -16,16 +16,43 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/apply-f
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/validate-features ./cmd/kiln-fn/validate-features
 
 FROM scratch AS apply-feature
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
+LABEL org.opencontainers.image.title="kiln-fn/apply-feature" \
+      org.opencontainers.image.description="KRM function evaluating Kiln ApplyFeature configs against FeatureDefinitions" \
+      org.opencontainers.image.source="https://github.com/magraef/kiln" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${DATE}"
 USER 65532:65532
 COPY --from=builder /out/apply-feature /usr/local/bin/function
 ENTRYPOINT ["/usr/local/bin/function"]
 
 FROM scratch AS pod-checksum
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
+LABEL org.opencontainers.image.title="kiln-fn/pod-checksum" \
+      org.opencontainers.image.description="KRM function recomputing Pod template checksum annotations for ConfigMaps and Secrets" \
+      org.opencontainers.image.source="https://github.com/magraef/kiln" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${DATE}"
 USER 65532:65532
 COPY --from=builder /out/pod-checksum /usr/local/bin/function
 ENTRYPOINT ["/usr/local/bin/function"]
 
 FROM scratch AS validate-features
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
+LABEL org.opencontainers.image.title="kiln-fn/validate-features" \
+      org.opencontainers.image.description="KRM function validating Kiln ApplyFeature configs and unresolved parameter placeholders" \
+      org.opencontainers.image.source="https://github.com/magraef/kiln" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${DATE}"
 USER 65532:65532
 COPY --from=builder /out/validate-features /usr/local/bin/function
 ENTRYPOINT ["/usr/local/bin/function"]

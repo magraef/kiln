@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify formatting
+        run: |
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt -s:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & dependency isolation tests
+        run: go test -race -count=1 ./...
+
+      - name: Build all binaries
+        run: make build
+
+      - name: Smoke-test binary version output
+        run: |
+          ./bin/kiln version
+          ./bin/kiln --version
+          ./bin/kilnd --version
+
+  integration:
+    name: Kubernetes (k3s) Integration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run k3s integration suite
+        run: make test-integration
+
+  container-build:
+    name: Verify Container Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Dry-run build kilnd image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Dry-run build apply-feature image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.fn
+          target: apply-feature
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Dry-run build pod-checksum image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.fn
+          target: pod-checksum
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Dry-run build validate-features image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.fn
+          target: validate-features
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

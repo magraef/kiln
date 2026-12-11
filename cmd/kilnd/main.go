@@ -4,6 +4,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/magraef/kiln/internal/controller"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/source"
+	"github.com/magraef/kiln/internal/version"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,6 +36,7 @@ func main() {
 		cacheMaxBytes    int64
 		leaderElect      bool
 		leaderElectionID string
+		showVersion      bool
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the Prometheus metrics endpoint binds to (0 to disable)")
@@ -44,7 +47,14 @@ func main() {
 	flag.Int64Var(&cacheMaxBytes, "cache-max-bytes", source.DefaultCacheMaxBytes, "Maximum bytes retained in the local artifact store")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for controller manager")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "kilnd.kiln.dev", "Leader election lease name")
+	flag.BoolVar(&showVersion, "version", false, "Print kilnd version and exit")
 	flag.Parse()
+
+	verInfo := version.Current()
+	if showVersion {
+		_, _ = fmt.Fprintln(os.Stdout, verInfo.Format("kilnd"))
+		return
+	}
 
 	jsonHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
 	logger := slog.New(jsonHandler)
@@ -147,6 +157,8 @@ func main() {
 	}
 
 	logger.Info("starting kilnd controller manager",
+		"version", verInfo.Version,
+		"commit", verInfo.Commit,
 		"metricsAddr", metricsAddr,
 		"probeAddr", probeAddr,
 		"concurrency", concurrency,

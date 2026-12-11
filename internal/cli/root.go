@@ -8,6 +8,7 @@ import (
 	"github.com/magraef/kiln/internal/importer/kustomize"
 	yamlimporter "github.com/magraef/kiln/internal/importer/yaml"
 	"github.com/magraef/kiln/internal/pipeline"
+	"github.com/magraef/kiln/internal/version"
 	"github.com/spf13/cobra"
 )
 
@@ -108,6 +109,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "kiln",
 		Short:         "Kpt-native package execution and import CLI",
+		Version:       version.Current().Short(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -128,6 +130,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 		newDestroyCommand(cfg.applyClientFactory),
 		newPkgCommand(),
 		newBootstrapCommand(cfg.runner, cfg.applyClientFactory),
+		newVersionCommand(),
 	)
 	return rootCmd
 }
