@@ -523,7 +523,7 @@ func validateUpdatedPackageInMemory(
 			if prevManagedFiles[relSlash] {
 				return nil
 			}
-		} else if belongsToManagedPaths(relSlash, prevIntegrity.ManagedPaths) {
+		} else if importer.BelongsToManagedPaths(relSlash, prevIntegrity.ManagedPaths) {
 			return nil
 		}
 		raw, readErr := os.ReadFile(path)

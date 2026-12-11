@@ -48,10 +48,11 @@ cd kiln
 make build
 ```
 
-This builds both binaries into `./bin/`:
+This builds the CLI, controller, and standalone KRM function binaries into `./bin/`:
 
-- `./bin/kiln` — CLI (includes `kiln import helm`)
+- `./bin/kiln` — CLI (includes `kiln import helm`, `kustomize`, and `yaml`)
 - `./bin/kilnd` — lightweight GitOps controller (strictly excludes Helm/Kustomize SDKs)
+- `./bin/kiln-fn-{apply-feature,pod-checksum,validate-features}` — standalone KRM function binaries (and `FROM scratch` OCI images via `Dockerfile.fn`) for `kpt fn render` parity
 
 Add `./bin` to your `PATH` (or copy the binaries to `/usr/local/bin`):
 
@@ -157,7 +158,25 @@ kiln import update ./packages/grafana --version 8.6.0
 
 ---
 
-### Option B: Create a Minimal Package from Scratch
+### Option B: Import a Kustomize Directory or Plain YAML Manifests
+
+Kiln also imports Kustomize overlays (local directories or Git repositories) and plain Kubernetes YAML files, directories, HTTP(S) URLs, or Git paths into canonical Kpt packages tracked by `import-lock.yaml`:
+
+```bash
+# Import a local Kustomize overlay (or Git repo with --subpath / --ref)
+kiln import kustomize ./overlays/prod --namespace apps -o ./packages/web-app
+
+# Import plain YAML files, directories, or HTTP(S) manifest URLs
+kiln import yaml ./manifests/ https://example.com/install.yaml --namespace apps -o ./packages/plain-app
+
+# Safely regenerate resources/ later while preserving extra/, config/, secrets/, and custom Kptfile steps
+kiln import update ./packages/web-app
+kiln import update ./packages/plain-app --dry-run
+```
+
+---
+
+### Option C: Create a Minimal Package from Scratch
 
 If you want a fast, offline package to test every workflow in this guide, create `./packages/demo`:
 
@@ -741,11 +760,13 @@ This spins up an ephemeral K3s cluster (`rancher/k3s:v1.31.4-k3s1`, overridable 
 ### CLI Cheat Sheet
 
 ```bash
-# Import & upgrade Helm charts
+# Import & upgrade Helm charts, Kustomize overlays, or plain YAML manifests
 kiln import inspect helm --repo <url> --chart <name> [--version <ver>]
 kiln import helm --repo <url> --chart <name> --namespace <ns> [--extract-name] [--extract-param <name>:<path>] [--crds-as-feature] -o <pkg-dir>
 kiln import helm --chart oci://<oci-chart> --namespace <ns> -o <pkg-dir>
-kiln import update <pkg-dir> [--version <ver>] [--dry-run] [--force]
+kiln import kustomize <dir-or-git-url> [--subpath <path>] [--ref <ref>] [--namespace <ns>] [--load-restrictor rootOnly|none] -o <pkg-dir>
+kiln import yaml <path-or-url...> [--repo <git-url> --ref <ref> --subpath <path>] [--namespace <ns>] [-R=true|false] -o <pkg-dir>
+kiln import update <pkg-dir> [--version <ver>] [--ref <ref>] [--dry-run] [--force]
 
 # Feature toggles & local evaluation
 kiln feature list <pkg-dir> [-o text|yaml|json]

@@ -8,21 +8,29 @@ import (
 
 	"github.com/magraef/kiln/internal/importer"
 	"github.com/magraef/kiln/internal/importer/helm"
+	"github.com/magraef/kiln/internal/importer/kustomize"
+	yamlimporter "github.com/magraef/kiln/internal/importer/yaml"
 	"github.com/spf13/cobra"
 	"helm.sh/helm/v3/pkg/strvals"
 	"sigs.k8s.io/yaml"
 )
 
-func newImportCommand(adapter *helm.Adapter) *cobra.Command {
+func newImportCommand(
+	helmAdapter *helm.Adapter,
+	kustomizeAdapter *kustomize.Adapter,
+	yamlAdapter *yamlimporter.Adapter,
+) *cobra.Command {
 	importCmd := &cobra.Command{
 		Use:   "import",
 		Short: "Import external Kubernetes configuration sources into Kpt packages",
 	}
 
 	importCmd.AddCommand(
-		newImportHelmCommand(adapter),
-		newImportInspectCommand(adapter),
-		newImportUpdateCommand(adapter),
+		newImportHelmCommand(helmAdapter),
+		newImportKustomizeCommand(kustomizeAdapter),
+		newImportYAMLCommand(yamlAdapter),
+		newImportInspectCommand(helmAdapter),
+		newImportUpdateCommand(helmAdapter, kustomizeAdapter, yamlAdapter),
 	)
 	return importCmd
 }
@@ -277,9 +285,131 @@ func newImportInspectCommand(adapter *helm.Adapter) *cobra.Command {
 	return inspectCmd
 }
 
-func newImportUpdateCommand(adapter *helm.Adapter) *cobra.Command {
+func newImportKustomizeCommand(adapter *kustomize.Adapter) *cobra.Command {
+	var (
+		source          string
+		subpath         string
+		ref             string
+		outputDir       string
+		pkgName         string
+		namespace       string
+		createNamespace bool
+		loadRestrictor  string
+		enableHelm      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "kustomize [dir-or-git-url]",
+		Short: "Import a Kustomize directory or Git overlay into a Kpt package",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedSource := strings.TrimSpace(source)
+			if len(args) == 1 {
+				if resolvedSource != "" {
+					return fmt.Errorf("cli: specify either a positional source argument or --source, not both")
+				}
+				resolvedSource = strings.TrimSpace(args[0])
+			}
+			if resolvedSource == "" {
+				return fmt.Errorf("cli: kustomize source directory or git url is required")
+			}
+
+			res, err := adapter.Import(cmd.Context(), kustomize.Spec{
+				Source:          resolvedSource,
+				Subpath:         subpath,
+				Ref:             ref,
+				OutputDir:       outputDir,
+				PackageName:     pkgName,
+				Namespace:       namespace,
+				CreateNamespace: createNamespace,
+				LoadRestrictor:  loadRestrictor,
+				EnableHelm:      enableHelm,
+			})
+			if err != nil {
+				return err
+			}
+			printImportResult(cmd.OutOrStdout(), cmd.ErrOrStderr(), "Imported", res)
+			return nil
+		},
+	}
+
+	f := cmd.Flags()
+	f.StringVarP(&source, "source", "s", "", "Local Kustomize directory or Git repository URL")
+	f.StringVar(&subpath, "subpath", "", "Subpath inside the source directory or Git repository")
+	f.StringVar(&ref, "ref", "", "Git branch, tag, or commit SHA when importing from a Git repository")
+	f.StringVarP(&outputDir, "output", "o", "", "Output directory for the generated Kpt package")
+	f.StringVar(&pkgName, "name", "", "Override Kpt package name (defaults to output directory basename)")
+	f.StringVarP(&namespace, "namespace", "n", "", "Optional target Kubernetes namespace")
+	f.BoolVar(&createNamespace, "create-namespace", true, "Synthesize Namespace resource when --namespace is set")
+	f.StringVar(&loadRestrictor, "load-restrictor", kustomize.LoadRestrictorRootOnly, "Kustomize file load restrictor: rootOnly | none")
+	f.BoolVar(&enableHelm, "enable-helm", false, "Allow Kustomize helmCharts inflation during import")
+	_ = cmd.MarkFlagRequired("output")
+	return cmd
+}
+
+func newImportYAMLCommand(adapter *yamlimporter.Adapter) *cobra.Command {
+	var (
+		sources         []string
+		repo            string
+		ref             string
+		subpath         string
+		outputDir       string
+		pkgName         string
+		namespace       string
+		createNamespace bool
+		recursive       bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "yaml [path-or-url...]",
+		Short: "Import plain Kubernetes YAML files, directories, URLs, or Git paths into a Kpt package",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			allSources := make([]string, 0, len(sources)+len(args))
+			allSources = append(allSources, sources...)
+			allSources = append(allSources, args...)
+
+			res, err := adapter.Import(cmd.Context(), yamlimporter.Spec{
+				Sources:         allSources,
+				Repo:            repo,
+				Ref:             ref,
+				Subpath:         subpath,
+				OutputDir:       outputDir,
+				PackageName:     pkgName,
+				Namespace:       namespace,
+				CreateNamespace: createNamespace,
+				Recursive:       recursive,
+			})
+			if err != nil {
+				return err
+			}
+			printImportResult(cmd.OutOrStdout(), cmd.ErrOrStderr(), "Imported", res)
+			return nil
+		},
+	}
+
+	f := cmd.Flags()
+	f.StringArrayVarP(&sources, "source", "f", nil, "Local YAML file, directory, or HTTP(S) manifest URL (repeatable)")
+	f.StringVar(&repo, "repo", "", "Git repository URL containing plain YAML manifests")
+	f.StringVar(&ref, "ref", "", "Git branch, tag, or commit SHA when using --repo")
+	f.StringVar(&subpath, "subpath", "", "Subpath inside the Git repository when using --repo")
+	f.StringVarP(&outputDir, "output", "o", "", "Output directory for the generated Kpt package")
+	f.StringVar(&pkgName, "name", "", "Override Kpt package name (defaults to output directory basename)")
+	f.StringVarP(&namespace, "namespace", "n", "", "Optional target Kubernetes namespace")
+	f.BoolVar(&createNamespace, "create-namespace", true, "Synthesize Namespace resource when --namespace is set")
+	f.BoolVarP(&recursive, "recursive", "R", true, "Recursively traverse subdirectories when importing YAML directories")
+	_ = cmd.MarkFlagRequired("output")
+	return cmd
+}
+
+func newImportUpdateCommand(
+	helmAdapter *helm.Adapter,
+	kustomizeAdapter *kustomize.Adapter,
+	yamlAdapter *yamlimporter.Adapter,
+) *cobra.Command {
 	var (
 		version      string
+		ref          string
 		nonDetPolicy string
 		isDryRun     bool
 		isForce      bool
@@ -287,23 +417,48 @@ func newImportUpdateCommand(adapter *helm.Adapter) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "update <package-dir>",
-		Short: "Deterministically regenerate base resources and feature definitions from import-lock.yaml",
+		Short: "Deterministically regenerate importer-managed resources from import-lock.yaml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ndPolicy, err := helm.ParseNonDetPolicy(nonDetPolicy)
+			pkgDir := args[0]
+			lock, err := importer.LoadImportLock(pkgDir)
 			if err != nil {
 				return err
 			}
-			res, err := adapter.Update(cmd.Context(), helm.UpdateSpec{
-				PackageDir:   args[0],
-				Version:      version,
-				NonDetPolicy: ndPolicy,
-				IsDryRun:     isDryRun,
-				IsForce:      isForce,
-			})
+
+			var res *importer.Result
+			switch strings.ToLower(strings.TrimSpace(lock.Upstream.Type)) {
+			case importer.UpstreamTypeKustomize:
+				res, err = kustomizeAdapter.Update(cmd.Context(), kustomize.UpdateSpec{
+					PackageDir: pkgDir,
+					Ref:        ref,
+					IsDryRun:   isDryRun,
+					IsForce:    isForce,
+				})
+			case importer.UpstreamTypeYAML:
+				res, err = yamlAdapter.Update(cmd.Context(), yamlimporter.UpdateSpec{
+					PackageDir: pkgDir,
+					Ref:        ref,
+					IsDryRun:   isDryRun,
+					IsForce:    isForce,
+				})
+			default:
+				ndPolicy, parseErr := helm.ParseNonDetPolicy(nonDetPolicy)
+				if parseErr != nil {
+					return parseErr
+				}
+				res, err = helmAdapter.Update(cmd.Context(), helm.UpdateSpec{
+					PackageDir:   pkgDir,
+					Version:      version,
+					NonDetPolicy: ndPolicy,
+					IsDryRun:     isDryRun,
+					IsForce:      isForce,
+				})
+			}
 			if err != nil {
 				return err
 			}
+
 			verb := "Updated"
 			if isDryRun {
 				verb = "Dry-run validated update for"
@@ -314,24 +469,44 @@ func newImportUpdateCommand(adapter *helm.Adapter) *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&version, "version", "", "Target upstream chart version (defaults to locked version)")
-	f.StringVar(&nonDetPolicy, "on-nondeterministic", "warn", "Policy for non-deterministic templates: warn | error | ignore")
+	f.StringVar(&version, "version", "", "Target upstream Helm chart version (defaults to locked version)")
+	f.StringVar(&ref, "ref", "", "Target upstream Git branch, tag, or commit SHA for Kustomize/YAML imports")
+	f.StringVar(&nonDetPolicy, "on-nondeterministic", "warn", "Policy for non-deterministic Helm templates: warn | error | ignore")
 	f.BoolVar(&isDryRun, "dry-run", false, "Preview and validate upstream update without writing files")
 	f.BoolVar(&isForce, "force", false, "Overwrite importer-managed files even if modified manually")
 	return cmd
 }
 
 func printImportResult(out, errOut io.Writer, verb string, res *importer.Result) {
-	_, _ = fmt.Fprintf(
-		out,
-		"%s Kpt package %q (%s@%s, %d base resources, %d features)\n",
-		verb,
-		res.PackageName,
-		res.ChartName,
-		res.ChartVersion,
-		res.ResourceCount,
-		len(res.FeatureNames),
-	)
+	if res.ChartName != "" {
+		_, _ = fmt.Fprintf(
+			out,
+			"%s Kpt package %q (%s@%s, %d base resources, %d features)\n",
+			verb,
+			res.PackageName,
+			res.ChartName,
+			res.ChartVersion,
+			res.ResourceCount,
+			len(res.FeatureNames),
+		)
+	} else {
+		sourceDesc := strings.TrimSpace(res.SourceType)
+		if res.SourceRef != "" {
+			if sourceDesc != "" {
+				sourceDesc = sourceDesc + ": " + res.SourceRef
+			} else {
+				sourceDesc = res.SourceRef
+			}
+		}
+		_, _ = fmt.Fprintf(
+			out,
+			"%s Kpt package %q (%s, %d base resources)\n",
+			verb,
+			res.PackageName,
+			sourceDesc,
+			res.ResourceCount,
+		)
+	}
 	if len(res.FeatureNames) > 0 {
 		_, _ = fmt.Fprintf(out, "  Features: %s\n", strings.Join(res.FeatureNames, ", "))
 	}

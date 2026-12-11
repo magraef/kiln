@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/magraef/kiln/internal/importer"
 )
 
 const (
@@ -12,15 +14,15 @@ const (
 	DefaultKubeVersion = "v1.32.0"
 
 	// LockFileName is the filename of the local-config ImportLock KRM manifest.
-	LockFileName = "import-lock.yaml"
+	LockFileName = importer.LockFileName
 )
 
 var (
 	// ErrManagedTreeModified is returned on update when importer-managed files were edited manually.
-	ErrManagedTreeModified = errors.New("helm: managed package files were modified outside importer")
+	ErrManagedTreeModified = importer.ErrManagedTreeModified
 
 	// ErrMissingImportLock is returned when `kiln import update` targets a directory without import-lock.yaml.
-	ErrMissingImportLock = errors.New("helm: import-lock.yaml not found in package directory")
+	ErrMissingImportLock = importer.ErrMissingImportLock
 
 	// ErrHookPolicyFailed is returned when HookPolicyFail encounters a Helm lifecycle hook.
 	ErrHookPolicyFailed = errors.New("helm: chart contains helm hooks disallowed by hook policy")
@@ -280,20 +282,4 @@ func (k ResourceKey) String() string {
 }
 
 // ModifiedTreeError lists specific files inside managedPaths that diverged from managedTreeHash.
-type ModifiedTreeError struct {
-	Modified []string
-}
-
-// Error implements the error interface.
-func (e *ModifiedTreeError) Error() string {
-	return fmt.Sprintf(
-		"%s: %s (place custom resources in extra/ or secrets/, or pass --force to overwrite)",
-		ErrManagedTreeModified.Error(),
-		strings.Join(e.Modified, ", "),
-	)
-}
-
-// Unwrap allows errors.Is(err, ErrManagedTreeModified) to succeed.
-func (e *ModifiedTreeError) Unwrap() error {
-	return ErrManagedTreeModified
-}
+type ModifiedTreeError = importer.ModifiedTreeError

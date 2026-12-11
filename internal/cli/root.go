@@ -5,6 +5,8 @@ import (
 	"io"
 
 	"github.com/magraef/kiln/internal/importer/helm"
+	"github.com/magraef/kiln/internal/importer/kustomize"
+	yamlimporter "github.com/magraef/kiln/internal/importer/yaml"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/spf13/cobra"
 )
@@ -14,6 +16,8 @@ type RootOption func(*rootConfig)
 
 type rootConfig struct {
 	helmAdapter        *helm.Adapter
+	kustomizeAdapter   *kustomize.Adapter
+	yamlAdapter        *yamlimporter.Adapter
 	runner             *pipeline.Runner
 	applyClientFactory ApplyClientFactory
 	decrypterFactory   DecrypterFactory
@@ -26,6 +30,24 @@ func WithHelmAdapter(adapter *helm.Adapter) RootOption {
 	return func(cfg *rootConfig) {
 		if adapter != nil {
 			cfg.helmAdapter = adapter
+		}
+	}
+}
+
+// WithKustomizeAdapter injects a custom Kustomize import Adapter.
+func WithKustomizeAdapter(adapter *kustomize.Adapter) RootOption {
+	return func(cfg *rootConfig) {
+		if adapter != nil {
+			cfg.kustomizeAdapter = adapter
+		}
+	}
+}
+
+// WithYAMLAdapter injects a custom plain YAML import Adapter (for example with a test HTTP client).
+func WithYAMLAdapter(adapter *yamlimporter.Adapter) RootOption {
+	return func(cfg *rootConfig) {
+		if adapter != nil {
+			cfg.yamlAdapter = adapter
 		}
 	}
 }
@@ -73,6 +95,8 @@ func WithOutput(out, errOut io.Writer) RootOption {
 func NewRootCommand(opts ...RootOption) *cobra.Command {
 	cfg := &rootConfig{
 		helmAdapter:        helm.New(),
+		kustomizeAdapter:   kustomize.New(),
+		yamlAdapter:        yamlimporter.New(),
 		runner:             pipeline.New(),
 		applyClientFactory: defaultApplyClientFactory,
 		decrypterFactory:   defaultDecrypterFactory,
@@ -95,7 +119,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 	}
 
 	rootCmd.AddCommand(
-		newImportCommand(cfg.helmAdapter),
+		newImportCommand(cfg.helmAdapter, cfg.kustomizeAdapter, cfg.yamlAdapter),
 		newFeatureCommand(),
 		newRenderCommand(cfg.runner, cfg.decrypterFactory),
 		newValidateCommand(cfg.runner),

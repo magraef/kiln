@@ -65,32 +65,40 @@ type ImportLock struct {
 
 // Upstream identifies the external source from which a Kpt package was imported.
 type Upstream struct {
-	Type      string `json:"type"`
-	Repo      string `json:"repo,omitempty"`
-	Chart     string `json:"chart"`
-	Version   string `json:"version"`
-	Digest    string `json:"digest"`
-	OCIRef    string `json:"ociRef,omitempty"`
-	Subpath   string `json:"subpath,omitempty"`
-	BuildDeps bool   `json:"buildDeps,omitempty"`
+	Type      string   `json:"type"`
+	Repo      string   `json:"repo,omitempty"`
+	Chart     string   `json:"chart,omitempty"`
+	Version   string   `json:"version,omitempty"`
+	Digest    string   `json:"digest"`
+	OCIRef    string   `json:"ociRef,omitempty"`
+	Source    string   `json:"source,omitempty"`
+	Sources   []string `json:"sources,omitempty"`
+	Subpath   string   `json:"subpath,omitempty"`
+	Ref       string   `json:"ref,omitempty"`
+	Revision  string   `json:"revision,omitempty"`
+	BuildDeps bool     `json:"buildDeps,omitempty"`
 }
 
-// RenderOptions stores the deterministic Helm rendering inputs replayed on `kiln import update`.
+// RenderOptions stores the deterministic rendering inputs replayed on `kiln import update`.
 type RenderOptions struct {
-	ReleaseName        string                 `json:"releaseName"`
-	Namespace          string                 `json:"namespace,omitempty"`
-	CreateNamespace    bool                   `json:"createNamespace"`
-	KubeVersion        string                 `json:"kubeVersion"`
-	APIVersions        []string               `json:"apiVersions,omitempty"`
-	IncludeCRDs        bool                   `json:"includeCRDs"`
-	CRDsAsFeature      bool                   `json:"crdsAsFeature,omitempty"`
-	IncludeTests       bool                   `json:"includeTests,omitempty"`
-	HookPolicy         string                 `json:"hookPolicy"`
-	BaseValues         map[string]any         `json:"baseValues,omitempty"`
-	BaseValuesFiles    []string               `json:"baseValuesFiles,omitempty"`
-	FeatureSpecs       map[string]FeatureSpec `json:"featureSpecs,omitempty"`
-	ParamSpecs         map[string]ParamSpec   `json:"paramSpecs,omitempty"`
-	ExtractReleaseName bool                   `json:"extractReleaseName,omitempty"`
+	ReleaseName          string                 `json:"releaseName,omitempty"`
+	Namespace            string                 `json:"namespace,omitempty"`
+	CreateNamespace      bool                   `json:"createNamespace,omitempty"`
+	KubeVersion          string                 `json:"kubeVersion,omitempty"`
+	APIVersions          []string               `json:"apiVersions,omitempty"`
+	IncludeCRDs          bool                   `json:"includeCRDs,omitempty"`
+	CRDsAsFeature        bool                   `json:"crdsAsFeature,omitempty"`
+	IncludeTests         bool                   `json:"includeTests,omitempty"`
+	HookPolicy           string                 `json:"hookPolicy,omitempty"`
+	BaseValues           map[string]any         `json:"baseValues,omitempty"`
+	BaseValuesFiles      []string               `json:"baseValuesFiles,omitempty"`
+	FeatureSpecs         map[string]FeatureSpec `json:"featureSpecs,omitempty"`
+	ParamSpecs           map[string]ParamSpec   `json:"paramSpecs,omitempty"`
+	ExtractReleaseName   bool                   `json:"extractReleaseName,omitempty"`
+	LoadRestrictor       string                 `json:"loadRestrictor,omitempty"`
+	EnableHelm           bool                   `json:"enableHelm,omitempty"`
+	Recursive            bool                   `json:"recursive,omitempty"`
+	KeepOriginAnnotation bool                   `json:"keepOriginAnnotation,omitempty"`
 }
 
 // FeatureSpec records how an extracted Helm capability maps to `.Values` during differential rendering.

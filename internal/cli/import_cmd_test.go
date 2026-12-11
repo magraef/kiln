@@ -119,3 +119,144 @@ spec:
 		t.Errorf("unexpected update output:\n%s", updOut.String())
 	}
 }
+
+func TestCLI_ImportKustomizeAndUpdate(t *testing.T) {
+	t.Parallel()
+
+	srcDir := filepath.Join(t.TempDir(), "kustomize-src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cm.yaml
+`), 0o644); err != nil {
+		t.Fatalf("write kustomization.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "cm.yaml"), []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+data:
+  stage: v1
+`), 0o644); err != nil {
+		t.Fatalf("write cm.yaml: %v", err)
+	}
+
+	pkgOutDir := filepath.Join(t.TempDir(), "kustomize-pkg")
+	var impOut, impErr bytes.Buffer
+	impCmd := cli.NewRootCommand(cli.WithOutput(&impOut, &impErr))
+	impCmd.SetArgs([]string{
+		"import", "kustomize", srcDir,
+		"--namespace", "apps",
+		"--output", pkgOutDir,
+	})
+	if err := impCmd.Execute(); err != nil {
+		t.Fatalf("import kustomize failed: %v\nstderr: %s", err, impErr.String())
+	}
+	if !strings.Contains(impOut.String(), `Imported Kpt package "kustomize-pkg"`) || !strings.Contains(impOut.String(), "kustomize:") {
+		t.Errorf("unexpected kustomize import output:\n%s", impOut.String())
+	}
+
+	// Modify upstream source and run unified `kiln import update`.
+	if err := os.WriteFile(filepath.Join(srcDir, "cm.yaml"), []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+data:
+  stage: v2
+`), 0o644); err != nil {
+		t.Fatalf("update cm.yaml: %v", err)
+	}
+
+	var updOut, updErr bytes.Buffer
+	updCmd := cli.NewRootCommand(cli.WithOutput(&updOut, &updErr))
+	updCmd.SetArgs([]string{"import", "update", pkgOutDir})
+	if err := updCmd.Execute(); err != nil {
+		t.Fatalf("import update (kustomize) failed: %v\nstderr: %s", err, updErr.String())
+	}
+	if !strings.Contains(updOut.String(), `Updated Kpt package "kustomize-pkg"`) {
+		t.Errorf("unexpected update output:\n%s", updOut.String())
+	}
+
+	// Render updated package with `kiln render`.
+	var renOut, renErr bytes.Buffer
+	renCmd := cli.NewRootCommand(cli.WithOutput(&renOut, &renErr))
+	renCmd.SetArgs([]string{"render", pkgOutDir})
+	if err := renCmd.Execute(); err != nil {
+		t.Fatalf("render failed: %v\nstderr: %s", err, renErr.String())
+	}
+	if !strings.Contains(renOut.String(), "stage: v2") || !strings.Contains(renOut.String(), "namespace: apps") {
+		t.Errorf("expected rendered ConfigMap with stage=v2 and namespace=apps, got:\n%s", renOut.String())
+	}
+}
+
+func TestCLI_ImportYAMLAndUpdate(t *testing.T) {
+	t.Parallel()
+
+	manifestFile := filepath.Join(t.TempDir(), "manifests.yaml")
+	if err := os.WriteFile(manifestFile, []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plain-cfg
+data:
+  mode: initial
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: plain-svc
+spec:
+  ports:
+    - port: 80
+`), 0o644); err != nil {
+		t.Fatalf("write manifests.yaml: %v", err)
+	}
+
+	pkgOutDir := filepath.Join(t.TempDir(), "yaml-pkg")
+	var impOut, impErr bytes.Buffer
+	impCmd := cli.NewRootCommand(cli.WithOutput(&impOut, &impErr))
+	impCmd.SetArgs([]string{
+		"import", "yaml", manifestFile,
+		"--namespace", "workloads",
+		"--output", pkgOutDir,
+	})
+	if err := impCmd.Execute(); err != nil {
+		t.Fatalf("import yaml failed: %v\nstderr: %s", err, impErr.String())
+	}
+	if !strings.Contains(impOut.String(), `Imported Kpt package "yaml-pkg"`) || !strings.Contains(impOut.String(), "yaml:") {
+		t.Errorf("unexpected yaml import output:\n%s", impOut.String())
+	}
+
+	// Update upstream YAML and run unified `kiln import update`.
+	if err := os.WriteFile(manifestFile, []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plain-cfg
+data:
+  mode: updated
+`), 0o644); err != nil {
+		t.Fatalf("update manifests.yaml: %v", err)
+	}
+
+	var updOut, updErr bytes.Buffer
+	updCmd := cli.NewRootCommand(cli.WithOutput(&updOut, &updErr))
+	updCmd.SetArgs([]string{"import", "update", pkgOutDir})
+	if err := updCmd.Execute(); err != nil {
+		t.Fatalf("import update (yaml) failed: %v\nstderr: %s", err, updErr.String())
+	}
+
+	var renOut, renErr bytes.Buffer
+	renCmd := cli.NewRootCommand(cli.WithOutput(&renOut, &renErr))
+	renCmd.SetArgs([]string{"render", pkgOutDir})
+	if err := renCmd.Execute(); err != nil {
+		t.Fatalf("render failed: %v\nstderr: %s", err, renErr.String())
+	}
+	if !strings.Contains(renOut.String(), "mode: updated") {
+		t.Errorf("expected mode: updated in rendered output, got:\n%s", renOut.String())
+	}
+	if strings.Contains(renOut.String(), "plain-svc") {
+		t.Errorf("expected removed plain-svc pruned on update, got:\n%s", renOut.String())
+	}
+}

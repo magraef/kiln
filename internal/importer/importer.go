@@ -41,8 +41,10 @@ type Diagnostic struct {
 type Result struct {
 	PackageDir         string       `json:"packageDir"`
 	PackageName        string       `json:"packageName"`
-	ChartName          string       `json:"chartName"`
-	ChartVersion       string       `json:"chartVersion"`
+	SourceType         string       `json:"sourceType,omitempty"`
+	SourceRef          string       `json:"sourceRef,omitempty"`
+	ChartName          string       `json:"chartName,omitempty"`
+	ChartVersion       string       `json:"chartVersion,omitempty"`
 	Digest             string       `json:"digest"`
 	ResourceCount      int          `json:"resourceCount"`
 	FeatureNames       []string     `json:"featureNames"`

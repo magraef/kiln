@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.27-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY api/ ./api/
+COPY cmd/kiln-fn/ ./cmd/kiln-fn/
+COPY internal/pkgmodel/ ./internal/pkgmodel/
+COPY internal/krmfn/ ./internal/krmfn/
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/apply-feature ./cmd/kiln-fn/apply-feature && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pod-checksum ./cmd/kiln-fn/pod-checksum && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/validate-features ./cmd/kiln-fn/validate-features
+
+FROM scratch AS apply-feature
+USER 65532:65532
+COPY --from=builder /out/apply-feature /usr/local/bin/function
+ENTRYPOINT ["/usr/local/bin/function"]
+
+FROM scratch AS pod-checksum
+USER 65532:65532
+COPY --from=builder /out/pod-checksum /usr/local/bin/function
+ENTRYPOINT ["/usr/local/bin/function"]
+
+FROM scratch AS validate-features
+USER 65532:65532
+COPY --from=builder /out/validate-features /usr/local/bin/function
+ENTRYPOINT ["/usr/local/bin/function"]
