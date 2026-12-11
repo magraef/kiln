@@ -1,2 +1,15 @@
-skills
+# Binaries
+/bin/
+/kiln
+/kilnd
+
+# Test & coverage artifacts
+*.out
+coverage.html
+
+# OS & IDE files
+.DS_Store
+/vendor/
+
 .agents
+skills

@@ -2,6 +2,8 @@
 
 **A lightweight, strictly Kpt-compliant package execution engine with a CLI, Helm-to-KRM function generator and low-overhead GitOps controller.**
 
+> Ready to try Kiln? Start with the [Getting Started Guide](docs/getting-started.md), explore [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md), or browse the [Built-in KRM Functions Reference](docs/krm-functions-reference.md).
+
 ## Overview
 
 The goal of Kiln is to build a lightweight GitOps engine strictly around the [Kpt v1](https://kpt.dev) and [KRM Functions Specification](https://kpt.dev/book/04-using-functions/00-creating-functions), combining the composability of Kpt packages with the operational ergonomics of Argo CD and Kluctl—without their runtime resource overhead.
@@ -12,14 +14,14 @@ The central idea is simple:
 
 Instead of inventing a proprietary package manifest or running Helm inside the cluster, Kiln operates directly on upstream-compatible Kpt packages where **everything—workloads, feature configurations, generated feature blueprints and provenance locks—is a valid KRM resource**.
 
-Existing Helm charts, Kustomize configurations and plain Kubernetes manifests are imported into Kpt packages through dedicated CLI adapters (`kiln import`). During Helm import, Kiln can even trace chart `.Values` and **generate parameterized KRM feature functions** (complete with OpenAPI/CEL required-parameter validation, conditional resource synthesis and targeted field mutations).
+Existing Helm charts, Kustomize configurations and plain Kubernetes manifests are imported into Kpt packages through dedicated CLI adapters (`kiln import`). During Helm import, Kiln can trace chart `.Values` to **generate parameterized KRM feature functions** (complete with OpenAPI/CEL required-parameter validation, conditional resource synthesis and targeted field mutations) as well as **base parameter setters** (`# kpt-set:` comments driven by `config/params.yaml`).
 
-Once imported, the package has zero runtime dependency on Helm or its upstream chart repository. It can be rendered with either `kiln render` or upstream `kpt fn render`, committed to Git (or pushed as an OCI artifact) and reconciled continuously.
+Once imported, the package has zero runtime dependency on Helm or its upstream chart repository. It can be rendered with either `kiln render` or upstream `kpt fn render`, committed to Git (or pushed as an OCI artifact) and reconciled continuously across multiple clusters.
 
 The system consists of three major building blocks:
 
-- **Import CLI (`kiln import`):** Converts Helm charts, Kustomize bases and raw YAML into self-contained Kpt packages and generated KRM feature functions.
-- **Deployment CLI (`kiln`):** Configures features, renders `Kptfile` pipelines, validates, diffs and applies Kpt packages locally or in CI.
+- **Import CLI (`kiln import`):** Converts Helm charts into self-contained Kpt packages with generated KRM feature functions, base parameter setters, and reproducible `ImportLock` upgrades.
+- **Deployment CLI (`kiln`):** Configures features, renders `Kptfile` pipelines with per-cluster overrides, validates, diffs and applies Kpt packages locally or in CI.
 - **GitOps controller (`kilnd`):** Continuously reconciles Kpt packages from Git repositories and OCI registries with minimal CPU and memory overhead.
 
 ---
@@ -30,8 +32,8 @@ The system consists of three major building blocks:
 
 Kiln follows the Kpt reference architecture directly rather than introducing competing configuration DSLs:
 
-- **`Kptfile` (`kpt.dev/v1`) is the sole pipeline orchestrator:** All package mutators and validators live in `Kptfile` under `pipeline.mutators` and `pipeline.validators`. `Kptfile` remains 100% valid against the upstream Kpt v1 schema.
-- **Everything is a KRM resource (`local-config`):** Feature inputs (`ApplyFeature`), generated feature definitions (`FeatureDefinition`) and `ImportLock` metadata are standard KRM objects annotated with `config.kubernetes.io/local-config: "true"`. Both `kpt live` and `kiln` automatically exclude `local-config` resources when applying to a cluster.
+- **`Kptfile` (`kpt.dev/v1`) is the sole pipeline orchestrator:** All package mutators and validators live in `Kptfile` under `pipeline.mutators` and `pipeline.validators`. `Kptfile` remains 100% valid against the upstream Kpt v1 schema, and nested Kpt subpackages are executed depth-first (bottom-up).
+- **Everything is a KRM resource (`local-config`):** Feature inputs (`ApplyFeature`), parameter ConfigMaps (`config/params.yaml`), generated feature definitions (`FeatureDefinition`) and `ImportLock` metadata are standard KRM objects annotated with `config.kubernetes.io/local-config: "true"`. Both `kpt live` and `kiln` automatically exclude `local-config` resources when applying to a cluster.
 - **Standard `ResourceList` contract:** Every mutator and validator implements the official `config.kubernetes.io/v1` `ResourceList` specification (`sigs.k8s.io/kustomize/kyaml/fn/framework`), emitting structured diagnostic `Results` (`severity`, `resourceRef`, `field.path`).
 
 ### 2. Packages are the source of truth
@@ -44,13 +46,13 @@ A committed Kpt package contains everything needed to reproduce the desired Kube
 
 External configuration formats are supported through import-time adapters.
 
-When importing a Helm chart, Kiln renders the baseline resources and uses **sentinel-instrumented differential rendering** to generate KRM feature definitions and typed `functionConfig` files—preserving high-level feature toggles and required parameters without keeping Helm in the deployment lifecycle.
+When importing a Helm chart, Kiln renders the baseline resources and uses **sentinel-instrumented differential rendering** to generate KRM feature definitions, typed `ApplyFeature` configs, and optional `# kpt-set:` base parameter setters—preserving high-level feature toggles and parameter propagation without keeping Helm in the deployment lifecycle.
 
 ### 4. One Go execution engine with in-process KRM functions
 
 `kiln` and `kilnd` share the exact same Go execution engine.
 
-While `Kptfile` references standard OCI function images (preserving 100% compatibility with `kpt fn render`), `kiln` and `kilnd` resolve built-in Kiln functions and common Kpt catalog functions (`set-namespace`, `set-labels`, `apply-replacements`, `search-replace`) through an **in-process Go registry**—executing them directly on in-memory `kyaml` `RNode` trees with zero containers and sub-millisecond overhead.
+While `Kptfile` references standard OCI function images (preserving 100% compatibility with `kpt fn render`), `kiln` and `kilnd` resolve built-in Kiln functions and common Kpt catalog functions (`set-namespace`, `set-labels`, `set-annotations`, `search-replace`, `apply-replacements`, `apply-setters`) through an **in-process Go registry**—executing them directly on in-memory `kyaml` `RNode` trees with zero containers and sub-millisecond overhead.
 
 ### 5. Minimal controller footprint
 
@@ -184,11 +186,14 @@ grafana/
 │   ├── deployment-grafana.yaml
 │   └── service-grafana.yaml
 ├── config/                           # User-owned KRM functionConfigs (local-config: "true")
+│   ├── params.yaml                   # Optional base parameter ConfigMap for apply-setters
 │   ├── ingress.yaml
 │   └── persistence.yaml
 ├── functions/                        # Importer-generated FeatureDefinitions (local-config: "true")
 │   ├── feature-ingress.yaml
 │   └── feature-persistence.yaml
+├── extra/                            # User-owned additional resources & custom functionConfigs
+│   └── dashboards.yaml
 └── secrets/                          # SOPS-encrypted Kubernetes Secrets
     └── admin-credentials.enc.yaml
 ```
@@ -341,7 +346,7 @@ Both `kiln` and `kilnd` run the exact same pipeline:
        |
 8. Calculate desired state and live SSA diff
        |
-9. Apply via Kubernetes Server-Side Apply (ordered waves: CRDs/NS -> Workloads -> Post-hooks)
+9. Apply via Kubernetes Server-Side Apply (ordered waves: CRDs/NS -> Pre-hooks -> Workloads -> Post-hooks -> Package CRs)
        |
 10. Assess resource health (kstatus semantics) & clear secret byte buffers
        |
@@ -357,8 +362,8 @@ Both `kiln` and `kilnd` run the exact same pipeline:
 Kubernetes Server-Side Apply is the sole deployment mechanism:
 
 - Stable field manager identity (`kiln.dev/<namespace>-<name>`).
-- Ordered apply waves (CRDs and Namespaces before workloads and custom resources).
-- Compact inventory (`group/kind/namespace/name` + hash) tracked directly on `PackageDeployment.status.inventory`.
+- Ordered apply waves (CRDs `-10`, Namespaces `-8`, pre-hooks `-5`, workloads `0`, post-hooks `5`, package-defined CustomResources `10`, with reverse-wave pruning).
+- Compact inventory (`group/kind/namespace/name` + wave + hash) tracked directly on `PackageDeployment.status.inventory`.
 - Ownership-verified pruning (verifies both inventory membership and management labels before deleting).
 
 Kiln manages SSA and inventory directly in-engine rather than shelling out to `kpt live apply`, avoiding duplicate `ResourceGroup` CRDs and CLI subprocess overhead inside `kilnd`.
@@ -403,22 +408,29 @@ spec:
     name: platform-repo
   path: ./packages/grafana
   configOverrides:
-    - target:
-        kind: ApplyFeature
-        name: ingress
-      spec:
-        enabled: true
-        params:
-          host: grafana.prod.example.com
-          tls:
-            enabled: true
-            secretName: grafana-prod-tls
+    - kind: ApplyFeature
+      name: ingress
+      patch:
+        spec:
+          enabled: true
+          params:
+            host: grafana.prod.example.com
+            tls:
+              enabled: true
+              secretName: grafana-prod-tls
+    - kind: ConfigMap
+      name: package-params
+      patch:
+        data:
+          replicas: "2"
   decryption:
     provider: sops
     secretRef:
       name: sops-age-key
   prune: true
 ```
+
+The exact same `PackageDeployment` file (or a standalone list of `ConfigOverride` entries) can be passed directly to the CLI via `--override-file`, alongside ad-hoc `--set-feature` and `--set-param` flags on `render`, `validate`, `diff`, and `apply`.
 
 Packages also compose cleanly into **App-of-Apps** cluster repositories (`clusters/homelab/`), where a root `PackageDeployment` reconciles child `PackageDeployment` manifests with explicit `spec.dependsOn` ordering, independent health status and failure isolation. `kiln bootstrap` installs `kilnd` and applies the root package so the cluster reconciles itself from Git.
 
@@ -434,8 +446,10 @@ kiln import helm \
   --chart grafana \
   --version 8.8.2 \
   --namespace monitoring \
-  --extract-feature ingress:ingress.enabled=true \
-  --extract-feature persistence:persistence.enabled=true \
+  --extract-feature ingress \
+  --extract-feature persistence \
+  --extract-name \
+  --extract-param replicas:replicas \
   --output ./packages/grafana
 ```
 
@@ -461,13 +475,13 @@ git push
 
 ### 4. Deploy & update upstream safely
 
-`kilnd` reconciles the committed package automatically (or run `kiln diff` / `kiln apply` directly). When a new upstream chart version ships:
+`kilnd` reconciles the committed package automatically (or run `kiln diff` / `kiln apply` directly, optionally with `--override-file`, `--set-feature`, and `--set-param`). When a new upstream chart version ships:
 
 ```bash
 kiln import update ./packages/grafana --version 8.9.0
 ```
 
-`kiln import update` regenerates `resources/` and `functions/feature-*.yaml` from `import-lock.yaml`, preserves your `config/*.yaml` parameters and custom `Kptfile` pipeline steps, and validates your configured parameters against the updated `FeatureDefinition` schemas.
+`kiln import update` regenerates importer-tracked files in `resources/` and `functions/feature-*.yaml` from `import-lock.yaml`, preserves your `config/*.yaml` feature toggles, additively merges `config/params.yaml`, preserves `extra/` and `secrets/` as well as custom `Kptfile` pipeline steps, and validates the full merged pipeline in memory.
 
 ---
 
@@ -563,9 +577,12 @@ Kiln is **not** intended to:
 
 ---
 
-## Design documents
+## Documentation
 
-- [Helm-to-Package & KRM Function Generator (`internal/importer/helm`)](docs/helm-importer.md)
+- [Getting Started Guide](docs/getting-started.md) — installation, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
+- [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md) — single-package multi-cluster overrides, adding custom resources (`extra/`, `secrets/`), Kpt subpackages, `apply-setters` vs `apply-replacements` vs `ApplyFeature`, and safe `kiln import update`
+- [Built-in KRM Functions Reference](docs/krm-functions-reference.md) — exact schemas, path selectors, and behavior for all compiled-in Kiln and Kpt catalog functions
+- [Helm-to-Package & KRM Function Generator](docs/helm-importer.md) — architecture and internals of `kiln import helm` and `kiln import update`
 
 ---
 

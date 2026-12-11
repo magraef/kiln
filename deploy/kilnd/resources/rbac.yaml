@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kilnd
+  namespace: kiln-system
+  labels:
+    app.kubernetes.io/name: kilnd
+    app.kubernetes.io/part-of: kiln
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kilnd-controller
+  labels:
+    app.kubernetes.io/name: kilnd
+    app.kubernetes.io/part-of: kiln
+rules:
+  - apiGroups: ["kiln.dev"]
+    resources: ["packagesources", "packagedeployments"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["kiln.dev"]
+    resources: ["packagesources/status", "packagedeployments/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["kiln.dev"]
+    resources: ["packagesources/finalizers", "packagedeployments/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Target workload reconciliation (restrict further in single-namespace Role mode when desired).
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["get", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kilnd-controller
+  labels:
+    app.kubernetes.io/name: kilnd
+    app.kubernetes.io/part-of: kiln
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kilnd-controller
+subjects:
+  - kind: ServiceAccount
+    name: kilnd
+    namespace: kiln-system
