@@ -41,6 +41,19 @@ func HasEncryptedNodes(nodes []*yaml.RNode) bool {
 	return false
 }
 
+// HasEncryptedLocalConfigNodes reports whether any local-config node in the slice is SOPS-encrypted.
+func HasEncryptedLocalConfigNodes(nodes []*yaml.RNode) bool {
+	for _, n := range nodes {
+		if n == nil || !pkgmodel.IsLocalConfig(n) {
+			continue
+		}
+		if IsSOPSEncrypted(n) {
+			return true
+		}
+	}
+	return false
+}
+
 // ZeroBytes overwrites a byte slice in place with zeroes to minimize secret lifetime in heap memory.
 func ZeroBytes(b []byte) {
 	for i := range b {
@@ -55,6 +68,25 @@ func DecryptNodes(
 	dec Decrypter,
 	nodes []*yaml.RNode,
 ) ([]*yaml.RNode, func(), error) {
+	return decryptFilteredNodes(ctx, dec, nodes, false)
+}
+
+// DecryptLocalConfigNodes decrypts only SOPS-encrypted local-config RNodes strictly in memory,
+// leaving non-local-config resources untouched until apply/render --decrypt.
+func DecryptLocalConfigNodes(
+	ctx context.Context,
+	dec Decrypter,
+	nodes []*yaml.RNode,
+) ([]*yaml.RNode, func(), error) {
+	return decryptFilteredNodes(ctx, dec, nodes, true)
+}
+
+func decryptFilteredNodes(
+	ctx context.Context,
+	dec Decrypter,
+	nodes []*yaml.RNode,
+	onlyLocalConfig bool,
+) ([]*yaml.RNode, func(), error) {
 	var sensitiveBufs [][]byte
 	cleanup := func() {
 		for _, buf := range sensitiveBufs {
@@ -68,7 +100,7 @@ func DecryptNodes(
 		if n == nil {
 			continue
 		}
-		if !IsSOPSEncrypted(n) {
+		if !IsSOPSEncrypted(n) || (onlyLocalConfig && !pkgmodel.IsLocalConfig(n)) {
 			out = append(out, n.Copy())
 			continue
 		}

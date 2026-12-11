@@ -92,6 +92,19 @@ func MarshalKptfile(kf *Kptfile) ([]byte, error) {
 	return out, nil
 }
 
+// MergePipelineInput configures lossless Kptfile pipeline merging for importer updates.
+type MergePipelineInput struct {
+	Existing                *Kptfile
+	PackageName             string
+	Description             string
+	ManagedMutators         []Function
+	PreviousManagedMutators []string
+	IncludePodChecksum      bool
+	PodChecksumImage        string
+	IncludeValidateFeatures bool
+	ValidateFeaturesImage   string
+}
+
 // MergeManagedPipeline updates importer-managed feature mutators, checksum mutator, and validator
 // on an existing or newly created Kptfile while preserving user-authored mutators and validators.
 func MergeManagedPipeline(
@@ -103,7 +116,23 @@ func MergeManagedPipeline(
 	podChecksumImage string,
 	validateFeaturesImage string,
 ) *Kptfile {
-	kf := existing
+	return MergeManagedPipelineWithOptions(MergePipelineInput{
+		Existing:                existing,
+		PackageName:             pkgName,
+		Description:             description,
+		ManagedMutators:         featureMutators,
+		IncludePodChecksum:      includePodChecksum,
+		PodChecksumImage:        podChecksumImage,
+		IncludeValidateFeatures: len(featureMutators) > 0,
+		ValidateFeaturesImage:   validateFeaturesImage,
+	})
+}
+
+// MergeManagedPipelineWithOptions updates importer-managed mutators and validators while
+// preserving user-authored mutators (including user ApplyFeature mutators) in their exact
+// relative position before or after the managed mutator block.
+func MergeManagedPipelineWithOptions(in MergePipelineInput) *Kptfile {
+	kf := in.Existing
 	if kf == nil {
 		kf = &Kptfile{
 			TypeMeta: kilnv1alpha1.TypeMeta{
@@ -111,7 +140,7 @@ func MergeManagedPipeline(
 				Kind:       KptfileKind,
 			},
 			Metadata: kilnv1alpha1.ObjectMeta{
-				Name: pkgName,
+				Name: in.PackageName,
 			},
 		}
 	}
@@ -123,23 +152,40 @@ func MergeManagedPipeline(
 		kf.Kind = KptfileKind
 	}
 	if kf.Metadata.Name == "" {
-		kf.Metadata.Name = pkgName
+		kf.Metadata.Name = in.PackageName
 	}
-	if description != "" {
+	if in.Description != "" {
 		if kf.Info == nil {
 			kf.Info = &PackageInfo{}
 		}
-		kf.Info.Description = description
+		kf.Info.Description = in.Description
 	}
 
-	var userMutators []Function
+	prevManagedSet := make(map[string]bool, len(in.PreviousManagedMutators))
+	for _, name := range in.PreviousManagedMutators {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			prevManagedSet[trimmed] = true
+		}
+	}
+
+	var beforeManaged []Function
+	var afterManaged []Function
 	var userValidators []Function
+	seenManaged := false
+
 	if kf.Pipeline != nil {
 		for _, fn := range kf.Pipeline.Mutators {
-			if isImporterManagedMutator(fn) {
+			if isManagedMutator(fn, prevManagedSet) {
+				if fn.Name != checksumStepName {
+					seenManaged = true
+				}
 				continue
 			}
-			userMutators = append(userMutators, fn)
+			if seenManaged {
+				afterManaged = append(afterManaged, fn)
+			} else {
+				beforeManaged = append(beforeManaged, fn)
+			}
 		}
 		for _, fn := range kf.Pipeline.Validators {
 			if fn.Name == validateStepName {
@@ -149,21 +195,29 @@ func MergeManagedPipeline(
 		}
 	}
 
-	mutators := make([]Function, 0, len(featureMutators)+len(userMutators)+1)
-	mutators = append(mutators, featureMutators...)
-	mutators = append(mutators, userMutators...)
-	if includePodChecksum {
+	// If the existing Kptfile had no managed mutators (e.g., fresh import or user-only Kptfile),
+	// run importer-managed mutators before user mutators so user mutators can customize rendered output.
+	if !seenManaged {
+		afterManaged = append(beforeManaged, afterManaged...)
+		beforeManaged = nil
+	}
+
+	mutators := make([]Function, 0, len(beforeManaged)+len(in.ManagedMutators)+len(afterManaged)+1)
+	mutators = append(mutators, beforeManaged...)
+	mutators = append(mutators, in.ManagedMutators...)
+	mutators = append(mutators, afterManaged...)
+	if in.IncludePodChecksum {
 		mutators = append(mutators, Function{
 			Name:  checksumStepName,
-			Image: podChecksumImage,
+			Image: in.PodChecksumImage,
 		})
 	}
 
 	validators := make([]Function, 0, len(userValidators)+1)
-	if len(featureMutators) > 0 {
+	if in.IncludeValidateFeatures {
 		validators = append(validators, Function{
 			Name:  validateStepName,
-			Image: validateFeaturesImage,
+			Image: in.ValidateFeaturesImage,
 		})
 	}
 	validators = append(validators, userValidators...)
@@ -180,9 +234,12 @@ func MergeManagedPipeline(
 	return kf
 }
 
-func isImporterManagedMutator(fn Function) bool {
+func isManagedMutator(fn Function, prevManagedSet map[string]bool) bool {
 	if fn.Name == checksumStepName {
 		return true
+	}
+	if len(prevManagedSet) > 0 {
+		return prevManagedSet[fn.Name]
 	}
 	return strings.HasPrefix(fn.Name, managedStepPrefix) && strings.HasPrefix(fn.ConfigPath, "config/")
 }

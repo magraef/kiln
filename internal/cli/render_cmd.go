@@ -13,6 +13,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 	var (
 		isIncludeLocalConfig bool
 		isDecrypt            bool
+		ovFlags              overrideFlags
 	)
 
 	cmd := &cobra.Command{
@@ -25,7 +26,23 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 				return err
 			}
 
-			res, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{})
+			overrides, err := ovFlags.build(pkg)
+			if err != nil {
+				return err
+			}
+
+			var dec secrets.Decrypter
+			if isDecrypt && packageHasEncryptedLocalConfig(pkg) {
+				dec, err = decrypterFactory()
+				if err != nil {
+					return err
+				}
+			}
+
+			res, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
+				Overrides: overrides,
+				Decrypter: dec,
+			})
 			if err != nil {
 				return err
 			}
@@ -36,9 +53,11 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 			}
 
 			if isDecrypt && secrets.HasEncryptedNodes(nodes) {
-				dec, err := decrypterFactory()
-				if err != nil {
-					return err
+				if dec == nil {
+					dec, err = decrypterFactory()
+					if err != nil {
+						return err
+					}
 				}
 				decrypted, cleanup, err := secrets.DecryptNodes(cmd.Context(), dec, nodes)
 				if err != nil {
@@ -57,6 +76,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 		},
 	}
 
+	ovFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVar(
 		&isIncludeLocalConfig,
 		"include-local-config",

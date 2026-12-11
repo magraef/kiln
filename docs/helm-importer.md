@@ -1,8 +1,8 @@
 # Design Document: Helm-to-Package & KRM Function Generator (`kiln import helm`)
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Component:** `internal/importer/helm` (CLI-only, linked into `cmd/kiln`, never `cmd/kilnd`)
-- **Related:** [Root Architecture (`README.md`)](../README.md)
+- **Related:** [Root Architecture (`README.md`)](../README.md) · [Getting Started](getting-started.md) · [Multi-Cluster Reuse & Parameter Propagation](multi-cluster-and-composition.md) · [Built-in KRM Functions Reference](krm-functions-reference.md)
 
 ---
 
@@ -12,13 +12,13 @@ The Helm ecosystem offers thousands of mature Kubernetes charts, yet running Hel
 
 The **Helm-to-Package & KRM Function Generator** (`kiln import helm`) solves both problems while adhering **100% to the [Kpt v1](https://kpt.dev) and [KRM Functions Specification](https://kpt.dev/book/04-using-functions/00-creating-functions)**:
 
-1. **At import / CI time**, it fetches an upstream Helm chart, renders baseline KRM manifests in strict client-only mode, traces how chart `.Values` flow into rendered Kubernetes resources via **Sentinel-Instrumented Differential Rendering**, and generates:
-   - Baseline KRM manifests in `resources/`.
-   - **Generated KRM `FeatureDefinition` blueprints** (`functions/feature-*.yaml`, marked `config.kubernetes.io/local-config: "true"`) encoding OpenAPI v3 + CEL required-parameter validations, conditional KRM resource templates and reversible field mutations.
-   - **Typed KRM `ApplyFeature` `functionConfig` inputs** (`config/*.yaml`, marked `local-config: "true"`) wired directly into `Kptfile`'s `pipeline.mutators`.
-   - A KRM `ImportLock` (`import-lock.yaml`, marked `local-config: "true"`) capturing full provenance and integrity hashes.
+1. **At import / CI time**, it fetches an upstream Helm chart, renders baseline KRM manifests in strict client-only mode, traces how chart `.Values` (and `Release.Name`) flow into rendered Kubernetes resources via **Sentinel-Instrumented Differential Rendering**, and generates:
+   - Baseline KRM manifests in `resources/` (with optional `# kpt-set:` inline setter comments when `--extract-name` or `--extract-param` is used).
+   - **Generated KRM `FeatureDefinition` blueprints** (`functions/feature-*.yaml`, marked `config.kubernetes.io/local-config: "true"`) encoding OpenAPI v3 + CEL required-parameter validations, conditional KRM resource templates (including optional static `crds/` via `--crds-as-feature`) and reversible field mutations.
+   - **Typed KRM `ApplyFeature` `functionConfig` inputs** (`config/*.yaml`, marked `local-config: "true"`) and an optional **base parameter `ConfigMap`** (`config/params.yaml`, `metadata.name: package-params`) wired into `Kptfile`'s `pipeline.mutators`.
+   - A KRM `ImportLock` (`import-lock.yaml`, marked `local-config: "true"`) capturing full provenance, `managedFiles`, `managedMutators`, and integrity hashes.
 2. **At deployment / runtime**, Helm is completely absent. Both `kiln` / `kilnd` (in-memory via Go `kyaml/fn/framework`) and upstream `kpt fn render` (via tiny `FROM scratch` OCI function images) execute the exact same `Kptfile` pipeline.
-3. **On upstream upgrades (`kiln import update`)**, the adapter deterministically regenerates `resources/` and `functions/feature-*.yaml` from `import-lock.yaml` while preserving user `config/*.yaml` parameters and custom `Kptfile` pipeline steps—immediately validating whether the new chart version introduced newly required parameters.
+3. **On upstream upgrades (`kiln import update`)**, the adapter deterministically regenerates only importer-tracked `managedFiles` (`resources/` and `functions/feature-*.yaml`) from `import-lock.yaml` while preserving user `config/*.yaml` feature configs, additively merging `config/params.yaml`, leaving `extra/` and `secrets/` untouched, preserving custom `Kptfile` pipeline steps in their exact relative order, and running full in-memory pipeline validation against the merged package.
 
 ---
 
@@ -134,6 +134,19 @@ Let $R_{\text{base}}$ be the normalized `kyaml` `RNode` map for base values $V_{
 - Static Helm output would leave a stale hash if a KRM function mutates `ConfigMap/grafana`!
 - When `Normalizer` detects `checksum/*` pod annotations matching a package `ConfigMap` or `Secret`, it replaces the static hash annotation with a reference tracked by `ghcr.io/magraef/kiln-fn/pod-checksum:v0.1.0` and appends `pod-checksum` as the final mutator in `Kptfile`.
 
+#### 5. Base Parameter Extraction (`--extract-name`, `--extract-param`)
+- Many Helm values (such as `Release.Name`, `replicaCount`, `global.leaderElection.namespace`, or `fullnameOverride`) are not boolean feature toggles — they are scalar base parameters propagated across many resources.
+- When `--extract-name` or `--extract-param <paramName>:<helmPath>` (or `<helmPath>`) is passed:
+  - `AnnotateBaseParams` (`internal/importer/helm/params.go`) runs **dual-probe sentinel renders** (`kiln-a-*` vs `kiln-b-*` for strings, paired distinct integers/numbers/booleans for typed scalars) and pairs resources across probes so coincidental literals are never misattributed.
+  - Every field that varies deterministically with the probe receives an inline `# kpt-set:` comment directly on the base manifest YAML AST (for example, `name: cert-manager-controller # kpt-set: ${name}-controller`, `replicas: 1 # kpt-set: ${replicas}`, or `- --leader-election-namespace=kube-system # kpt-set: --leader-election-namespace=${leaderElectionNamespace}`).
+  - Kiln generates `config/params.yaml` (`apiVersion: v1`, `kind: ConfigMap`, `metadata.name: package-params`, `config.kubernetes.io/local-config: "true"`) pre-populated with the effective chart defaults, and wires `apply-params` (`ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0`) into `Kptfile`.
+  - Feature mutations (`apply-feature`) preserve all YAML comments (including `# kpt-set:` directives) across AST transformations, so `apply-params` runs reliably after `feature-*` mutators.
+
+#### 6. Static `crds/` Directory as a Toggleable Feature (`--crds-as-feature`)
+- Charts that render CRDs from `templates/` behind a boolean toggle (like `cert-manager`'s `crds.enabled`) automatically receive a `crds` feature.
+- Charts that ship static CRDs inside their `crds/` directory normally emit them into `resources/crds/`. Passing `--crds-as-feature` wraps those static CRDs into `functions/feature-crds.yaml` + `config/crds.yaml` (`enabled: true` by default), enabling a single package to install CRDs on Cluster A while disabling them on Cluster B.
+- When a feature toggles individual map keys (such as `cert-manager`'s `crds.keep: false` removing `helm.sh/resource-policy` and `kiln.dev/prune`), `Generator` emits per-key removal patches (`metadata.annotations["helm.sh/resource-policy"]`) rather than wiping the entire `metadata.annotations` map.
+
 ---
 
 ### 4.5 Stage 5 — KRM Normalization & Helm Hook Translation (`Normalizer`)
@@ -141,14 +154,15 @@ Let $R_{\text{base}}$ be the normalized `kyaml` `RNode` map for base values $V_{
 Every `RNode` passes through deterministic sanitization:
 
 1. **Multi-doc splitting & empty-node pruning:** Splits `---` streams, discards blank/comment-only YAML outputs and drops `NOTES.txt`.
-2. **Helm metadata cleanup:**
+2. **Helm metadata cleanup & prune-protection mapping:**
    - Strips `app.kubernetes.io/managed-by: Helm`, `heritage: Helm` and `helm.sh/chart` labels so cluster tools never confuse Kiln SSA objects with Helm releases (and minor version bumps don't touch every unchanged resource's labels).
    - Retains semantic labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `app.kubernetes.io/component`).
+   - Maps `helm.sh/resource-policy: keep` to `kiln.dev/prune: disabled` so Helm-protected resources (like `cert-manager` CRDs) remain protected from Kiln pruning too.
 3. **Helm Hook Mapping:**
 
    | Helm Hook Annotation | Default Importer Action | Rationale |
    |---|---|---|
-   | `test`, `test-success`, `test-failure` | **Drop** (or extract to `feature-tests` with `enabled: false` via `--include-tests`) | Test pods must not run on every GitOps reconciliation |
+   | `test`, `test-success`, `test-failure` | **Drop** (or retain via `--include-tests`) | Test pods must not run on every GitOps reconciliation |
    | `crd-install` | Strip hook annotation; write to `resources/crds/` (Wave `-10`) | Handled natively by Kiln's CRD-first SSA wave |
    | `pre-install`, `pre-upgrade` | Map to `kiln.dev/apply-wave: "-5"`, strip `helm.sh/hook*` | Runs and becomes healthy before Wave `0` workloads |
    | `post-install`, `post-upgrade` | Map to `kiln.dev/apply-wave: "5"`, strip `helm.sh/hook*` | Runs after Wave `0` workloads become healthy |
@@ -324,8 +338,15 @@ renderOptions:
   kubeVersion: v1.32.0
   apiVersions: []
   includeCRDs: true
+  crdsAsFeature: false
+  extractReleaseName: true
   hookPolicy: translate
   baseValues: {}
+  paramSpecs:
+    replicas:
+      helmPath: replicas
+      type: integer
+      default: 1
   featureSpecs:
     ingress:
       enableValues:
@@ -368,6 +389,18 @@ integrity:
     - resources/
     - functions/feature-ingress.yaml
     - functions/feature-persistence.yaml
+  managedFiles:
+    - functions/feature-ingress.yaml
+    - functions/feature-persistence.yaml
+    - resources/configmap-grafana.yaml
+    - resources/deployment-grafana.yaml
+    - resources/namespace-monitoring.yaml
+    - resources/service-grafana.yaml
+    - resources/serviceaccount-grafana.yaml
+  managedMutators:
+    - feature-ingress
+    - feature-persistence
+    - apply-params
 ```
 
 > **Security rule:** Encrypted values files (`--values secrets/import-values.enc.yaml`) are recorded only by relative file path (`baseValuesFiles`), never serialized in plaintext into `import-lock.yaml`.
@@ -381,11 +414,10 @@ How does Kiln keep `kilnd` ultra-lightweight (~25–50 MiB RAM, zero containers)
 1. **Shared `sigs.k8s.io/kustomize/kyaml/fn/framework` Implementation:**
    - `internal/krmfn/applyfeature` implements the standard Kpt `framework.ResourceListProcessor` interface in pure Go.
 2. **In-Process Fast Path (`kiln` & `kilnd`):**
-   - `internal/krmfn/registry` maps `ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0` (as well as `pod-checksum`, `validate-features`, `set-namespace`, `set-labels`, `apply-replacements`, `search-replace`) directly to the compiled-in Go `ResourceListProcessor`.
+   - `internal/krmfn/registry` maps `ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0` (as well as `pod-checksum`, `validate-features`, `set-namespace`, `set-labels`, `set-annotations`, `search-replace`, `apply-replacements`, `apply-setters`) directly to the compiled-in Go `ResourceListProcessor`.
    - Executing a `Kptfile` pipeline inside `kilnd` is a pure in-memory Go function call over `[]*yaml.RNode`—zero container pulls, zero DinD sidecars, zero YAML re-serialization between pipeline stages.
-3. **Standalone Kpt CLI Parity (`cmd/kiln-fn/*` & `kiln fn pack`):**
-   - Thin `main.go` wrappers under `cmd/kiln-fn/*` wrap the exact same `internal/krmfn/*` packages with `framework/command.Build(...)`, compiling into tiny ~6 MiB static binaries published as `FROM scratch` OCI images for users running `kpt fn render`.
-   - Optionally, `kiln fn pack ./packages/grafana --feature ingress --image registry.example.com/krm-fns/grafana-ingress:v1` embeds `feature-ingress.yaml` directly into a standalone, self-contained KRM function image or `.wasm` module for organization-wide Kpt function catalogs.
+3. **Upstream `kpt fn render` Compatibility:**
+   - Every generated `Kptfile` uses standard `kpt.dev/v1` syntax and official `ghcr.io/kptdev/krm-functions-catalog/*` / `ghcr.io/magraef/kiln-fn/*` image references, and every package-local config carries `config.kubernetes.io/local-config: "true"`.
 
 ---
 
@@ -399,18 +431,18 @@ kiln import update ./packages/grafana --version 8.9.0
 
 | Path | Owner | Behavior on `kiln import update` |
 |---|---|---|
-| `resources/**` | Importer | Verified against `managedTreeHash`, wiped and cleanly regenerated |
-| `functions/feature-*.yaml` (in `managedPaths`) | Importer | Verified against `managedTreeHash` and regenerated via Sentinel Renderer |
-| `import-lock.yaml` | Importer | Updated with new `version`, `digest` and `managedTreeHash` |
+| Files listed in `integrity.managedFiles` (`resources/**`, `functions/feature-*.yaml`) | Importer | Verified against `managedTreeHash`, only previously tracked managed files are removed and regenerated (empty subdirs pruned); legacy lockfiles without `managedFiles` fall back to `managedPaths` |
+| `import-lock.yaml` | Importer | Updated with new `version`, `digest`, `managedFiles`, `managedMutators`, and `managedTreeHash` |
 | `config/*.yaml` (`ApplyFeature`) | **User** | **Never overwritten**—user `enabled` flags and `params` stay intact |
-| `Kptfile` | **Merged AST** | Importer-managed feature mutator entries are kept in sync; user-added Kpt mutators/validators and ordering are preserved |
-| Custom `functions/**`, `secrets/**` | **User** | **Never touched** |
+| `config/params.yaml` (`ConfigMap/package-params`) | **Additive merge** | Existing user values are preserved verbatim; any newly introduced upstream parameter keys are appended with their chart defaults |
+| `Kptfile` | **Merged AST** | Importer-tracked mutators (recorded in `integrity.managedMutators`) are refreshed in place; user-authored mutators (even ones named `feature-*`!) and validators keep their exact relative position (before vs after the managed block) |
+| `extra/**`, `secrets/**`, custom `functions/**` | **User** | **Never touched** |
 
 ### Upgrade Safety Checks
 
-1. **Tamper check (`managedTreeHash`):** Refuses to overwrite manual edits in `resources/` or `functions/feature-*.yaml` unless `--force` is specified.
-2. **Full `Kptfile` Pipeline Post-Update Verification:** Immediately runs the updated `Kptfile` pipeline in memory against the user's existing `config/*.yaml` files:
-   - If chart `8.9.0` added a new required parameter on an enabled feature or renamed a target resource referenced by a user's custom Kpt mutator, `kiln import update` surfaces structured KRM `Result` diagnostics right away.
+1. **Tamper check (`managedTreeHash`):** Refuses to overwrite manual edits in importer-managed files unless `--force` is specified. The error message guides users to place custom manifests in `extra/` or `secrets/`.
+2. **Full `Kptfile` Pipeline Post-Update Verification (Normal & `--dry-run`):** Before returning (and without writing files in `--dry-run` mode), `kiln import update` constructs an in-memory overlay of the regenerated managed files + existing preserved user files (`config/`, `extra/`, `secrets/`, merged `Kptfile`) and runs the full `pipeline.Runner`:
+   - If the new chart version added a required parameter on an enabled feature or renamed a target resource referenced by a user's `apply-replacements` / custom mutator, `kiln import update` surfaces structured KRM `Result` diagnostics immediately.
 
 ---
 
@@ -432,14 +464,16 @@ Outputs detected CRDs, hooks, non-deterministic templates (if any) and candidate
 By default (`--auto-features=true`), `kiln import helm` automatically discovers and extracts all active boolean chart feature toggles into KRM `FeatureDefinition` and `ApplyFeature` resources:
 
 ```bash
-# Automatic discovery & extraction of all chart features:
+# OCI chart with auto-features + base parameter extraction:
 kiln import helm \
-  --repo https://argoproj.github.io/argo-helm \
-  --chart argo-cd \
-  --namespace argocd \
-  --output ./packages/argocd
+  --chart oci://quay.io/jetstack/charts/cert-manager \
+  --namespace cert-manager \
+  --extract-name \
+  --extract-param replicas:replicaCount \
+  --extract-param leaderElectionNamespace:global.leaderElection.namespace \
+  --output ./packages/cert-manager
 
-# Or extract only specific features via --extract-feature (or disable extraction via --auto-features=false):
+# Or extract specific features + wrap static crds/ as a feature:
 kiln import helm \
   --repo https://grafana.github.io/helm-charts \
   --chart grafana \
@@ -447,14 +481,15 @@ kiln import helm \
   --namespace monitoring \
   --extract-feature ingress \
   --extract-feature persistence \
+  --crds-as-feature \
   --output ./packages/grafana
 ```
 
 ### 3. Configure features via CLI (or edit `config/*.yaml` directly)
 
 ```bash
-# Inspect generated KRM feature schemas & required parameters
-kiln feature inspect ./packages/grafana ingress
+# List generated KRM features, current state, and parameter schemas
+kiln feature list ./packages/grafana
 
 # Enable feature (validates required parameters immediately against FeatureDefinition)
 kiln feature enable ./packages/grafana ingress \
@@ -472,20 +507,22 @@ internal/
 ├── importer/
 │   ├── importer.go            # Common Adapter interface (CLI-only)
 │   └── helm/
-│       ├── adapter.go         # Orchestrates Fetch -> Analyze -> Render -> Generate -> Write
+│       ├── adapter.go         # Orchestrates Fetch -> Analyze -> Render -> Generate -> Validate -> Write
 │       ├── fetcher.go         # HTTP repo + OCI puller + SHA-256 digest verifier
 │       ├── analyzer.go        # values.schema.json, @param comments & Go template AST scanner
 │       ├── sentinels.go       # Typed sentinel generator & dual-probe numeric tracer
 │       ├── renderer.go        # Client-only Helm engine.Engine, CRD collector & determinism check
-│       ├── generator.go       # AST differ -> FeatureDefinition + ApplyFeature KRM emitter
-│       ├── normalizer.go      # kyaml RNode sanitizer, hook wave mapper & checksum detector
+│       ├── generator.go       # AST differ -> FeatureDefinition + ApplyFeature KRM emitter (+ static crds/)
+│       ├── params.go          # Dual-probe base parameter tracer -> # kpt-set: comments & config/params.yaml
+│       ├── normalizer.go      # kyaml RNode sanitizer, hook wave mapper, prune policy & checksum detector
 │       ├── lockfile.go        # ImportLock (local-config) serializer & managedTreeHash guard
-│       └── writer.go          # KRM-identity file naming & Kptfile pipeline merger
+│       └── writer.go          # KRM-identity file naming, additive params merge & Kptfile pipeline merger
 └── krmfn/
-    ├── registry/              # Maps OCI function URIs -> in-process Go / WASM processors
+    ├── registry/              # Maps OCI function URIs -> in-process Go processors
     ├── applyfeature/          # kyaml/fn/framework processor for ApplyFeature + FeatureDefinition
     ├── checksum/              # Recomputes pod template ConfigMap/Secret hash annotations
-    └── catalog/               # Native Go set-namespace, set-labels, apply-replacements, search-replace
+    ├── validate/              # Validates ApplyFeature configs & checks unresolved placeholders
+    └── catalog/               # Native Go set-namespace, set-labels, set-annotations, search-replace, apply-replacements, apply-setters
 ```
 
 ### Enforcing Zero Controller Bloat

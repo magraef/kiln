@@ -165,7 +165,15 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "PackageLoadFailed", err)
 	}
 
-	// 7. Convert configOverrides and execute in-memory Kptfile pipeline.
+	// 7. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
+	//    pipeline inputs and rendered live Secrets can be decrypted ephemerally in memory.
+	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
+	if err != nil {
+		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "DecryptionSetupFailed", err)
+	}
+	defer cleanupDec()
+
+	// 8. Convert configOverrides and execute in-memory Kptfile pipeline.
 	overrides, err := parseConfigOverrides(pd.Spec.ConfigOverrides)
 	if err != nil {
 		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "InvalidConfigOverride", err)
@@ -174,18 +182,14 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if runner == nil {
 		runner = pipeline.New()
 	}
-	runRes, err := runner.Run(ctx, pkg, pipeline.RunOptions{Overrides: overrides})
+	runRes, err := runner.Run(ctx, pkg, pipeline.RunOptions{
+		Overrides: overrides,
+		Decrypter: decrypter,
+	})
 	if err != nil {
 		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "PipelineFailed", err)
 	}
 	rendered := pkgmodel.StripLocalConfig(runRes.Items)
-
-	// 8. Fetch optional SOPS age key on demand via cacheless APIReader.
-	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
-	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "DecryptionSetupFailed", err)
-	}
-	defer cleanupDec()
 
 	// 9. Apply ordered SSA waves, wait for kstatus health, and prune orphans.
 	if r.ApplyClient == nil {
@@ -506,9 +510,11 @@ func parseConfigOverrides(specs []kilnv1alpha1.ConfigOverrideSpec) ([]pkgmodel.C
 			}
 		}
 		out = append(out, pkgmodel.ConfigOverride{
-			Kind:  spec.Kind,
-			Name:  spec.Name,
-			Patch: patchMap,
+			APIVersion: spec.APIVersion,
+			Kind:       spec.Kind,
+			Name:       spec.Name,
+			Namespace:  spec.Namespace,
+			Patch:      patchMap,
 		})
 	}
 	return out, nil

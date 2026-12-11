@@ -77,17 +77,20 @@ type Upstream struct {
 
 // RenderOptions stores the deterministic Helm rendering inputs replayed on `kiln import update`.
 type RenderOptions struct {
-	ReleaseName     string                 `json:"releaseName"`
-	Namespace       string                 `json:"namespace,omitempty"`
-	CreateNamespace bool                   `json:"createNamespace"`
-	KubeVersion     string                 `json:"kubeVersion"`
-	APIVersions     []string               `json:"apiVersions,omitempty"`
-	IncludeCRDs     bool                   `json:"includeCRDs"`
-	IncludeTests    bool                   `json:"includeTests,omitempty"`
-	HookPolicy      string                 `json:"hookPolicy"`
-	BaseValues      map[string]any         `json:"baseValues,omitempty"`
-	BaseValuesFiles []string               `json:"baseValuesFiles,omitempty"`
-	FeatureSpecs    map[string]FeatureSpec `json:"featureSpecs,omitempty"`
+	ReleaseName        string                 `json:"releaseName"`
+	Namespace          string                 `json:"namespace,omitempty"`
+	CreateNamespace    bool                   `json:"createNamespace"`
+	KubeVersion        string                 `json:"kubeVersion"`
+	APIVersions        []string               `json:"apiVersions,omitempty"`
+	IncludeCRDs        bool                   `json:"includeCRDs"`
+	CRDsAsFeature      bool                   `json:"crdsAsFeature,omitempty"`
+	IncludeTests       bool                   `json:"includeTests,omitempty"`
+	HookPolicy         string                 `json:"hookPolicy"`
+	BaseValues         map[string]any         `json:"baseValues,omitempty"`
+	BaseValuesFiles    []string               `json:"baseValuesFiles,omitempty"`
+	FeatureSpecs       map[string]FeatureSpec `json:"featureSpecs,omitempty"`
+	ParamSpecs         map[string]ParamSpec   `json:"paramSpecs,omitempty"`
+	ExtractReleaseName bool                   `json:"extractReleaseName,omitempty"`
 }
 
 // FeatureSpec records how an extracted Helm capability maps to `.Values` during differential rendering.
@@ -115,8 +118,10 @@ type ParamSpec struct {
 	DependsOn   []string `json:"dependsOn,omitempty"`
 }
 
-// LockIntegrity records cryptographic checksums over importer-managed package files.
+// LockIntegrity records cryptographic checksums and ownership metadata over importer-managed package files.
 type LockIntegrity struct {
 	ManagedTreeHash string   `json:"managedTreeHash"`
 	ManagedPaths    []string `json:"managedPaths"`
+	ManagedFiles    []string `json:"managedFiles,omitempty"`
+	ManagedMutators []string `json:"managedMutators,omitempty"`
 }

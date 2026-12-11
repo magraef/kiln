@@ -67,18 +67,23 @@ func NodesToUnstructured(nodes []*yaml.RNode) ([]*unstructured.Unstructured, err
 }
 
 // GroupIntoWaves sorts objects deterministically into ascending waves.
+// Custom Resources whose API group is defined by a CustomResourceDefinition in the same package
+// automatically default to wave 10 (after wave 0 workloads/webhooks and wave 5 post-install hooks)
+// unless an explicit `kiln.dev/apply-wave` annotation is set.
 // Within each wave, objects tie-break deterministically by (Group, Kind, Namespace, Name).
 func GroupIntoWaves(objs []*unstructured.Unstructured) []Wave {
 	if len(objs) == 0 {
 		return []Wave{}
 	}
 
+	crdGroups := collectCRDGroups(objs)
+
 	byWave := map[int][]*unstructured.Unstructured{}
 	for _, obj := range objs {
 		if obj == nil {
 			continue
 		}
-		w := inventory.WaveForObject(obj)
+		w := inventory.WaveForObjectWithCRDGroups(obj, crdGroups)
 		byWave[w] = append(byWave[w], obj)
 	}
 
@@ -100,6 +105,21 @@ func GroupIntoWaves(objs []*unstructured.Unstructured) []Wave {
 		})
 	}
 	return waves
+}
+
+func collectCRDGroups(objs []*unstructured.Unstructured) map[string]bool {
+	groups := map[string]bool{}
+	for _, obj := range objs {
+		if obj == nil || obj.GetKind() != "CustomResourceDefinition" {
+			continue
+		}
+		if group, found, err := unstructured.NestedString(obj.Object, "spec", "group"); err == nil && found {
+			if trimmed := strings.TrimSpace(group); trimmed != "" {
+				groups[trimmed] = true
+			}
+		}
+	}
+	return groups
 }
 
 func compareObjects(a, b *unstructured.Unstructured) bool {

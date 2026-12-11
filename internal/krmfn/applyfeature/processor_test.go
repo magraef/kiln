@@ -329,6 +329,84 @@ func TestApplyMutation_QuotedKeysAndIndexedSelectors(t *testing.T) {
 	}
 }
 
+func TestApplyFeature_PreservesYAMLCommentsAcrossMutations(t *testing.T) {
+	t.Parallel()
+
+	dep := mustParseNode(t, `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cm-cert-manager # kpt-set: ${name}-cert-manager
+  namespace: cert-manager
+spec:
+  replicas: 1 # kpt-set: ${replicas}
+  template:
+    metadata:
+      annotations: {}
+    spec:
+      containers:
+        - name: controller
+          args:
+            - --v=2
+            - --leader-election-namespace=kube-system # kpt-set: --leader-election-namespace=${leaderElectionNamespace}
+`, "resources/deployment.yaml")
+
+	def := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: prometheus
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: cm-cert-manager
+        namespace: cert-manager
+      op: set
+      path: spec.template.metadata.annotations
+      value:
+        prometheus.io/scrape: "true"
+`, "functions/feature-prometheus.yaml")
+
+	cfg := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: prometheus
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-prometheus.yaml
+  enabled: true
+`, "config/prometheus.yaml")
+
+	rl := &framework.ResourceList{
+		Items:          []*yaml.RNode{dep, def, cfg},
+		FunctionConfig: cfg,
+	}
+	if err := applyfeature.New().Process(rl); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(rl.Results) != 0 {
+		t.Fatalf("unexpected results: %+v", rl.Results)
+	}
+
+	rendered, err := rl.Items[0].String()
+	if err != nil {
+		t.Fatalf("String: %v", err)
+	}
+	for _, want := range []string{
+		"# kpt-set: ${name}-cert-manager",
+		"# kpt-set: ${replicas}",
+		"# kpt-set: --leader-election-namespace=${leaderElectionNamespace}",
+		`prometheus.io/scrape: "true"`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("expected %q to be preserved after mutation, got:\n%s", want, rendered)
+		}
+	}
+}
+
 func mustParseNode(t *testing.T, raw, relPath string) *yaml.RNode {
 	t.Helper()
 	n, err := yaml.Parse(raw)

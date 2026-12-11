@@ -90,9 +90,13 @@ spec:
                       - name
                       - patch
                     properties:
+                      apiVersion:
+                        type: string
                       kind:
                         type: string
                       name:
+                        type: string
+                      namespace:
                         type: string
                       patch:
                         type: object

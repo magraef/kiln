@@ -119,3 +119,72 @@ data:
 		t.Errorf("expected replaced image v2.0.0, got %v (err=%v)", imgNode, err)
 	}
 }
+
+func TestSetNamespace_WebhooksCRDAndAPIService(t *testing.T) {
+	t.Parallel()
+
+	vwc, _ := yaml.Parse(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: cert-manager-webhook
+webhooks:
+  - name: webhook.cert-manager.io
+    clientConfig:
+      service:
+        name: cert-manager-webhook
+        namespace: cert-manager
+  - name: external.example.io
+    clientConfig:
+      url: https://external.example.io
+`)
+	crd, _ := yaml.Parse(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: certificates.cert-manager.io
+spec:
+  conversion:
+    strategy: Webhook
+    webhook:
+      clientConfig:
+        service:
+          name: cert-manager-webhook
+          namespace: cert-manager
+`)
+	apiSvc, _ := yaml.Parse(`apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1.metrics.k8s.io
+spec:
+  service:
+    name: metrics-server
+    namespace: kube-system
+`)
+	nsCfg, _ := yaml.Parse(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: set-ns
+data:
+  namespace: platform-certs
+`)
+
+	rl := &framework.ResourceList{
+		Items:          []*yaml.RNode{vwc, crd, apiSvc},
+		FunctionConfig: nsCfg,
+	}
+	if err := catalog.NewSetNamespace().Process(rl); err != nil {
+		t.Fatalf("set-namespace failed: %v", err)
+	}
+
+	if got := vwc.GetNamespace(); got != "" {
+		t.Errorf("expected VWC metadata.namespace empty, got %q", got)
+	}
+	if got := yaml.GetValue(mustLookup(t, vwc, "webhooks", "0", "clientConfig", "service", "namespace")); got != "platform-certs" {
+		t.Errorf("expected VWC webhook[0] service namespace platform-certs, got %q", got)
+	}
+	if got := yaml.GetValue(mustLookup(t, crd, "spec", "conversion", "webhook", "clientConfig", "service", "namespace")); got != "platform-certs" {
+		t.Errorf("expected CRD conversion webhook service namespace platform-certs, got %q", got)
+	}
+	if got := yaml.GetValue(mustLookup(t, apiSvc, "spec", "service", "namespace")); got != "platform-certs" {
+		t.Errorf("expected APIService service namespace platform-certs, got %q", got)
+	}
+}

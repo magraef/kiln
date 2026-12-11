@@ -41,8 +41,11 @@ type importHelmFlags struct {
 	valuesFiles       []string
 	setValues         []string
 	extractFeatures   []string
+	extractParams     []string
+	extractName       bool
 	autoFeatures      bool
 	skipCRDs          bool
+	crdsAsFeature     bool
 	includeTests      bool
 	hookPolicy        string
 	nonDetPolicy      string
@@ -86,8 +89,11 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	f.StringArrayVarP(&flags.valuesFiles, "values", "f", nil, "Base Helm values YAML files")
 	f.StringArrayVar(&flags.setValues, "set", nil, "Base Helm value overrides (key1=val1,key2=val2)")
 	f.StringArrayVar(&flags.extractFeatures, "extract-feature", nil, "Extract specific chart feature into KRM FeatureDefinition (<name> or <name>:<key=val,...>)")
+	f.StringArrayVar(&flags.extractParams, "extract-param", nil, "Trace a base Helm value into # kpt-set: setters and config/params.yaml (<paramName>:<helmPath> or <helmPath>)")
+	f.BoolVar(&flags.extractName, "extract-name", false, "Trace Helm Release.Name across base resources as a # kpt-set: ${name} setter in config/params.yaml")
 	f.BoolVar(&flags.autoFeatures, "auto-features", true, "Automatically discover and extract chart feature toggles into KRM functions")
 	f.BoolVar(&flags.skipCRDs, "skip-crds", false, "Do not extract CRDs from chart crds/ directories")
+	f.BoolVar(&flags.crdsAsFeature, "crds-as-feature", false, "Wrap static chart crds/ directory resources into a toggleable crds feature (config/crds.yaml)")
 	f.BoolVar(&flags.includeTests, "include-tests", false, "Retain Helm test hook resources")
 	f.StringVar(&flags.hookPolicy, "hook-policy", "translate", "Helm hook policy: translate | strip | fail")
 	f.StringVar(&flags.nonDetPolicy, "on-nondeterministic", "warn", "Policy for non-deterministic templates: warn | error | ignore")
@@ -126,6 +132,15 @@ func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm
 		features[fi.Name] = fi
 	}
 
+	params := map[string]helm.ParamInput{}
+	for _, rawParam := range flags.extractParams {
+		pName, pInput, err := parseExtractParamFlag(rawParam)
+		if err != nil {
+			return helm.Spec{}, err
+		}
+		params[pName] = pInput
+	}
+
 	autoExtract := flags.autoFeatures
 	if len(features) > 0 && !autoFeaturesChanged {
 		// Explicit --extract-feature flags act as a targeted selection unless --auto-features is also explicitly set.
@@ -147,16 +162,39 @@ func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm
 		KubeVersion:          flags.kubeVersion,
 		APIVersions:          flags.apiVersions,
 		SkipCRDs:             flags.skipCRDs,
+		CRDsAsFeature:        flags.crdsAsFeature,
 		IncludeTests:         flags.includeTests,
 		HookPolicy:           hookPolicy,
 		NonDetPolicy:         nonDetPolicy,
 		BaseValues:           baseValues,
 		ValuesFiles:          flags.valuesFiles,
 		Features:             features,
+		Params:               params,
+		ExtractReleaseName:   flags.extractName,
 		AutoExtractFeatures:  autoExtract,
 		IsStrict:             flags.isStrict,
 		KeepOriginAnnotation: flags.keepOriginAnno,
 	}, nil
+}
+
+func parseExtractParamFlag(raw string) (string, helm.ParamInput, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", helm.ParamInput{}, fmt.Errorf("cli: empty --extract-param value")
+	}
+	colonIdx := strings.IndexByte(trimmed, ':')
+	if colonIdx < 0 {
+		return trimmed, helm.ParamInput{HelmPath: trimmed}, nil
+	}
+	name := strings.TrimSpace(trimmed[:colonIdx])
+	helmPath := strings.TrimSpace(trimmed[colonIdx+1:])
+	if name == "" || helmPath == "" {
+		return "", helm.ParamInput{}, fmt.Errorf(
+			"cli: invalid --extract-param %q (expected <paramName>:<helmPath> or <helmPath>)",
+			raw,
+		)
+	}
+	return name, helm.ParamInput{HelmPath: helmPath}, nil
 }
 
 func parseExtractFeatureFlag(raw string) (helm.FeatureInput, error) {

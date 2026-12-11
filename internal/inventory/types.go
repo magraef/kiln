@@ -98,14 +98,31 @@ func ComputeSpecHash(obj *unstructured.Unstructured) (string, error) {
 	return hex.EncodeToString(sum[:8]), nil
 }
 
+// DefaultWaveForPackageCR is the default apply wave for Custom Resources whose API group
+// is defined by a CustomResourceDefinition included in the same package (runs after wave 0
+// controllers/webhooks and wave 5 post-install hooks).
+const DefaultWaveForPackageCR = 10
+
 // WaveForObject returns the effective apply wave integer for a Kubernetes object.
 func WaveForObject(obj *unstructured.Unstructured) int {
+	return WaveForObjectWithCRDGroups(obj, nil)
+}
+
+// WaveForObjectWithCRDGroups returns the effective apply wave integer for a Kubernetes object,
+// defaulting Custom Resources whose API group is declared in crdGroups to wave 10 unless an
+// explicit `kiln.dev/apply-wave` annotation is present.
+func WaveForObjectWithCRDGroups(obj *unstructured.Unstructured, crdGroups map[string]bool) int {
 	if obj == nil {
 		return 0
 	}
 	if raw := strings.TrimSpace(obj.GetAnnotations()[kilnv1alpha1.AnnotationApplyWave]); raw != "" {
 		if w, err := strconv.Atoi(raw); err == nil {
 			return w
+		}
+	}
+	if obj.GetKind() != "CustomResourceDefinition" && len(crdGroups) > 0 {
+		if group := obj.GroupVersionKind().Group; group != "" && crdGroups[group] {
+			return DefaultWaveForPackageCR
 		}
 	}
 	return DefaultWaveForKind(obj.GetKind())

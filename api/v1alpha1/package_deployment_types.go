@@ -21,9 +21,11 @@ type NamespacedNameRef struct {
 
 // ConfigOverrideSpec defines an in-memory patch targeting an ApplyFeature or local-config functionConfig.
 type ConfigOverrideSpec struct {
-	Kind  string               `json:"kind"`
-	Name  string               `json:"name"`
-	Patch runtime.RawExtension `json:"patch"`
+	APIVersion string               `json:"apiVersion,omitempty"`
+	Kind       string               `json:"kind"`
+	Name       string               `json:"name"`
+	Namespace  string               `json:"namespace,omitempty"`
+	Patch      runtime.RawExtension `json:"patch"`
 }
 
 // DecryptionSpec configures ephemeral in-memory secret decryption during reconciliation.

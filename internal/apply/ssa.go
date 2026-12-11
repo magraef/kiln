@@ -133,6 +133,7 @@ func (e *Engine) Apply(ctx context.Context, nodes []*yaml.RNode, opts Options) (
 			if err != nil {
 				return res, err
 			}
+			entry.Wave = wave.Number
 			res.Inventory = append(res.Inventory, entry)
 		}
 

@@ -18,6 +18,7 @@ const (
 	helmHookAnnotation             = "helm.sh/hook"
 	helmHookWeightAnnotation       = "helm.sh/hook-weight"
 	helmHookDeletePolicyAnnotation = "helm.sh/hook-delete-policy"
+	helmResourcePolicyAnnotation   = "helm.sh/resource-policy"
 	helmChartLabel                 = "helm.sh/chart"
 	managedByLabel                 = "app.kubernetes.io/managed-by"
 	legacyHeritageLabel            = "heritage"
@@ -39,6 +40,7 @@ type NormalizeOptions struct {
 // NormalizedSet holds a deterministic KRM resource map alongside normalization diagnostics and metadata.
 type NormalizedSet struct {
 	Resources          map[ResourceKey]*yaml.RNode
+	StaticCRDKeys      map[ResourceKey]bool
 	HooksFound         []HookInfo
 	TestResources      map[ResourceKey]*yaml.RNode
 	HasChecksumTargets bool
@@ -48,6 +50,7 @@ type NormalizedSet struct {
 // NormalizeRender parses raw Helm output and CRDs into sanitized, canonically ordered KRM RNodes.
 func NormalizeRender(raw *RawRenderOutput, opts NormalizeOptions) (*NormalizedSet, error) {
 	resMap := map[ResourceKey]*yaml.RNode{}
+	staticCRDKeys := map[ResourceKey]bool{}
 	testMap := map[ResourceKey]*yaml.RNode{}
 	var hooksFound []HookInfo
 	var diags []importer.Diagnostic
@@ -67,6 +70,7 @@ func NormalizeRender(raw *RawRenderOutput, opts NormalizeOptions) (*NormalizedSe
 			}
 			canonicalizeTopLevelOrder(node)
 			resMap[key] = node
+			staticCRDKeys[key] = true
 		}
 	}
 
@@ -121,6 +125,7 @@ func NormalizeRender(raw *RawRenderOutput, opts NormalizeOptions) (*NormalizedSe
 
 	return &NormalizedSet{
 		Resources:          resMap,
+		StaticCRDKeys:      staticCRDKeys,
 		HooksFound:         hooksFound,
 		TestResources:      testMap,
 		HasChecksumTargets: hasChecksum,
@@ -309,12 +314,25 @@ func cleanNodeMetadata(node *yaml.RNode, opts NormalizeOptions) {
 		_ = node.SetLabels(labels)
 	}
 
+	annos := node.GetAnnotations()
+	annosChanged := false
+	if strings.EqualFold(strings.TrimSpace(annos[helmResourcePolicyAnnotation]), "keep") {
+		if annos == nil {
+			annos = map[string]string{}
+		}
+		if _, exists := annos[kilnv1alpha1.AnnotationPrune]; !exists {
+			annos[kilnv1alpha1.AnnotationPrune] = "disabled"
+			annosChanged = true
+		}
+	}
 	if opts.KeepOriginAnnotation && opts.ChartOrigin != "" {
-		annos := node.GetAnnotations()
 		if annos == nil {
 			annos = map[string]string{}
 		}
 		annos[upstreamChartAnnotation] = opts.ChartOrigin
+		annosChanged = true
+	}
+	if annosChanged {
 		_ = node.SetAnnotations(annos)
 	}
 

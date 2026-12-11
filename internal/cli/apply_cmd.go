@@ -52,6 +52,7 @@ func newDiffCommand(
 		isPrune     bool
 		isForce     bool
 		isExitCode  bool
+		ovFlags     overrideFlags
 	)
 
 	cmd := &cobra.Command{
@@ -64,13 +65,28 @@ func newDiffCommand(
 				return err
 			}
 
-			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{})
+			overrides, err := ovFlags.build(pkg)
 			if err != nil {
 				return err
 			}
 
 			var dec secrets.Decrypter
-			if secrets.HasEncryptedNodes(runRes.Items) {
+			if packageHasEncryptedLocalConfig(pkg) {
+				dec, err = decrypterFactory()
+				if err != nil {
+					return err
+				}
+			}
+
+			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
+				Overrides: overrides,
+				Decrypter: dec,
+			})
+			if err != nil {
+				return err
+			}
+
+			if dec == nil && secrets.HasEncryptedNodes(runRes.Items) {
 				dec, err = decrypterFactory()
 				if err != nil {
 					return err
@@ -108,6 +124,7 @@ func newDiffCommand(
 	}
 
 	f := cmd.Flags()
+	ovFlags.bind(f)
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
@@ -133,6 +150,7 @@ func newApplyCommand(
 		timeout          time.Duration
 		isForce          bool
 		isDryRun         bool
+		ovFlags          overrideFlags
 	)
 
 	cmd := &cobra.Command{
@@ -145,13 +163,28 @@ func newApplyCommand(
 				return err
 			}
 
-			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{})
+			overrides, err := ovFlags.build(pkg)
 			if err != nil {
 				return err
 			}
 
 			var dec secrets.Decrypter
-			if secrets.HasEncryptedNodes(runRes.Items) {
+			if packageHasEncryptedLocalConfig(pkg) {
+				dec, err = decrypterFactory()
+				if err != nil {
+					return err
+				}
+			}
+
+			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
+				Overrides: overrides,
+				Decrypter: dec,
+			})
+			if err != nil {
+				return err
+			}
+
+			if dec == nil && secrets.HasEncryptedNodes(runRes.Items) {
 				dec, err = decrypterFactory()
 				if err != nil {
 					return err
@@ -190,6 +223,7 @@ func newApplyCommand(
 	}
 
 	f := cmd.Flags()
+	ovFlags.bind(f)
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
@@ -283,7 +317,7 @@ func resolvePackageIdentity(pkg *pkgmodel.Package, flagNamespace string) (invNam
 
 	ns := strings.TrimSpace(flagNamespace)
 	if ns == "" && pkg != nil {
-		for _, n := range pkg.Resources {
+		for _, n := range collectAllPackageResources(pkg) {
 			if n == nil || pkgmodel.IsLocalConfig(n) {
 				continue
 			}

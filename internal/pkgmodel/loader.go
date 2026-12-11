@@ -27,10 +27,13 @@ var (
 	ErrOverrideNotMatched = errors.New("pkgmodel: config override matched no resource")
 )
 
-// Package represents a loaded Kpt package consisting of its Kptfile and KRM resources.
+// Package represents a loaded Kpt package consisting of its Kptfile, KRM resources,
+// and any nested Kpt subpackages (subdirectories containing their own Kptfile).
 type Package struct {
-	Kptfile   *Kptfile
-	Resources []*yaml.RNode
+	Subpath     string
+	Kptfile     *Kptfile
+	Resources   []*yaml.RNode
+	Subpackages []*Package
 }
 
 // ConfigOverride patches an ApplyFeature or other local-config KRM resource in memory
@@ -40,6 +43,7 @@ type ConfigOverride struct {
 	Kind       string         `json:"kind"`
 	Name       string         `json:"name"`
 	Namespace  string         `json:"namespace,omitempty"`
+	Subpath    string         `json:"subpath,omitempty"`
 	Patch      map[string]any `json:"patch"`
 }
 
@@ -55,8 +59,12 @@ func LoadPackage(dir string) (*Package, error) {
 	return LoadPackageFromFS(os.DirFS(dir))
 }
 
-// LoadPackageFromFS loads a Kpt package from any fs.FS (local directory, embedded FS, or in-memory archive).
+// LoadPackageFromFS loads a Kpt package (and any nested Kpt subpackages) from any fs.FS.
 func LoadPackageFromFS(fsys fs.FS) (*Package, error) {
+	return loadPackageFromFS(fsys, "")
+}
+
+func loadPackageFromFS(fsys fs.FS, subpath string) (*Package, error) {
 	kptRaw, err := fs.ReadFile(fsys, KptfileName)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -70,7 +78,7 @@ func LoadPackageFromFS(fsys fs.FS) (*Package, error) {
 		return nil, fmt.Errorf("unmarshaling %s: %w", KptfileName, err)
 	}
 
-	yamlPaths, err := collectYAMLPaths(fsys)
+	yamlPaths, subpkgDirs, err := collectPackageEntries(fsys)
 	if err != nil {
 		return nil, err
 	}
@@ -89,15 +97,35 @@ func LoadPackageFromFS(fsys fs.FS) (*Package, error) {
 		resources = append(resources, nodes...)
 	}
 
+	subpackages := make([]*Package, 0, len(subpkgDirs))
+	for _, dir := range subpkgDirs {
+		subFS, err := fs.Sub(fsys, dir)
+		if err != nil {
+			return nil, fmt.Errorf("opening subpackage %q: %w", dir, err)
+		}
+		childPath := dir
+		if subpath != "" {
+			childPath = path.Join(subpath, dir)
+		}
+		subPkg, err := loadPackageFromFS(subFS, childPath)
+		if err != nil {
+			return nil, fmt.Errorf("loading subpackage %q: %w", childPath, err)
+		}
+		subpackages = append(subpackages, subPkg)
+	}
+
 	return &Package{
-		Kptfile:   &kf,
-		Resources: resources,
+		Subpath:     subpath,
+		Kptfile:     &kf,
+		Resources:   resources,
+		Subpackages: subpackages,
 	}, nil
 }
 
-func collectYAMLPaths(fsys fs.FS) ([]string, error) {
-	paths := []string{}
-	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
+func collectPackageEntries(fsys fs.FS) (yamlPaths []string, subpkgDirs []string, err error) {
+	yamlPaths = []string{}
+	subpkgDirs = []string{}
+	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -112,6 +140,10 @@ func collectYAMLPaths(fsys fs.FS) ([]string, error) {
 			return nil
 		}
 		if d.IsDir() {
+			if _, statErr := fs.Stat(fsys, path.Join(p, KptfileName)); statErr == nil {
+				subpkgDirs = append(subpkgDirs, p)
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if p == KptfileName {
@@ -121,15 +153,16 @@ func collectYAMLPaths(fsys fs.FS) ([]string, error) {
 		if ext != ".yaml" && ext != ".yml" {
 			return nil
 		}
-		paths = append(paths, p)
+		yamlPaths = append(yamlPaths, p)
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("walking package filesystem: %w", err)
+		return nil, nil, fmt.Errorf("walking package filesystem: %w", err)
 	}
 
-	sort.Strings(paths)
-	return paths, nil
+	sort.Strings(yamlPaths)
+	sort.Strings(subpkgDirs)
+	return yamlPaths, subpkgDirs, nil
 }
 
 func parseYAMLDocuments(raw []byte, relPath string) ([]*yaml.RNode, error) {
@@ -227,37 +260,114 @@ func ApplyConfigOverrides(nodes []*yaml.RNode, overrides []ConfigOverride) error
 		if strings.TrimSpace(ov.Kind) == "" || strings.TrimSpace(ov.Name) == "" {
 			return fmt.Errorf("pkgmodel: config override requires non-empty kind and name")
 		}
-		matched := 0
-		for i, node := range nodes {
-			if !matchesOverride(node, ov) {
-				continue
-			}
-			matched++
-			origPath := PathAnnotation(node)
-			origIdx := node.GetAnnotations()[kioutil.IndexAnnotation]
-
-			baseMap, err := NodeToMap(node)
-			if err != nil {
-				return fmt.Errorf("decoding override target %s/%s: %w", ov.Kind, ov.Name, err)
-			}
-			merged := deepMergeMaps(baseMap, ov.Patch)
-			rebuilt, err := MapToNode(merged)
-			if err != nil {
-				return fmt.Errorf("encoding override target %s/%s: %w", ov.Kind, ov.Name, err)
-			}
-			if origPath != "" {
-				idx, _ := strconv.Atoi(origIdx)
-				if err := SetPathAnnotation(rebuilt, origPath, idx); err != nil {
-					return err
-				}
-			}
-			nodes[i] = rebuilt
+		matched, err := applySingleOverride(nodes, "", ov)
+		if err != nil {
+			return err
 		}
 		if matched == 0 {
 			return fmt.Errorf("%w: %s/%s", ErrOverrideNotMatched, ov.Kind, ov.Name)
 		}
 	}
 	return nil
+}
+
+// ApplyConfigOverridesToTree applies overrides across a root package and all nested subpackages,
+// returning ErrOverrideNotMatched if any override matches zero resources across the entire tree.
+func ApplyConfigOverridesToTree(pkg *Package, overrides []ConfigOverride) error {
+	if pkg == nil || len(overrides) == 0 {
+		return nil
+	}
+	for _, ov := range overrides {
+		if strings.TrimSpace(ov.Kind) == "" || strings.TrimSpace(ov.Name) == "" {
+			return fmt.Errorf("pkgmodel: config override requires non-empty kind and name")
+		}
+		matched, err := applyOverrideRecursive(pkg, ov)
+		if err != nil {
+			return err
+		}
+		if matched == 0 {
+			return fmt.Errorf("%w: %s/%s", ErrOverrideNotMatched, ov.Kind, ov.Name)
+		}
+	}
+	return nil
+}
+
+func applyOverrideRecursive(pkg *Package, ov ConfigOverride) (int, error) {
+	if pkg == nil {
+		return 0, nil
+	}
+	total := 0
+	if ov.Subpath == "" || NormalizePackagePath(ov.Subpath) == NormalizePackagePath(pkg.Subpath) {
+		n, err := applySingleOverride(pkg.Resources, pkg.Subpath, ov)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	for _, sub := range pkg.Subpackages {
+		n, err := applyOverrideRecursive(sub, ov)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func applySingleOverride(nodes []*yaml.RNode, subpath string, ov ConfigOverride) (int, error) {
+	if ov.Subpath != "" && NormalizePackagePath(ov.Subpath) != NormalizePackagePath(subpath) {
+		return 0, nil
+	}
+	matched := 0
+	for i, node := range nodes {
+		if !matchesOverride(node, ov) {
+			continue
+		}
+		matched++
+		origPath := PathAnnotation(node)
+		origIdx := node.GetAnnotations()[kioutil.IndexAnnotation]
+
+		baseMap, err := NodeToMap(node)
+		if err != nil {
+			return 0, fmt.Errorf("decoding override target %s/%s: %w", ov.Kind, ov.Name, err)
+		}
+		merged := deepMergeMaps(baseMap, ov.Patch)
+		rebuilt, err := MapToNode(merged)
+		if err != nil {
+			return 0, fmt.Errorf("encoding override target %s/%s: %w", ov.Kind, ov.Name, err)
+		}
+		if origPath != "" {
+			idx, _ := strconv.Atoi(origIdx)
+			if err := SetPathAnnotation(rebuilt, origPath, idx); err != nil {
+				return 0, err
+			}
+		}
+		nodes[i] = rebuilt
+	}
+	return matched, nil
+}
+
+// ClonePackage returns a deep copy of a Package tree (including all RNodes and Subpackages).
+func ClonePackage(pkg *Package) *Package {
+	if pkg == nil {
+		return nil
+	}
+	resCopy := make([]*yaml.RNode, 0, len(pkg.Resources))
+	for _, n := range pkg.Resources {
+		if n != nil {
+			resCopy = append(resCopy, n.Copy())
+		}
+	}
+	subCopy := make([]*Package, 0, len(pkg.Subpackages))
+	for _, sub := range pkg.Subpackages {
+		subCopy = append(subCopy, ClonePackage(sub))
+	}
+	return &Package{
+		Subpath:     pkg.Subpath,
+		Kptfile:     pkg.Kptfile,
+		Resources:   resCopy,
+		Subpackages: subCopy,
+	}
 }
 
 func matchesOverride(node *yaml.RNode, ov ConfigOverride) bool {

@@ -12,6 +12,9 @@ const (
 	// Version is the API version for Kiln CRDs.
 	Version = "v1alpha1"
 
+	// KindPackageDeployment is the Kubernetes Kind for PackageDeployment resources.
+	KindPackageDeployment = "PackageDeployment"
+
 	// FinalizerName protects PackageDeployments during deletion until owned resources are pruned.
 	FinalizerName = "kiln.dev/finalizer"
 

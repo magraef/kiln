@@ -15,7 +15,10 @@ import (
 )
 
 func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
-	var outputFormat string
+	var (
+		outputFormat string
+		ovFlags      overrideFlags
+	)
 
 	cmd := &cobra.Command{
 		Use:   "validate <pkg-dir>",
@@ -27,7 +30,12 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 				return err
 			}
 
-			res, runErr := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{})
+			overrides, err := ovFlags.build(pkg)
+			if err != nil {
+				return err
+			}
+
+			res, runErr := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{Overrides: overrides})
 			if runErr != nil {
 				var valErr *pipeline.ValidationError
 				if !errors.As(runErr, &valErr) {
@@ -46,6 +54,7 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 		},
 	}
 
+	ovFlags.bind(cmd.Flags())
 	cmd.Flags().StringVarP(&outputFormat, "output", "o", "text", "Output format: text | yaml | json")
 	return cmd
 }

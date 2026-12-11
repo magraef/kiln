@@ -46,6 +46,8 @@ func Default() *Registry {
 		r.Register(prefix+"/set-labels", catalog.NewSetLabels())
 		r.Register(prefix+"/set-annotations", catalog.NewSetAnnotations())
 		r.Register(prefix+"/search-replace", catalog.NewSearchReplace())
+		r.Register(prefix+"/apply-replacements", catalog.NewApplyReplacements())
+		r.Register(prefix+"/apply-setters", catalog.NewApplySetters())
 	}
 	return r
 }
@@ -65,7 +67,7 @@ func (r *Registry) Resolve(image string) (framework.ResourceListProcessor, error
 	proc, ok := r.processors[base]
 	if !ok {
 		return nil, fmt.Errorf(
-			"%w %q: not compiled into in-process registry (supported: kiln-fn/* and kpt catalog set-namespace/set-labels/set-annotations/search-replace)",
+			"%w %q: not compiled into in-process registry (supported: kiln-fn/* and kpt catalog set-namespace/set-labels/set-annotations/search-replace/apply-replacements/apply-setters)",
 			ErrUnknownFunction,
 			image,
 		)

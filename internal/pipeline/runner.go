@@ -4,11 +4,15 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"path"
+	"strconv"
 	"strings"
 
 	"github.com/magraef/kiln/internal/krmfn/registry"
 	"github.com/magraef/kiln/internal/pkgmodel"
+	"github.com/magraef/kiln/internal/secrets"
 	"sigs.k8s.io/kustomize/kyaml/fn/framework"
+	"sigs.k8s.io/kustomize/kyaml/kio/kioutil"
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
@@ -35,6 +39,7 @@ func (e *ValidationError) Error() string {
 // RunOptions configures a single Kptfile pipeline execution.
 type RunOptions struct {
 	Overrides []pkgmodel.ConfigOverride
+	Decrypter secrets.Decrypter
 }
 
 // RunResult contains the rendered KRM resources and all diagnostic results emitted by the pipeline.
@@ -81,28 +86,39 @@ func New(opts ...Option) *Runner {
 	return r
 }
 
-// Run executes all mutators and validators declared in pkg.Kptfile on an in-memory copy of pkg.Resources.
+// Run executes all mutators and validators declared in pkg.Kptfile (and any nested Kpt subpackages
+// depth-first / bottom-up) on an in-memory copy of pkg.Resources.
 // It fails closed with *ValidationError whenever any function produces an error-severity Result.
 func (r *Runner) Run(ctx context.Context, pkg *pkgmodel.Package, opts RunOptions) (*RunResult, error) {
 	if pkg == nil {
 		return nil, fmt.Errorf("pipeline: nil package")
 	}
 
-	items := cloneNodes(pkg.Resources)
-
+	cloned := pkgmodel.ClonePackage(pkg)
 	if len(opts.Overrides) > 0 {
-		if err := pkgmodel.ApplyConfigOverrides(items, opts.Overrides); err != nil {
+		if err := pkgmodel.ApplyConfigOverridesToTree(cloned, opts.Overrides); err != nil {
 			return nil, fmt.Errorf("applying config overrides: %w", err)
 		}
 	}
 
-	out := &RunResult{
-		Items:   items,
-		Results: framework.Results{},
+	out, err := r.runPackageTree(ctx, cloned, opts.Decrypter)
+	if err != nil {
+		return out, err
 	}
+	if out.HasErrors() {
+		return out, &ValidationError{Results: out.Results}
+	}
+	return out, nil
+}
 
-	if pkg.Kptfile == nil || pkg.Kptfile.Pipeline == nil {
-		return out, nil
+func (r *Runner) runPackageTree(
+	ctx context.Context,
+	pkg *pkgmodel.Package,
+	dec secrets.Decrypter,
+) (*RunResult, error) {
+	out := &RunResult{
+		Items:   cloneNodes(pkg.Resources),
+		Results: framework.Results{},
 	}
 
 	seenResults := map[string]bool{}
@@ -118,6 +134,47 @@ func (r *Runner) Run(ctx context.Context, pkg *pkgmodel.Package, opts RunOptions
 			seenResults[sig] = true
 			out.Results = append(out.Results, item)
 		}
+	}
+
+	// Execute nested Kpt subpackages depth-first (bottom-up) and bubble their live resources
+	// into the parent package with subpath-prefixed `config.kubernetes.io/path` annotations.
+	for _, sub := range pkg.Subpackages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		subRes, err := r.runPackageTree(ctx, sub, dec)
+		if err != nil {
+			return nil, fmt.Errorf("subpackage %q: %w", sub.Subpath, err)
+		}
+		appendResults(subRes.Results)
+
+		relPrefix := sub.Subpath
+		if pkg.Subpath != "" {
+			relPrefix = strings.TrimPrefix(sub.Subpath, pkg.Subpath+"/")
+		}
+		for _, item := range pkgmodel.StripLocalConfig(subRes.Items) {
+			bubbled := item.Copy()
+			if origPath := pkgmodel.PathAnnotation(bubbled); origPath != "" && relPrefix != "" {
+				idx, _ := strconv.Atoi(bubbled.GetAnnotations()[kioutil.IndexAnnotation])
+				_ = pkgmodel.SetPathAnnotation(bubbled, path.Join(relPrefix, origPath), idx)
+			}
+			out.Items = append(out.Items, bubbled)
+		}
+	}
+
+	// Decrypt SOPS-encrypted local-config inputs strictly in memory before executing mutators
+	// when a Decrypter is explicitly supplied (e.g. controller reconcile, apply, diff, render --decrypt).
+	if dec != nil && secrets.HasEncryptedLocalConfigNodes(out.Items) {
+		decrypted, cleanup, err := secrets.DecryptLocalConfigNodes(ctx, dec, out.Items)
+		if err != nil {
+			return nil, fmt.Errorf("decrypting local-config inputs: %w", err)
+		}
+		defer cleanup()
+		out.Items = decrypted
+	}
+
+	if pkg.Kptfile == nil || pkg.Kptfile.Pipeline == nil {
+		return out, nil
 	}
 
 	// 1. Execute mutators sequentially.
@@ -145,9 +202,6 @@ func (r *Runner) Run(ctx context.Context, pkg *pkgmodel.Package, opts RunOptions
 		appendResults(res)
 	}
 
-	if out.HasErrors() {
-		return out, &ValidationError{Results: out.Results}
-	}
 	return out, nil
 }
 

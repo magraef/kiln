@@ -20,6 +20,7 @@ import (
 type PackagePlan struct {
 	ManagedFiles    map[string][]byte // Importer-owned files (`resources/**`, `functions/feature-*.yaml`)
 	UserSeedFiles   map[string][]byte // Written only if absent on disk (`config/*.yaml`)
+	ParamsDefaults  map[string]string // Default base parameters for additive merge into `config/params.yaml`
 	KptfileBytes    []byte
 	ImportLock      kilnv1alpha1.ImportLock
 	ImportLockBytes []byte
@@ -28,12 +29,14 @@ type PackagePlan struct {
 
 // PlanInput bundles inputs required to assemble a complete Kpt PackagePlan.
 type PlanInput struct {
-	OutputDir       string
-	PackageName     string
-	Loaded          *LoadedChart
-	RenderOpts      kilnv1alpha1.RenderOptions
-	GenResult       *GenerationResult
-	ExistingKptfile *pkgmodel.Kptfile
+	OutputDir               string
+	PackageName             string
+	Loaded                  *LoadedChart
+	RenderOpts              kilnv1alpha1.RenderOptions
+	GenResult               *GenerationResult
+	BaseParamDefaults       map[string]string
+	ExistingKptfile         *pkgmodel.Kptfile
+	PreviousManagedMutators []string
 }
 
 // BuildPackagePlan serializes base KRM resources, generated FeatureDefinitions, default ApplyFeature
@@ -87,20 +90,46 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 		diags = append(diags, cfgDiags...)
 	}
 
+	managedMutators := make([]pkgmodel.Function, 0, len(featureMutators)+1)
+	managedMutators = append(managedMutators, featureMutators...)
+
+	if len(in.BaseParamDefaults) > 0 {
+		paramsBytes, err := BuildParamsConfigMapYAML(in.BaseParamDefaults)
+		if err != nil {
+			return nil, fmt.Errorf("building %s: %w", ParamsConfigRelPath, err)
+		}
+		userSeedFiles[ParamsConfigRelPath] = paramsBytes
+		managedMutators = append(managedMutators, pkgmodel.Function{
+			Name:       ParamsMutatorName,
+			Image:      ImageApplySetters,
+			ConfigPath: ParamsConfigRelPath,
+		})
+	}
+
+	managedMutatorNames := make([]string, 0, len(managedMutators)+1)
+	for _, fn := range managedMutators {
+		managedMutatorNames = append(managedMutatorNames, fn.Name)
+	}
+	if in.GenResult.HasChecksumTargets {
+		managedMutatorNames = append(managedMutatorNames, "recompute-pod-checksums")
+	}
+
 	description := fmt.Sprintf(
 		"Imported from helm chart %s-%s",
 		in.Loaded.Chart.Name(),
 		in.Loaded.ResolvedVersion,
 	)
-	mergedKptfile := pkgmodel.MergeManagedPipeline(
-		in.ExistingKptfile,
-		in.PackageName,
-		description,
-		featureMutators,
-		in.GenResult.HasChecksumTargets,
-		fnv1alpha1.ImagePodChecksum,
-		fnv1alpha1.ImageValidateFeatures,
-	)
+	mergedKptfile := pkgmodel.MergeManagedPipelineWithOptions(pkgmodel.MergePipelineInput{
+		Existing:                in.ExistingKptfile,
+		PackageName:             in.PackageName,
+		Description:             description,
+		ManagedMutators:         managedMutators,
+		PreviousManagedMutators: in.PreviousManagedMutators,
+		IncludePodChecksum:      in.GenResult.HasChecksumTargets,
+		PodChecksumImage:        fnv1alpha1.ImagePodChecksum,
+		IncludeValidateFeatures: len(featureMutators) > 0,
+		ValidateFeaturesImage:   fnv1alpha1.ImageValidateFeatures,
+	})
 	kptfileBytes, err := pkgmodel.MarshalKptfile(mergedKptfile)
 	if err != nil {
 		return nil, err
@@ -130,6 +159,8 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 		Integrity: kilnv1alpha1.LockIntegrity{
 			ManagedTreeHash: treeHash,
 			ManagedPaths:    managedPaths,
+			ManagedFiles:    sortedStringKeys(managedFiles),
+			ManagedMutators: managedMutatorNames,
 		},
 	}
 
@@ -141,6 +172,7 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 	return &PackagePlan{
 		ManagedFiles:    managedFiles,
 		UserSeedFiles:   userSeedFiles,
+		ParamsDefaults:  in.BaseParamDefaults,
 		KptfileBytes:    kptfileBytes,
 		ImportLock:      lock,
 		ImportLockBytes: lockBytes,
@@ -148,22 +180,38 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 	}, nil
 }
 
-// WritePackagePlan writes the prepared PackagePlan to outputDir, cleaning previousManagedPaths first
-// so resources removed upstream do not linger on disk.
-func WritePackagePlan(outputDir string, plan *PackagePlan, previousManagedPaths []string) error {
+// WritePackagePlan writes the prepared PackagePlan to outputDir, removing only previously tracked
+// managed files (falling back to previousManagedPaths for legacy lockfiles without managedFiles)
+// so upstream deletions do not linger on disk while user files are preserved.
+func WritePackagePlan(outputDir string, plan *PackagePlan, prevIntegrity kilnv1alpha1.LockIntegrity) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating package directory %q: %w", outputDir, err)
 	}
 
-	cleanupTargets := append([]string{"resources/"}, previousManagedPaths...)
-	for _, rel := range cleanupTargets {
-		cleanRel := strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
-		if cleanRel == "" {
-			continue
+	if len(prevIntegrity.ManagedFiles) > 0 {
+		for _, rel := range prevIntegrity.ManagedFiles {
+			cleanRel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "./")
+			if cleanRel == "" {
+				continue
+			}
+			absPath := filepath.Join(outputDir, filepath.FromSlash(cleanRel))
+			if err := os.Remove(absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("cleaning previous managed file %q: %w", absPath, err)
+			}
 		}
-		absPath := filepath.Join(outputDir, filepath.FromSlash(cleanRel))
-		if err := os.RemoveAll(absPath); err != nil {
-			return fmt.Errorf("cleaning previous managed path %q: %w", absPath, err)
+		pruneEmptySubdirs(filepath.Join(outputDir, "resources"))
+		pruneEmptySubdirs(filepath.Join(outputDir, "functions"))
+	} else {
+		cleanupTargets := append([]string{"resources/"}, prevIntegrity.ManagedPaths...)
+		for _, rel := range cleanupTargets {
+			cleanRel := strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
+			if cleanRel == "" {
+				continue
+			}
+			absPath := filepath.Join(outputDir, filepath.FromSlash(cleanRel))
+			if err := os.RemoveAll(absPath); err != nil {
+				return fmt.Errorf("cleaning previous managed path %q: %w", absPath, err)
+			}
 		}
 	}
 
@@ -181,7 +229,18 @@ func WritePackagePlan(outputDir string, plan *PackagePlan, previousManagedPaths 
 	for _, relPath := range sortedStringKeys(plan.UserSeedFiles) {
 		absCfg := filepath.Join(outputDir, filepath.FromSlash(relPath))
 		if _, err := os.Stat(absCfg); err == nil {
-			// User-owned config file already exists; never clobber it!
+			if relPath == ParamsConfigRelPath && len(plan.ParamsDefaults) > 0 {
+				merged, changed, mergeErr := MergeParamsConfigMap(absCfg, plan.ParamsDefaults)
+				if mergeErr != nil {
+					return fmt.Errorf("merging %s: %w", relPath, mergeErr)
+				}
+				if changed {
+					if err := writeFileWithDirs(absCfg, merged); err != nil {
+						return err
+					}
+				}
+			}
+			// User-owned config file already exists; never clobber existing keys!
 			continue
 		}
 		if err := writeFileWithDirs(absCfg, plan.UserSeedFiles[relPath]); err != nil {
@@ -196,6 +255,23 @@ func WritePackagePlan(outputDir string, plan *PackagePlan, previousManagedPaths 
 		return err
 	}
 	return nil
+}
+
+func pruneEmptySubdirs(root string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sub := filepath.Join(root, entry.Name())
+		pruneEmptySubdirs(sub)
+		if subEntries, readErr := os.ReadDir(sub); readErr == nil && len(subEntries) == 0 {
+			_ = os.Remove(sub)
+		}
+	}
 }
 
 func writeFileWithDirs(absPath string, data []byte) error {

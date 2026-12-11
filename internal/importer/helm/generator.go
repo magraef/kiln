@@ -40,6 +40,7 @@ type GenerateInput struct {
 	BaseSet        *NormalizedSet
 	FeatureSpecs   map[string]kilnv1alpha1.FeatureSpec
 	AutoDiscovered map[string]bool
+	CRDsAsFeature  bool
 }
 
 // GenerationResult contains the baseline resource set (after extracting default-enabled feature resources)
@@ -76,65 +77,72 @@ func GenerateFeatures(in GenerateInput) (*GenerationResult, error) {
 		baseResources[k] = v.Copy()
 	}
 
-	if len(in.FeatureSpecs) == 0 {
-		return &GenerationResult{
-			BaseResources:      baseResources,
-			Features:           []GeneratedFeature{},
-			ActiveFeatureSpecs: map[string]kilnv1alpha1.FeatureSpec{},
-			HasChecksumTargets: in.BaseSet.HasChecksumTargets,
-			Diagnostics:        []importer.Diagnostic{},
-		}, nil
-	}
-
-	// Evaluate more-specific (deeper) features before parent features so specialized
-	// default-enabled sub-features claim their exclusive resources before parent components.
-	evalOrder := make([]string, 0, len(in.FeatureSpecs))
-	for name := range in.FeatureSpecs {
-		evalOrder = append(evalOrder, name)
-	}
-	sort.Slice(evalOrder, func(i, j int) bool {
-		di := strings.Count(evalOrder[i], "-")
-		dj := strings.Count(evalOrder[j], "-")
-		if di != dj {
-			return di > dj
-		}
-		return evalOrder[i] < evalOrder[j]
-	})
-
-	features := make([]GeneratedFeature, 0, len(evalOrder))
-	activeSpecs := make(map[string]kilnv1alpha1.FeatureSpec, len(evalOrder))
+	var features []GeneratedFeature
+	activeSpecs := make(map[string]kilnv1alpha1.FeatureSpec, len(in.FeatureSpecs))
 	claimedDefaultResources := map[ResourceKey]bool{}
 	var keysToRemoveFromBase []ResourceKey
 	var diags []importer.Diagnostic
 	hasChecksum := in.BaseSet.HasChecksumTargets
 
-	for _, name := range evalOrder {
-		fSpec := in.FeatureSpecs[name]
-		isAuto := in.AutoDiscovered[name]
-		outcome, err := generateSingleFeature(
-			in,
-			name,
-			fSpec,
-			isAuto,
-			claimedDefaultResources,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("generating feature %q: %w", name, err)
+	if len(in.FeatureSpecs) > 0 {
+		// Evaluate more-specific (deeper) features before parent features so specialized
+		// default-enabled sub-features claim their exclusive resources before parent components.
+		evalOrder := make([]string, 0, len(in.FeatureSpecs))
+		for name := range in.FeatureSpecs {
+			evalOrder = append(evalOrder, name)
 		}
-		diags = append(diags, outcome.diagnostics...)
-		if outcome.skipped {
-			continue
+		sort.Slice(evalOrder, func(i, j int) bool {
+			di := strings.Count(evalOrder[i], "-")
+			dj := strings.Count(evalOrder[j], "-")
+			if di != dj {
+				return di > dj
+			}
+			return evalOrder[i] < evalOrder[j]
+		})
+
+		for _, name := range evalOrder {
+			fSpec := in.FeatureSpecs[name]
+			isAuto := in.AutoDiscovered[name]
+			outcome, err := generateSingleFeature(
+				in,
+				name,
+				fSpec,
+				isAuto,
+				claimedDefaultResources,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("generating feature %q: %w", name, err)
+			}
+			diags = append(diags, outcome.diagnostics...)
+			if outcome.skipped {
+				continue
+			}
+			keysToRemoveFromBase = append(keysToRemoveFromBase, outcome.extractedKeys...)
+			if outcome.hasChecksum {
+				hasChecksum = true
+			}
+			activeSpecs[name] = outcome.resolvedSpec
+			features = append(features, *outcome.feature)
 		}
-		keysToRemoveFromBase = append(keysToRemoveFromBase, outcome.extractedKeys...)
-		if outcome.hasChecksum {
-			hasChecksum = true
-		}
-		activeSpecs[name] = outcome.resolvedSpec
-		features = append(features, *outcome.feature)
 	}
 
 	for _, k := range keysToRemoveFromBase {
 		delete(baseResources, k)
+	}
+
+	if in.CRDsAsFeature && len(in.BaseSet.StaticCRDKeys) > 0 {
+		if _, hasCRDsFeature := activeSpecs["crds"]; !hasCRDsFeature {
+			crdFeature, extractedCRDKeys, err := buildStaticCRDsFeature(baseResources, in.BaseSet.StaticCRDKeys)
+			if err != nil {
+				return nil, fmt.Errorf("generating static crds feature: %w", err)
+			}
+			if crdFeature != nil {
+				for _, k := range extractedCRDKeys {
+					delete(baseResources, k)
+				}
+				features = append(features, *crdFeature)
+			}
+		}
 	}
 
 	// Order Kptfile mutators so default-enabled parent components synthesize their resources
@@ -142,8 +150,10 @@ func GenerateFeatures(in GenerateInput) (*GenerationResult, error) {
 	sort.Slice(features, func(i, j int) bool {
 		fi := activeSpecs[features[i].Name]
 		fj := activeSpecs[features[j].Name]
-		if fi.DefaultEnable != fj.DefaultEnable {
-			return fi.DefaultEnable && !fj.DefaultEnable
+		diEnabled := fi.DefaultEnable || features[i].ApplyConfig.Spec.Enabled
+		djEnabled := fj.DefaultEnable || features[j].ApplyConfig.Spec.Enabled
+		if diEnabled != djEnabled {
+			return diEnabled && !djEnabled
 		}
 		di := strings.Count(features[i].Name, "-")
 		dj := strings.Count(features[j].Name, "-")
@@ -153,6 +163,13 @@ func GenerateFeatures(in GenerateInput) (*GenerationResult, error) {
 		return features[i].Name < features[j].Name
 	})
 
+	if features == nil {
+		features = []GeneratedFeature{}
+	}
+	if diags == nil {
+		diags = []importer.Diagnostic{}
+	}
+
 	return &GenerationResult{
 		BaseResources:      baseResources,
 		Features:           features,
@@ -160,6 +177,80 @@ func GenerateFeatures(in GenerateInput) (*GenerationResult, error) {
 		HasChecksumTargets: hasChecksum,
 		Diagnostics:        diags,
 	}, nil
+}
+
+func buildStaticCRDsFeature(
+	baseResources map[ResourceKey]*yaml.RNode,
+	staticCRDKeys map[ResourceKey]bool,
+) (*GeneratedFeature, []ResourceKey, error) {
+	keys := make([]ResourceKey, 0, len(staticCRDKeys))
+	for k := range staticCRDKeys {
+		if _, exists := baseResources[k]; exists {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil, nil
+	}
+	sortResourceKeys(keys)
+
+	templates := make([]fnv1alpha1.ResourceTemplate, 0, len(keys))
+	for _, k := range keys {
+		m, err := NodeToMap(baseResources[k])
+		if err != nil {
+			return nil, nil, err
+		}
+		attachFeatureAnnotation(m, "crds")
+		templates = append(templates, fnv1alpha1.ResourceTemplate{
+			Template: m,
+		})
+	}
+
+	def := fnv1alpha1.FeatureDefinition{
+		TypeMeta: kilnv1alpha1.TypeMeta{
+			APIVersion: fnv1alpha1.APIVersion,
+			Kind:       fnv1alpha1.KindFeatureDefinition,
+		},
+		Metadata: kilnv1alpha1.ObjectMeta{
+			Name: "crds",
+			Annotations: map[string]string{
+				kilnv1alpha1.AnnotationLocalConfig: "true",
+			},
+		},
+		Spec: fnv1alpha1.FeatureDefinitionSpec{
+			Description: "Install chart CustomResourceDefinitions from crds/",
+			Schema: fnv1alpha1.FeatureSchema{
+				OpenAPIV3Schema: fnv1alpha1.JSONSchemaProps{
+					Type:       "object",
+					Properties: map[string]fnv1alpha1.JSONSchemaProps{},
+				},
+			},
+			Resources: templates,
+		},
+	}
+
+	cfg := fnv1alpha1.ApplyFeature{
+		TypeMeta: kilnv1alpha1.TypeMeta{
+			APIVersion: fnv1alpha1.APIVersion,
+			Kind:       fnv1alpha1.KindApplyFeature,
+		},
+		Metadata: kilnv1alpha1.ObjectMeta{
+			Name: "crds",
+			Annotations: map[string]string{
+				kilnv1alpha1.AnnotationLocalConfig: "true",
+			},
+		},
+		Spec: fnv1alpha1.ApplyFeatureSpec{
+			DefinitionRef: "functions/feature-crds.yaml",
+			Enabled:       true,
+		},
+	}
+
+	return &GeneratedFeature{
+		Name:        "crds",
+		Definition:  def,
+		ApplyConfig: cfg,
+	}, keys, nil
 }
 
 func generateSingleFeature(
@@ -766,6 +857,21 @@ func diffParameterizedMapsForPatches(
 			continue
 		}
 		if !hasSub && hasBase {
+			if currPath == "metadata.annotations" || strings.HasSuffix(currPath, ".metadata.annotations") {
+				if baseAnnoMap, ok := vb.(map[string]any); ok {
+					for _, ak := range sortedStringKeys(baseAnnoMap) {
+						if strings.HasPrefix(ak, "checksum/") || ak == kilnv1alpha1.AnnotationChecksumTargets || ak == kilnv1alpha1.AnnotationFeature {
+							continue
+						}
+						*patches = append(*patches, fnv1alpha1.TemplatePatch{
+							When: whenExpr,
+							Op:   "remove",
+							Path: joinFieldPath(currPath, ak),
+						})
+					}
+					continue
+				}
+			}
 			*patches = append(*patches, fnv1alpha1.TemplatePatch{
 				When: whenExpr,
 				Op:   "remove",

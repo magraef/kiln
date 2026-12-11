@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"testing/fstest"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
 	"github.com/magraef/kiln/internal/importer"
+	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/pkgmodel"
 )
 
@@ -167,18 +170,23 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		return nil, err
 	}
 
+	resolvedParams := ResolveBaseParamSpecs(effectiveValues, releaseName, spec.ExtractReleaseName, spec.Params)
+
 	renderOpts := kilnv1alpha1.RenderOptions{
-		ReleaseName:     releaseName,
-		Namespace:       strings.TrimSpace(spec.Namespace),
-		CreateNamespace: spec.CreateNamespace,
-		KubeVersion:     kubeVer,
-		APIVersions:     spec.APIVersions,
-		IncludeCRDs:     !spec.SkipCRDs,
-		IncludeTests:    spec.IncludeTests,
-		HookPolicy:      hookPolicy.String(),
-		BaseValues:      spec.BaseValues,
-		BaseValuesFiles: relValueFiles,
-		FeatureSpecs:    resolvedFeatures,
+		ReleaseName:        releaseName,
+		Namespace:          strings.TrimSpace(spec.Namespace),
+		CreateNamespace:    spec.CreateNamespace,
+		KubeVersion:        kubeVer,
+		APIVersions:        spec.APIVersions,
+		IncludeCRDs:        !spec.SkipCRDs,
+		CRDsAsFeature:      spec.CRDsAsFeature,
+		IncludeTests:       spec.IncludeTests,
+		HookPolicy:         hookPolicy.String(),
+		BaseValues:         spec.BaseValues,
+		BaseValuesFiles:    relValueFiles,
+		FeatureSpecs:       resolvedFeatures,
+		ParamSpecs:         resolvedParams,
+		ExtractReleaseName: spec.ExtractReleaseName,
 	}
 
 	var existingKptfile *pkgmodel.Kptfile
@@ -294,17 +302,41 @@ func (a *Adapter) Update(ctx context.Context, spec UpdateSpec) (*importer.Result
 		}
 	}
 
+	// Refresh base parameter defaults against updated chart values while preserving requested bindings.
+	if len(updatedRenderOpts.ParamSpecs) > 0 || updatedRenderOpts.ExtractReleaseName {
+		effectiveVals := MergeMaps(loaded.Chart.Values, mergedBaseVals)
+		refreshedInputs := make(map[string]ParamInput, len(updatedRenderOpts.ParamSpecs))
+		for pname, pspec := range updatedRenderOpts.ParamSpecs {
+			if updatedRenderOpts.ExtractReleaseName && pname == releaseNameParamKey && pspec.HelmPath == "" {
+				continue
+			}
+			refreshedInputs[pname] = ParamInput{
+				HelmPath:    pspec.HelmPath,
+				Type:        pspec.Type,
+				Format:      pspec.Format,
+				Description: pspec.Description,
+			}
+		}
+		updatedRenderOpts.ParamSpecs = ResolveBaseParamSpecs(
+			effectiveVals,
+			updatedRenderOpts.ReleaseName,
+			updatedRenderOpts.ExtractReleaseName,
+			refreshedInputs,
+		)
+	}
+
 	return a.executePipeline(pipelineRunInput{
-		loaded:               loaded,
-		outputDir:            pkgDir,
-		pkgName:              pkgName,
-		mergedBaseVals:       mergedBaseVals,
-		renderOpts:           updatedRenderOpts,
-		hookPolicy:           hookPolicy,
-		nonDetPolicy:         nonDetPolicy,
-		existingKptfile:      existingKptfile,
-		previousManagedPaths: lock.Integrity.ManagedPaths,
-		isDryRun:             spec.IsDryRun,
+		loaded:            loaded,
+		outputDir:         pkgDir,
+		pkgName:           pkgName,
+		mergedBaseVals:    mergedBaseVals,
+		renderOpts:        updatedRenderOpts,
+		hookPolicy:        hookPolicy,
+		nonDetPolicy:      nonDetPolicy,
+		existingKptfile:   existingKptfile,
+		previousIntegrity: lock.Integrity,
+		isUpdate:          true,
+		isDryRun:          spec.IsDryRun,
 	})
 }
 
@@ -320,7 +352,8 @@ type pipelineRunInput struct {
 	keepOriginAnnotation bool
 	isStrict             bool
 	existingKptfile      *pkgmodel.Kptfile
-	previousManagedPaths []string
+	previousIntegrity    kilnv1alpha1.LockIntegrity
+	isUpdate             bool
 	isDryRun             bool
 }
 
@@ -377,30 +410,51 @@ func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error)
 		BaseSet:        baseNorm,
 		FeatureSpecs:   in.renderOpts.FeatureSpecs,
 		AutoDiscovered: in.autoDiscovered,
+		CRDsAsFeature:  in.renderOpts.CRDsAsFeature,
 	})
 	if err != nil {
 		return nil, err
 	}
 	diagnostics = append(diagnostics, genRes.Diagnostics...)
 
+	paramRes, err := AnnotateBaseParams(AnnotateBaseParamsInput{
+		Chart:              in.loaded.Chart,
+		BaseRequest:        baseReq,
+		NormalizeOpts:      normOpts,
+		BaseResources:      genRes.BaseResources,
+		ParamSpecs:         in.renderOpts.ParamSpecs,
+		ExtractReleaseName: in.renderOpts.ExtractReleaseName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	diagnostics = append(diagnostics, paramRes.Diagnostics...)
+
 	effectiveRenderOpts := in.renderOpts
 	effectiveRenderOpts.FeatureSpecs = genRes.ActiveFeatureSpecs
 
 	plan, err := BuildPackagePlan(PlanInput{
-		OutputDir:       in.outputDir,
-		PackageName:     in.pkgName,
-		Loaded:          in.loaded,
-		RenderOpts:      effectiveRenderOpts,
-		GenResult:       genRes,
-		ExistingKptfile: in.existingKptfile,
+		OutputDir:               in.outputDir,
+		PackageName:             in.pkgName,
+		Loaded:                  in.loaded,
+		RenderOpts:              effectiveRenderOpts,
+		GenResult:               genRes,
+		BaseParamDefaults:       paramRes.Defaults,
+		ExistingKptfile:         in.existingKptfile,
+		PreviousManagedMutators: in.previousIntegrity.ManagedMutators,
 	})
 	if err != nil {
 		return nil, err
 	}
 	diagnostics = append(diagnostics, plan.Diagnostics...)
 
+	if in.isUpdate {
+		pipeDiags := validateUpdatedPackageInMemory(in.outputDir, plan, in.previousIntegrity)
+		diagnostics = append(diagnostics, pipeDiags...)
+	}
+
 	if !in.isDryRun {
-		if err := WritePackagePlan(in.outputDir, plan, in.previousManagedPaths); err != nil {
+		if err := WritePackagePlan(in.outputDir, plan, in.previousIntegrity); err != nil {
 			return nil, err
 		}
 	}
@@ -429,6 +483,114 @@ func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error)
 		IsDryRun:           in.isDryRun,
 		Diagnostics:        diagnostics,
 	}, nil
+}
+
+// validateUpdatedPackageInMemory assembles an in-memory view of the updated package (regenerated
+// managed files + preserved on-disk user files) and runs the full Kpt pipeline to catch broken
+// ApplyFeature configs, invalid CEL constraints, or mismatched ApplyReplacements selectors.
+func validateUpdatedPackageInMemory(
+	pkgDir string,
+	plan *PackagePlan,
+	prevIntegrity kilnv1alpha1.LockIntegrity,
+) []importer.Diagnostic {
+	memFS := fstest.MapFS{}
+
+	prevManagedFiles := map[string]bool{}
+	for _, f := range prevIntegrity.ManagedFiles {
+		prevManagedFiles[strings.TrimPrefix(filepath.ToSlash(f), "./")] = true
+	}
+
+	// Copy preserved user-owned files from disk.
+	_ = filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, relErr := filepath.Rel(pkgDir, path)
+		if relErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == pkgmodel.KptfileName || relSlash == LockFileName {
+			return nil
+		}
+		if len(prevManagedFiles) > 0 {
+			if prevManagedFiles[relSlash] {
+				return nil
+			}
+		} else if belongsToManagedPaths(relSlash, prevIntegrity.ManagedPaths) {
+			return nil
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil
+		}
+		memFS[relSlash] = &fstest.MapFile{Data: raw, Mode: 0o644}
+		return nil
+	})
+
+	// Overlay regenerated managed files, Kptfile, and ImportLock.
+	for rel, data := range plan.ManagedFiles {
+		memFS[rel] = &fstest.MapFile{Data: data, Mode: 0o644}
+	}
+	for rel, data := range plan.UserSeedFiles {
+		if _, exists := memFS[rel]; !exists {
+			memFS[rel] = &fstest.MapFile{Data: data, Mode: 0o644}
+			continue
+		}
+		if rel == ParamsConfigRelPath && len(plan.ParamsDefaults) > 0 {
+			absCfg := filepath.Join(pkgDir, filepath.FromSlash(rel))
+			if merged, _, mergeErr := MergeParamsConfigMap(absCfg, plan.ParamsDefaults); mergeErr == nil {
+				memFS[rel] = &fstest.MapFile{Data: merged, Mode: 0o644}
+			}
+		}
+	}
+	memFS[pkgmodel.KptfileName] = &fstest.MapFile{Data: plan.KptfileBytes, Mode: 0o644}
+	memFS[LockFileName] = &fstest.MapFile{Data: plan.ImportLockBytes, Mode: 0o644}
+
+	pkg, err := pkgmodel.LoadPackageFromFS(memFS)
+	if err != nil {
+		return []importer.Diagnostic{{
+			Severity: importer.SeverityWarning,
+			Resource: pkgDir,
+			Message:  fmt.Sprintf("post-update package load warning: %v", err),
+		}}
+	}
+
+	runner := pipeline.New()
+	if _, err := runner.Run(context.Background(), pkg, pipeline.RunOptions{}); err != nil {
+		var valErr *pipeline.ValidationError
+		if errors.As(err, &valErr) {
+			diags := make([]importer.Diagnostic, 0, len(valErr.Results))
+			for _, res := range valErr.Results {
+				if res == nil {
+					continue
+				}
+				fieldPath := ""
+				if res.Field != nil {
+					fieldPath = res.Field.Path
+				}
+				diags = append(diags, importer.Diagnostic{
+					Severity:  importer.SeverityWarning,
+					Resource:  "pipeline",
+					FieldPath: fieldPath,
+					Message:   fmt.Sprintf("post-update pipeline validation: %s", res.Message),
+				})
+			}
+			return diags
+		}
+		return []importer.Diagnostic{{
+			Severity: importer.SeverityWarning,
+			Resource: "pipeline",
+			Message:  fmt.Sprintf("post-update pipeline verification failed: %v", err),
+		}}
+	}
+	return nil
 }
 
 func loadAndMergeBaseValues(

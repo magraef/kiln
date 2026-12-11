@@ -70,3 +70,72 @@ func TestMergeManagedPipelinePreservesUserSteps(t *testing.T) {
 		t.Errorf("expected user validator preserved, got %+v", updated.Pipeline.Validators)
 	}
 }
+
+func TestMergeManagedPipelineWithOptions_PreservesOrderAndUserFeatures(t *testing.T) {
+	t.Parallel()
+
+	existing := pkgmodel.MergeManagedPipelineWithOptions(pkgmodel.MergePipelineInput{
+		PackageName: "cert-manager",
+		Description: "v1",
+		ManagedMutators: []pkgmodel.Function{
+			{
+				Name:       "feature-crds",
+				Image:      fnv1alpha1.ImageApplyFeature,
+				ConfigPath: "config/crds.yaml",
+			},
+		},
+		IncludeValidateFeatures: true,
+		ValidateFeaturesImage:   fnv1alpha1.ImageValidateFeatures,
+	})
+
+	// User adds a pre-mutator before managed block and a user-authored feature-* mutator after it.
+	existing.Pipeline.Mutators = []pkgmodel.Function{
+		{
+			Name:       "propagate-cluster-params",
+			Image:      "ghcr.io/kptdev/krm-functions-catalog/apply-replacements:v0.1.1",
+			ConfigPath: "extra/replacements.yaml",
+		},
+		existing.Pipeline.Mutators[0],
+		{
+			Name:       "feature-custom-issuer",
+			Image:      fnv1alpha1.ImageApplyFeature,
+			ConfigPath: "config/custom-issuer.yaml",
+		},
+	}
+
+	updated := pkgmodel.MergeManagedPipelineWithOptions(pkgmodel.MergePipelineInput{
+		Existing:    existing,
+		PackageName: "cert-manager",
+		Description: "v2",
+		ManagedMutators: []pkgmodel.Function{
+			{
+				Name:       "feature-crds",
+				Image:      fnv1alpha1.ImageApplyFeature,
+				ConfigPath: "config/crds.yaml",
+			},
+			{
+				Name:       "apply-params",
+				Image:      "ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0",
+				ConfigPath: "config/params.yaml",
+			},
+		},
+		PreviousManagedMutators: []string{"feature-crds"},
+		IncludeValidateFeatures: true,
+		ValidateFeaturesImage:   fnv1alpha1.ImageValidateFeatures,
+	})
+
+	wantOrder := []string{
+		"propagate-cluster-params",
+		"feature-crds",
+		"apply-params",
+		"feature-custom-issuer",
+	}
+	if len(updated.Pipeline.Mutators) != len(wantOrder) {
+		t.Fatalf("expected %d mutators, got %+v", len(wantOrder), updated.Pipeline.Mutators)
+	}
+	for i, want := range wantOrder {
+		if updated.Pipeline.Mutators[i].Name != want {
+			t.Errorf("mutator[%d]: want %q, got %q", i, want, updated.Pipeline.Mutators[i].Name)
+		}
+	}
+}

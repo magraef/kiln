@@ -72,15 +72,19 @@ Every Kiln package is a standard **Kpt v1 package** — a directory containing:
 
 When `kiln` or `kilnd` runs a package, it executes the same single-pass pipeline in memory:
 
-1. **Load** `Kptfile` and all YAML files in the package directory.
-2. **Execute `Kptfile` pipeline** in memory using Kiln's built-in Go KRM function registry (no containers spawned):
+1. **Load** `Kptfile`, all YAML files in the package directory, and any nested **Kpt subpackages** (subdirectories containing their own `Kptfile`, executed depth-first bottom-up).
+2. **Apply optional per-cluster `configOverrides`** in memory (from `PackageDeployment.spec.configOverrides` or CLI `--override-file`, `--set-feature`, `--set-param`).
+3. **Decrypt SOPS-encrypted `local-config` inputs ephemerally in memory** when a decrypter is active (`diff`, `apply`, `render --decrypt`, and `kilnd`). Default `kiln render` never decrypts SOPS resources.
+4. **Execute `Kptfile` pipeline** in memory using Kiln's built-in Go KRM function registry (no containers spawned):
    - `ghcr.io/magraef/kiln-fn/apply-feature` — toggles features, validates OpenAPI/CEL parameters, synthesizes templates, and applies field patches
    - `ghcr.io/magraef/kiln-fn/pod-checksum` — computes ConfigMap/Secret content hashes on Pod templates (`kiln.dev/checksum-targets`) to trigger rollouts on config changes
    - `ghcr.io/magraef/kiln-fn/validate-features` — validates feature configurations and emits structured diagnostics
-   - Upstream Kpt catalog functions (`ghcr.io/kptdev/krm-functions-catalog/*` and `gcr.io/kpt-fn/*`): `set-namespace`, `set-labels`, `set-annotations`, `search-replace`
-3. **Strip `local-config` resources**.
-4. **Decrypt SOPS secrets ephemerally in memory** right before `diff`/`apply` (zeroing secret byte buffers immediately afterward).
-5. **Apply in waves via Server-Side Apply (SSA)**, wait for health (`kstatus`), update compact inventory, and safely prune orphaned resources.
+   - Upstream Kpt catalog functions (`ghcr.io/kptdev/krm-functions-catalog/*` and `gcr.io/kpt-fn/*`): `set-namespace`, `set-labels`, `set-annotations`, `search-replace`, `apply-replacements`, `apply-setters`
+5. **Strip `local-config` resources**.
+6. **Decrypt remaining SOPS Kubernetes `Secret` resources ephemerally in memory** right before `diff`/`apply` (zeroing secret byte buffers immediately afterward).
+7. **Apply in waves via Server-Side Apply (SSA)** (`-10` CRDs, `-8` Namespaces, `-5` pre-hooks, `0` workloads, `5` post-hooks, `10` CustomResources matching a CRD group in the package), wait for health (`kstatus`), update compact inventory, and safely prune orphaned resources in reverse wave order.
+
+See the [Built-in KRM Functions Reference](krm-functions-reference.md) for every function's schema and options.
 
 ---
 
@@ -115,25 +119,36 @@ kiln import helm \
 > Both `--chart` and `--repo` accept OCI chart URIs (`oci://...`), and omitting `--version` automatically resolves the latest stable semver tag (semver ranges like `--version '^1.16.0'` also work):
 > ```bash
 > kiln import inspect helm --chart oci://quay.io/jetstack/charts/cert-manager
-> kiln import helm --chart oci://quay.io/jetstack/charts/cert-manager --namespace cert-manager -o ./packages/cert-manager
+> kiln import helm \
+>   --chart oci://quay.io/jetstack/charts/cert-manager \
+>   --namespace cert-manager \
+>   --extract-name \
+>   --extract-param replicas:replicaCount \
+>   --extract-param leaderElectionNamespace:global.leaderElection.namespace \
+>   -o ./packages/cert-manager
 > ```
-> `--chart` also supports local `.tgz` archives and local chart directories (add `--build-dependencies` if subcharts aren't unpacked yet). Pass `-f values.yaml` or `--set key=val` for baseline values, or `--extract-feature ingress` to select specific features instead of `--auto-features=true`.
+> - `--extract-name` traces Helm's `Release.Name` into `# kpt-set: ${name}` comments driven by `config/params.yaml`.
+> - `--extract-param <name>:<helmPath>` (or `<helmPath>`) traces arbitrary base Helm values into `# kpt-set:` comments and `config/params.yaml`.
+> - `--crds-as-feature` wraps static `crds/` chart CRDs into a toggleable `crds` feature (`config/crds.yaml`, `functions/feature-crds.yaml`) so one package can install CRDs on Cluster A and skip them on Cluster B.
+> - `--chart` also supports local `.tgz` archives and local chart directories (add `--build-dependencies` if subcharts aren't unpacked yet). Pass `-f values.yaml` or `--set key=val` for baseline values, or `--extract-feature ingress` to select specific features instead of `--auto-features=true`.
 
 The generated package contains:
 
 ```text
 packages/grafana/
-├── Kptfile                  # Standard kpt.dev/v1 pipeline wiring features, checksums & validation
+├── Kptfile                  # Standard kpt.dev/v1 pipeline wiring features, setters, checksums & validation
 ├── import-lock.yaml         # Provenance & integrity hashes (local-config)
-├── resources/               # Baseline rendered KRM manifests
-├── config/                  # User-owned ApplyFeature functionConfigs (local-config)
-└── functions/               # Generated FeatureDefinition blueprints (local-config)
+├── resources/               # Importer-owned baseline rendered KRM manifests
+├── config/                  # User-owned ApplyFeature configs & optional params.yaml (local-config)
+├── functions/               # Generated FeatureDefinition blueprints (local-config)
+├── extra/                   # (Optional) User-owned extra manifests & custom functionConfigs (preserved on update)
+└── secrets/                 # (Optional) User-owned SOPS-encrypted Secrets (preserved on update)
 ```
 
-Once imported, **Helm is no longer needed** to render, diff, or deploy the package. When a newer upstream chart is released, regenerate base resources and feature definitions while preserving your `config/` settings:
+Once imported, **Helm is no longer needed** to render, diff, or deploy the package. When a newer upstream chart is released, regenerate importer-tracked files in `resources/` and `functions/feature-*.yaml` while preserving your `config/` feature toggles, additively merging `config/params.yaml`, keeping `extra/` and `secrets/` untouched, preserving custom `Kptfile` mutators, and validating the full merged pipeline in memory:
 
 ```bash
-# Preview changes first
+# Preview and validate changes first
 kiln import update ./packages/grafana --version 8.6.0 --dry-run
 
 # Apply upstream chart update
@@ -290,10 +305,21 @@ Evaluate the `Kptfile` pipeline in memory without mutating any files on disk:
 kiln render ./packages/demo
 ```
 
-Useful flags:
+Useful flags (the override flags also work on `validate`, `diff`, and `apply`):
 
 - `--include-local-config` — include `local-config: "true"` objects in the rendered YAML output.
-- `--decrypt` — decrypt SOPS secrets in memory when printing to stdout (off by default to prevent accidental secret leaks).
+- `--decrypt` — decrypt SOPS secrets (including encrypted `local-config` inputs) in memory when printing to stdout (off by default to prevent accidental secret leaks).
+- `--override-file <path>` — apply in-memory overrides from a YAML list/stream of `ConfigOverride` entries or directly from a `PackageDeployment` manifest containing `spec.configOverrides`.
+- `--set-feature <name>.enabled=true|false` (or `<name>=true|false`) — toggle an `ApplyFeature` in memory without editing files on disk.
+- `--set-param <key>=<val>` (targets `ConfigMap/package-params`), `<name>:<key>=<val>`, or `<Kind>/<Name>:<key>=<val>` — override parameter values in memory.
+
+```bash
+# Preview per-cluster overrides locally without editing the package
+kiln render ./packages/cert-manager \
+  --set-feature crds.enabled=false \
+  --set-param name=cert-manager-b \
+  --set-param replicas=2
+```
 
 ---
 
@@ -311,10 +337,11 @@ age-keygen -o ~/.config/sops/age/keys.txt
 
 ### 2. Encrypt a Kubernetes `Secret` into Your Package
 
-Create `packages/demo/resources/secret.enc.yaml` and encrypt only `data` / `stringData` with `sops`:
+Place custom secrets in `secrets/` (so `kiln import update` never touches them) and encrypt only `data` / `stringData` with `sops`:
 
 ```bash
-cat <<'EOF' > packages/demo/resources/secret.enc.yaml
+mkdir -p packages/demo/secrets
+cat <<'EOF' > packages/demo/secrets/secret.enc.yaml
 apiVersion: v1
 kind: Secret
 metadata:
@@ -328,10 +355,13 @@ EOF
 sops --encrypt --in-place \
   --age <YOUR_AGE_PUBLIC_KEY> \
   --encrypted-regex '^(data|stringData)$' \
-  packages/demo/resources/secret.enc.yaml
+  packages/demo/secrets/secret.enc.yaml
 ```
 
-You can safely commit `packages/demo/resources/secret.enc.yaml` to Git.
+You can safely commit `packages/demo/secrets/secret.enc.yaml` to Git.
+
+> [!TIP]
+> **Encrypted `local-config` inputs:** You can also SOPS-encrypt `local-config: "true"` `functionConfig` files (for example, an `ApplyFeature` or parameter `ConfigMap` containing sensitive values). During `kiln diff`, `kiln apply`, `kiln render --decrypt`, and `kilnd` reconciliation, Kiln decrypts SOPS-encrypted `local-config` nodes ephemerally in memory **before** running `Kptfile` mutators, then zeroes the decrypted buffers afterward. Default `kiln render` (without `--decrypt`) never decrypts SOPS files.
 
 ### 3. Configure Key Discovery for `kiln`
 
@@ -343,7 +373,7 @@ When a package contains a SOPS-encrypted manifest, `kiln diff`, `kiln apply`, an
 
 ### Security Safeguards
 
-- `kiln render ./packages/demo` keeps SOPS `Secret` manifests **encrypted** unless `--decrypt` is explicitly passed.
+- `kiln render ./packages/demo` keeps SOPS `Secret` and encrypted `local-config` manifests **encrypted** unless `--decrypt` is explicitly passed.
 - `kiln diff ./packages/demo` decrypts in memory to compute an accurate SSA dry-run diff, then **redacts** all `Secret` `data`/`stringData` values as `<redacted:sha256:...>` before printing.
 
 ---
@@ -358,6 +388,7 @@ kiln diff ./packages/demo --namespace kiln-demo --exit-code
 
 - Uses live Kubernetes Server-Side Apply dry-run against your current kubeconfig (or pass `--kubeconfig` / `--context`).
 - With `--exit-code`: exits **`0`** if no drift/changes, **`2`** if changes or prunes are pending, and **`1`** on error.
+- Accepts `--override-file`, `--set-feature`, and `--set-param` to diff cluster-specific overrides from CI.
 - Automatically handles not-yet-installed CRDs and Namespaces gracefully during pre-apply diffs.
 
 ### 2. Apply with Wave Ordering, Health Wait & Pruning
@@ -372,10 +403,17 @@ kiln apply ./packages/demo \
 
 What `kiln apply` does automatically:
 
-1. **Multi-wave ordering:** Applies `CustomResourceDefinition` objects first (wave `-10`) and waits until they reach `Established=True` (refreshing the RESTMapper), then `Namespace` objects (wave `-8`), then standard resources (wave `0`, or custom integer via `kiln.dev/apply-wave`).
-2. **Server-Side Apply + ownership tracking:** Stamps `kiln.dev/managed-by` and `kiln.dev/owner` and tracks the package inventory in a compact ConfigMap (`kiln-inv-<package>`).
+1. **Multi-wave ordering:**
+   - Wave `-10`: `CustomResourceDefinition` objects (waits for `Established=True` and refreshes the RESTMapper)
+   - Wave `-8`: `Namespace` objects
+   - Wave `-5`: Pre-install/pre-upgrade hooks (translated from Helm hooks)
+   - Wave `0`: Standard workloads, Services, RBAC, webhooks, and ConfigMaps/Secrets
+   - Wave `5`: Post-install/post-upgrade hooks
+   - Wave `10`: CustomResources whose API group matches a CRD defined in the same package (for example, a `ClusterIssuer` bundled alongside `cert-manager` CRDs), ensuring controllers and webhooks are healthy before CRs are applied
+   - Any resource can override its wave explicitly via `kiln.dev/apply-wave: "<integer>"`.
+2. **Server-Side Apply + ownership tracking:** Stamps `kiln.dev/managed-by` and `kiln.dev/owner` and tracks the package inventory (including wave number) in a compact ConfigMap (`kiln-inv-<package>`).
 3. **Health checks (`--wait`, default `true`):** Waits for `Deployment`, `StatefulSet`, `DaemonSet`, `Job`, `Pod`, `Service`, and CRDs via `kstatus` before advancing waves.
-4. **Safe pruning (`--prune`, default `true`):** Deletes resources removed from the package in reverse wave order, verifying `kiln.dev/owner` first. CRDs (`--prune-crds=false`) and Namespaces (`--prune-namespaces=false`) are **protected by default**.
+4. **Safe pruning (`--prune`, default `true`):** Deletes resources removed from the package in **reverse wave order** (so wave `10` CRs are pruned before wave `0` controllers/webhooks and wave `-10` CRDs), verifying `kiln.dev/owner` first. CRDs (`--prune-crds=false`) and Namespaces (`--prune-namespaces=false`) are **protected by default**.
 
 Test pruning live by disabling the `ingress` feature and re-applying:
 
@@ -590,7 +628,7 @@ kubectl -n kiln-system create secret generic sops-age \
   --from-file=age.agekey="$HOME/.config/sops/age/keys.txt"
 ```
 
-Now create a `PackageDeployment` that references your `PackageSource`. Notice how `configOverrides` lets you customize `ApplyFeature` toggles per cluster **without duplicating or forking the package**, and `dependsOn` enforces App-of-Apps rollout ordering:
+Now create a `PackageDeployment` that references your `PackageSource`. Notice how `configOverrides` lets you customize `ApplyFeature` toggles and `ConfigMap` parameter files (such as `config/params.yaml`) per cluster **without duplicating or forking the package** (optional `apiVersion` and `namespace` fields disambiguate targets if needed), and `dependsOn` enforces App-of-Apps rollout ordering:
 
 ```yaml
 apiVersion: kiln.dev/v1alpha1
@@ -622,6 +660,11 @@ spec:
           enabled: true
           params:
             host: demo.prod.example.com
+    - kind: ConfigMap
+      name: package-params
+      patch:
+        data:
+          replicas: "2"
 ```
 
 Deleting a `PackageDeployment` triggers the `kiln.dev/finalizer`, which cleanly prunes all owned resources in reverse wave order (respecting CRD/Namespace protections) before removing the custom resource.
@@ -690,8 +733,8 @@ This spins up an ephemeral K3s cluster (`rancher/k3s:v1.31.4-k3s1`, overridable 
 | Annotation | Example Value | Purpose |
 |---|---|---|
 | `config.kubernetes.io/local-config` | `"true"` | Marks package-local KRM config; never applied to the cluster |
-| `kiln.dev/apply-wave` | `"-5"`, `"10"` | Overrides default apply wave (`-10` CRDs, `-8` Namespaces, `0` default) |
-| `kiln.dev/prune` | `"disabled"` | Prevents Kiln from pruning/deleting a resource even if removed from the package |
+| `kiln.dev/apply-wave` | `"-5"`, `"10"` | Overrides default apply wave (`-10` CRDs, `-8` Namespaces, `-5` pre-hooks, `0` workloads, `5` post-hooks, `10` package-defined CRs) |
+| `kiln.dev/prune` | `"disabled"` | Prevents Kiln from pruning/deleting a resource even if removed from the package (also auto-mapped from Helm's `helm.sh/resource-policy: keep`) |
 | `kiln.dev/replace-immutable` | `"true"` | Recreates immutable objects (e.g., `Job`) when their desired spec hash changes |
 | `kiln.dev/checksum-targets` | `"app-config,app-secret"` | Drives `pod-checksum` annotations on Pod templates for automatic rollouts |
 
@@ -700,20 +743,20 @@ This spins up an ephemeral K3s cluster (`rancher/k3s:v1.31.4-k3s1`, overridable 
 ```bash
 # Import & upgrade Helm charts
 kiln import inspect helm --repo <url> --chart <name> [--version <ver>]
-kiln import helm --repo <url> --chart <name> --namespace <ns> -o <pkg-dir>
+kiln import helm --repo <url> --chart <name> --namespace <ns> [--extract-name] [--extract-param <name>:<path>] [--crds-as-feature] -o <pkg-dir>
 kiln import helm --chart oci://<oci-chart> --namespace <ns> -o <pkg-dir>
-kiln import update <pkg-dir> [--version <ver>] [--dry-run]
+kiln import update <pkg-dir> [--version <ver>] [--dry-run] [--force]
 
 # Feature toggles & local evaluation
 kiln feature list <pkg-dir> [-o text|yaml|json]
 kiln feature enable <pkg-dir> <feature> [--param key=val ...]
 kiln feature disable <pkg-dir> <feature>
-kiln validate <pkg-dir> [-o text|yaml|json]
-kiln render <pkg-dir> [--include-local-config] [--decrypt]
+kiln validate <pkg-dir> [-o text|yaml|json] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
+kiln render <pkg-dir> [--include-local-config] [--decrypt] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 
 # Direct / CI cluster delivery
-kiln diff <pkg-dir> [-n <ns>] [--exit-code] [--kubeconfig <path>] [--context <ctx>]
-kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run]
+kiln diff <pkg-dir> [-n <ns>] [--exit-code] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>] [--kubeconfig <path>] [--context <ctx>]
+kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run]
 
 # OCI package registry
@@ -724,7 +767,8 @@ kiln pkg pull oci://<registry>/<repo>[:<tag>] [--semver '<range>'] -o <out-dir>
 kiln bootstrap [--namespace kiln-system] [--image <img:tag>] [--source-url <url>] [--source-semver '<range>' | --source-ref <ref>] [--root-path <path>]
 ```
 
-For deeper architectural details, see:
+For deeper guides and reference documentation, see:
 
-- [Helm-to-Package & KRM Function Generator Design](helm-importer.md)
-- [Controller & CI Apply Design](controller-and-ci-apply.md)
+- [Multi-Cluster Reuse, Composition & Parameter Propagation](multi-cluster-and-composition.md)
+- [Built-in KRM Functions Reference](krm-functions-reference.md)
+- [Helm-to-Package & KRM Function Generator](helm-importer.md)

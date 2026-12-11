@@ -398,7 +398,115 @@ func mutateNode(item *yaml.RNode, fn func(doc map[string]any) error) (*yaml.RNod
 			return nil, err
 		}
 	}
+	copyYAMLComments(item.YNode(), rebuilt.YNode())
 	return rebuilt, nil
+}
+
+// copyYAMLComments recursively preserves HeadComment, LineComment, and FootComment
+// from src onto structurally matching nodes in dst so directives such as `# kpt-set:`
+// survive map-based feature mutations.
+func copyYAMLComments(src, dst *yaml.Node) {
+	if src == nil || dst == nil {
+		return
+	}
+	if src.Kind == yaml.DocumentNode && len(src.Content) > 0 {
+		src = src.Content[0]
+	}
+	if dst.Kind == yaml.DocumentNode && len(dst.Content) > 0 {
+		dst = dst.Content[0]
+	}
+	copyNodeCommentFields(src, dst)
+	if src.Kind != dst.Kind {
+		return
+	}
+
+	switch src.Kind {
+	case yaml.MappingNode:
+		srcKeys := make(map[string]int, len(src.Content)/2)
+		for i := 0; i+1 < len(src.Content); i += 2 {
+			srcKeys[src.Content[i].Value] = i
+		}
+		for i := 0; i+1 < len(dst.Content); i += 2 {
+			si, ok := srcKeys[dst.Content[i].Value]
+			if !ok {
+				continue
+			}
+			copyNodeCommentFields(src.Content[si], dst.Content[i])
+			copyYAMLComments(src.Content[si+1], dst.Content[i+1])
+		}
+
+	case yaml.SequenceNode:
+		// Build lookup by mapping "name" field and by scalar value so inserted/reordered
+		// list items still preserve comments on unchanged entries.
+		srcByName := make(map[string]*yaml.Node)
+		srcByScalar := make(map[string][]*yaml.Node)
+		for _, elem := range src.Content {
+			switch elem.Kind {
+			case yaml.MappingNode:
+				if name := mappingScalarField(elem, "name"); name != "" {
+					if _, exists := srcByName[name]; !exists {
+						srcByName[name] = elem
+					}
+				}
+			case yaml.ScalarNode:
+				srcByScalar[elem.Value] = append(srcByScalar[elem.Value], elem)
+			}
+		}
+
+		scalarCursor := make(map[string]int)
+		for i, dstElem := range dst.Content {
+			switch dstElem.Kind {
+			case yaml.MappingNode:
+				if name := mappingScalarField(dstElem, "name"); name != "" {
+					if srcElem, ok := srcByName[name]; ok {
+						copyYAMLComments(srcElem, dstElem)
+						continue
+					}
+				}
+				if i < len(src.Content) && src.Content[i].Kind == yaml.MappingNode {
+					copyYAMLComments(src.Content[i], dstElem)
+				}
+			case yaml.ScalarNode:
+				if matches := srcByScalar[dstElem.Value]; scalarCursor[dstElem.Value] < len(matches) {
+					srcElem := matches[scalarCursor[dstElem.Value]]
+					scalarCursor[dstElem.Value]++
+					copyYAMLComments(srcElem, dstElem)
+					continue
+				}
+				if i < len(src.Content) && src.Content[i].Kind == yaml.ScalarNode && len(src.Content) == len(dst.Content) {
+					copyYAMLComments(src.Content[i], dstElem)
+				}
+			default:
+				if i < len(src.Content) {
+					copyYAMLComments(src.Content[i], dstElem)
+				}
+			}
+		}
+	}
+}
+
+func copyNodeCommentFields(src, dst *yaml.Node) {
+	if dst.HeadComment == "" && src.HeadComment != "" {
+		dst.HeadComment = src.HeadComment
+	}
+	if dst.LineComment == "" && src.LineComment != "" {
+		dst.LineComment = src.LineComment
+	}
+	if dst.FootComment == "" && src.FootComment != "" {
+		dst.FootComment = src.FootComment
+	}
+}
+
+func mappingScalarField(m *yaml.Node, key string) string {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return ""
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key && m.Content[i+1].Kind == yaml.ScalarNode {
+			return m.Content[i+1].Value
+		}
+	}
+	return ""
 }
 
 func upsertResource(rl *framework.ResourceList, key resourceKey, node *yaml.RNode) {

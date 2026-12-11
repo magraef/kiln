@@ -175,12 +175,15 @@ type Spec struct {
 	KubeVersion          string
 	APIVersions          []string
 	SkipCRDs             bool
+	CRDsAsFeature        bool
 	IncludeTests         bool
 	HookPolicy           HookPolicy
 	NonDetPolicy         NonDetPolicy
 	BaseValues           map[string]any
 	ValuesFiles          []string
 	Features             map[string]FeatureInput
+	Params               map[string]ParamInput
+	ExtractReleaseName   bool
 	AutoExtractFeatures  bool
 	IsStrict             bool
 	KeepOriginAnnotation bool
@@ -284,7 +287,7 @@ type ModifiedTreeError struct {
 // Error implements the error interface.
 func (e *ModifiedTreeError) Error() string {
 	return fmt.Sprintf(
-		"%s: %s (pass --force to overwrite)",
+		"%s: %s (place custom resources in extra/ or secrets/, or pass --force to overwrite)",
 		ErrManagedTreeModified.Error(),
 		strings.Join(e.Modified, ", "),
 	)
