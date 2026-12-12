@@ -97,3 +97,79 @@ entries:
 		t.Fatalf("expected sha256 mismatch error, got: %v", err)
 	}
 }
+
+func TestInjectSentinelsPreservesNullableBooleanDefaults(t *testing.T) {
+	t.Parallel()
+
+	fSpec := kilnv1alpha1.FeatureSpec{
+		Params: map[string]kilnv1alpha1.ParamSpec{
+			"hostUsers": {
+				HelmPath: "deployment.hostUsers",
+				Type:     "boolean",
+				Default:  false,
+			},
+			"omittedFlag": {
+				HelmPath: "deployment.omittedFlag",
+				Type:     "boolean",
+				Default:  false,
+			},
+			"explicitFalse": {
+				HelmPath: "deployment.explicitFalse",
+				Type:     "boolean",
+				Default:  false,
+			},
+			"explicitTrue": {
+				HelmPath: "deployment.explicitTrue",
+				Type:     "boolean",
+				Default:  true,
+			},
+		},
+	}
+
+	baseValues := map[string]any{
+		"deployment": map[string]any{
+			"hostUsers":     nil,
+			"explicitFalse": false,
+			"explicitTrue":  true,
+		},
+	}
+
+	// Default (false) render must preserve nil/omitted booleans instead of coercing them to false.
+	defaultVals, err := helm.InjectSentinels(baseValues, fSpec, nil, false, map[string]bool{
+		"hostUsers":     false,
+		"omittedFlag":   false,
+		"explicitFalse": false,
+		"explicitTrue":  true,
+	})
+	if err != nil {
+		t.Fatalf("InjectSentinels default failed: %v", err)
+	}
+	if got, exists := helm.GetHelmPath(defaultVals, "deployment.hostUsers"); !exists || got != nil {
+		t.Errorf("expected deployment.hostUsers to remain nil, got exists=%v val=%#v", exists, got)
+	}
+	if got, exists := helm.GetHelmPath(defaultVals, "deployment.omittedFlag"); exists {
+		t.Errorf("expected deployment.omittedFlag to remain absent, got %#v", got)
+	}
+	if got, exists := helm.GetHelmPath(defaultVals, "deployment.explicitFalse"); !exists || got != false {
+		t.Errorf("expected deployment.explicitFalse to remain false, got exists=%v val=%#v", exists, got)
+	}
+
+	// Flipping a nullable boolean to true (or explicit true to false) must still inject the override.
+	flippedVals, err := helm.InjectSentinels(baseValues, fSpec, nil, false, map[string]bool{
+		"hostUsers":    true,
+		"omittedFlag":  true,
+		"explicitTrue": false,
+	})
+	if err != nil {
+		t.Fatalf("InjectSentinels flipped failed: %v", err)
+	}
+	if got, _ := helm.GetHelmPath(flippedVals, "deployment.hostUsers"); got != true {
+		t.Errorf("expected deployment.hostUsers=true when overridden, got %#v", got)
+	}
+	if got, _ := helm.GetHelmPath(flippedVals, "deployment.omittedFlag"); got != true {
+		t.Errorf("expected deployment.omittedFlag=true when overridden, got %#v", got)
+	}
+	if got, _ := helm.GetHelmPath(flippedVals, "deployment.explicitTrue"); got != false {
+		t.Errorf("expected deployment.explicitTrue=false when overridden, got %#v", got)
+	}
+}

@@ -100,6 +100,14 @@ func InjectSentinels(
 		if p.HelmPath == "" {
 			continue
 		}
+		// Preserve nullable/omitted Helm boolean defaults (e.g. deployment.hostUsers: null)
+		// when rendering at the default false state so charts checking `kindIs "invalid"`
+		// or `ne .Values.<key> nil` do not synthesize explicit `false` fields.
+		if !boolVal {
+			if existing, exists := GetHelmPath(vals, p.HelmPath); !exists || existing == nil {
+				continue
+			}
+		}
 		if err := SetHelmPath(vals, p.HelmPath, boolVal); err != nil {
 			return nil, err
 		}
