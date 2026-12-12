@@ -81,6 +81,7 @@ type OverrideRow struct {
 
 // EventRow represents a formatted Kubernetes Event row.
 type EventRow struct {
+	Object    string
 	Type      string
 	Reason    string
 	Message   string
@@ -110,18 +111,50 @@ type WaveColumn struct {
 	Resources []ResourceCardData
 }
 
-// ResourceInspectorData holds the live YAML and conditions for the slide-over inspector drawer.
-type ResourceInspectorData struct {
-	Kind       string
-	APIVersion string
-	Namespace  string
+// PodSummary describes a Pod backing a workload resource for log and status inspection.
+type PodSummary struct {
 	Name       string
-	Health     string
-	Message    string
-	IsSecret   bool
-	YAML       string
-	Conditions []ConditionRow
-	Error      string
+	Phase      string
+	StateLabel string
+	Ready      string
+	Restarts   int32
+	IsHealthy  bool
+	Containers []string
+}
+
+// ResourceLogsData holds pod/container log selection state and rendered log text.
+type ResourceLogsData struct {
+	LogsURL           string
+	Pods              []PodSummary
+	SelectedPod       string
+	SelectedContainer string
+	Containers        []string
+	TailLines         int64
+	IsPrevious        bool
+	Logs              string
+	Error             string
+}
+
+// ResourceInspectorData holds the live YAML, conditions, events, and optional logs for the inspector drawer.
+type ResourceInspectorData struct {
+	Kind         string
+	APIVersion   string
+	Namespace    string
+	Name         string
+	Health       string
+	Message      string
+	IsSecret     bool
+	ActiveTab    string
+	SupportsLogs bool
+	YAMLTabURL   string
+	EventsTabURL string
+	LogsTabURL   string
+	YAML         string
+	Conditions   []ConditionRow
+	Events       []EventRow
+	Pods         []PodSummary
+	Logs         *ResourceLogsData
+	Error        string
 }
 
 // DiffLine represents a single formatted line in a unified diff block.

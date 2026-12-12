@@ -18,15 +18,17 @@ func TestUI_DevPreview(t *testing.T) {
 		t.Skip("set KILN_UI_PREVIEW=127.0.0.1:8082 to run the interactive UI preview server")
 	}
 
-	ctrlClient, applyClient, _ := newTestUIDeps(t)
+	deps := newTestUIDeps(t)
 
 	// Rebuild with the requested address and disk-backed static assets for instant CSS edits.
 	srv, err := ui.New(ui.Options{
 		BindAddress:  addr,
 		Version:      "dev-preview",
-		Client:       ctrlClient,
-		APIReader:    ctrlClient,
-		ApplyClient:  applyClient,
+		Client:       deps.ctrlClient,
+		APIReader:    deps.ctrlClient,
+		ApplyClient:  deps.applyClient,
+		KubeClient:   deps.kubeClient,
+		LogFetcher:   deps.logFetcher,
 		DevStaticDir: "static",
 	})
 	if err != nil {

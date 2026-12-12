@@ -21,6 +21,7 @@ import (
 	"github.com/magraef/kiln/internal/version"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -157,6 +158,11 @@ func main() {
 	}
 
 	if uiAddr != "" && uiAddr != "0" {
+		kubeClient, err := kubernetes.NewForConfig(restCfg)
+		if err != nil {
+			logger.Error("failed to initialize kubernetes client for ui", "error", err)
+			os.Exit(1)
+		}
 		uiServer, err := ui.New(ui.Options{
 			BindAddress:  uiAddr,
 			Version:      verInfo.Version,
@@ -164,6 +170,7 @@ func main() {
 			Client:       mgr.GetClient(),
 			APIReader:    mgr.GetAPIReader(),
 			ApplyClient:  applyClient,
+			KubeClient:   kubeClient,
 			Artifacts:    artifacts,
 			Runner:       runner,
 			Logger:       logger,

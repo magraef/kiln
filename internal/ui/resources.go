@@ -17,10 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const maxLiveFetchWorkers = 5
@@ -143,24 +141,69 @@ func (s *Server) evaluateInventoryHealth(
 	return res.Status.String(), res.Message
 }
 
+type inspectRequest struct {
+	depNS     string
+	depName   string
+	gvk       schema.GroupVersionKind
+	namespace string
+	name      string
+	tab       string
+	logParams logRequestParams
+}
+
+func buildInspectorURL(
+	depNS, depName, suffix string,
+	gvk schema.GroupVersionKind,
+	resNS, resName, tab string,
+) string {
+	q := url.Values{}
+	q.Set("group", gvk.Group)
+	q.Set("version", gvk.Version)
+	q.Set("kind", gvk.Kind)
+	q.Set("namespace", resNS)
+	q.Set("name", resName)
+	if tab != "" {
+		q.Set("tab", tab)
+	}
+	return fmt.Sprintf(
+		"/partials/deployments/%s/%s/resource%s?%s",
+		url.PathEscape(depNS),
+		url.PathEscape(depName),
+		suffix,
+		q.Encode(),
+	)
+}
+
 func (s *Server) inspectLiveResource(
 	ctx context.Context,
-	gvk schema.GroupVersionKind,
-	namespace, name string,
+	req inspectRequest,
 ) components.ResourceInspectorData {
-	apiVersion := gvk.Version
-	if gvk.Group != "" {
-		apiVersion = gvk.Group + "/" + gvk.Version
+	apiVersion := req.gvk.Version
+	if req.gvk.Group != "" {
+		apiVersion = req.gvk.Group + "/" + req.gvk.Version
+	}
+
+	canLog := supportsPodLogs(req.gvk.Kind)
+	activeTab := req.tab
+	if activeTab == "logs" && !canLog {
+		activeTab = "yaml"
 	}
 
 	out := components.ResourceInspectorData{
-		Kind:       gvk.Kind,
-		APIVersion: apiVersion,
-		Namespace:  namespace,
-		Name:       name,
-		Health:     "Unknown",
-		IsSecret:   gvk.Kind == "Secret",
-		Conditions: []components.ConditionRow{},
+		Kind:         req.gvk.Kind,
+		APIVersion:   apiVersion,
+		Namespace:    req.namespace,
+		Name:         req.name,
+		Health:       "Unknown",
+		IsSecret:     req.gvk.Kind == "Secret",
+		ActiveTab:    activeTab,
+		SupportsLogs: canLog,
+		YAMLTabURL:   buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "yaml"),
+		EventsTabURL: buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "events"),
+		LogsTabURL:   buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "logs"),
+		Conditions:   []components.ConditionRow{},
+		Events:       []components.EventRow{},
+		Pods:         []components.PodSummary{},
 	}
 
 	if s.applyClient == nil {
@@ -168,11 +211,11 @@ func (s *Server) inspectLiveResource(
 		return out
 	}
 
-	live, err := s.getLiveObject(ctx, gvk, namespace, name)
+	live, err := s.getLiveObject(ctx, req.gvk, req.namespace, req.name)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			out.Health = "Missing"
-			out.Error = fmt.Sprintf("%s/%s was not found in the cluster", gvk.Kind, name)
+			out.Error = fmt.Sprintf("%s/%s was not found in the cluster", req.gvk.Kind, req.name)
 			return out
 		}
 		out.Error = fmt.Sprintf("fetching live object: %v", err)
@@ -182,14 +225,46 @@ func (s *Server) inspectLiveResource(
 	res := health.Evaluate(live)
 	out.Health = res.Status.String()
 	out.Message = res.Message
-	out.Conditions = extractUnstructuredConditions(live)
 
-	renderedYAML, err := apply.RenderSafeYAML(live)
-	if err != nil {
-		out.Error = fmt.Sprintf("rendering manifest yaml: %v", err)
-		return out
+	var podDiscoverErr error
+	if canLog {
+		pods, err := s.discoverPodsForObject(ctx, live)
+		if err != nil {
+			podDiscoverErr = err
+		} else {
+			out.Pods = pods
+		}
 	}
-	out.YAML = renderedYAML
+
+	switch activeTab {
+	case "events":
+		out.Events = s.fetchResourceAndPodEvents(ctx, live, out.Pods)
+	case "logs":
+		logsURL := buildInspectorURL(req.depNS, req.depName, "/logs", req.gvk, req.namespace, req.name, "")
+		var logsData components.ResourceLogsData
+		if podDiscoverErr != nil {
+			logsData = components.ResourceLogsData{
+				LogsURL:    logsURL,
+				Pods:       []components.PodSummary{},
+				Containers: []string{},
+				TailLines:  req.logParams.tailLines,
+				IsPrevious: req.logParams.isPrevious,
+				Error:      fmt.Sprintf("discovering pods: %v", podDiscoverErr),
+			}
+		} else {
+			logsData = s.buildResourceLogsData(ctx, live, out.Pods, logsURL, req.logParams)
+		}
+		out.Logs = &logsData
+	default:
+		out.Conditions = extractUnstructuredConditions(live)
+		renderedYAML, renderErr := apply.RenderSafeYAML(live)
+		if renderErr != nil {
+			out.Error = fmt.Sprintf("rendering manifest yaml: %v", renderErr)
+			return out
+		}
+		out.YAML = renderedYAML
+	}
+
 	return out
 }
 
@@ -250,45 +325,25 @@ func (s *Server) fetchDeploymentEvents(
 	ctx context.Context,
 	namespace, name string,
 ) []components.EventRow {
-	reader := s.apiReader
-	if reader == nil {
-		return []components.EventRow{}
-	}
-
-	var list corev1.EventList
-	selector := fields.Set{
-		"involvedObject.name": name,
-		"involvedObject.kind": kilnv1alpha1.KindPackageDeployment,
-	}.AsSelector()
-
-	err := reader.List(
-		ctx,
-		&list,
-		client.InNamespace(namespace),
-		client.MatchingFieldsSelector{Selector: selector},
-	)
-	if err != nil {
-		s.logger.Debug("unable to list deployment events",
-			"namespace", namespace,
-			"name", name,
-			"error", err,
-		)
+	items := s.listEventsForObject(ctx, namespace, kilnv1alpha1.KindPackageDeployment, name)
+	if len(items) == 0 {
 		return []components.EventRow{}
 	}
 
 	now := s.now()
-	sort.Slice(list.Items, func(i, j int) bool {
-		return eventTimestamp(&list.Items[i]).After(eventTimestamp(&list.Items[j]))
+	sort.Slice(items, func(i, j int) bool {
+		return eventTimestamp(&items[i]).After(eventTimestamp(&items[j]))
 	})
 
-	rows := make([]components.EventRow, 0, len(list.Items))
-	for i := range list.Items {
-		ev := &list.Items[i]
+	rows := make([]components.EventRow, 0, len(items))
+	for i := range items {
+		ev := &items[i]
 		count := ev.Count
 		if count <= 0 {
 			count = 1
 		}
 		rows = append(rows, components.EventRow{
+			Object:    ev.InvolvedObject.Kind + "/" + ev.InvolvedObject.Name,
 			Type:      ev.Type,
 			Reason:    ev.Reason,
 			Message:   ev.Message,

@@ -271,52 +271,222 @@ templ ResourceInspectorDrawer(data ResourceInspectorData) {
 					</button>
 				</div>
 			</div>
-			<div class="kiln-drawer-body">
-				if data.IsSecret {
-					<div class="kiln-notice">
-						@IconLock()
-						<span>Secret data fields are redacted with SHA-256 digests and never exposed in the UI.</span>
-					</div>
+			<div class="kiln-drawer-tabs" role="tablist">
+				<button
+					type="button"
+					class={ "kiln-tab", templ.KV("active", data.ActiveTab == "yaml" || data.ActiveTab == "") }
+					hx-get={ data.YAMLTabURL }
+					hx-target="#drawer-root"
+					hx-swap="innerHTML"
+				>
+					<span>Live YAML</span>
+				</button>
+				<button
+					type="button"
+					class={ "kiln-tab", templ.KV("active", data.ActiveTab == "events") }
+					hx-get={ data.EventsTabURL }
+					hx-target="#drawer-root"
+					hx-swap="innerHTML"
+				>
+					@IconActivity()
+					<span>Events</span>
+					if len(data.Events) > 0 {
+						<span class="kiln-count">{ strconv.Itoa(len(data.Events)) }</span>
+					}
+				</button>
+				if data.SupportsLogs {
+					<button
+						type="button"
+						class={ "kiln-tab", templ.KV("active", data.ActiveTab == "logs") }
+						hx-get={ data.LogsTabURL }
+						hx-target="#drawer-root"
+						hx-swap="innerHTML"
+					>
+						@IconTerminal()
+						<span>Logs</span>
+						if len(data.Pods) > 0 {
+							<span class="kiln-count">{ strconv.Itoa(len(data.Pods)) }</span>
+						}
+					</button>
 				}
+			</div>
+			<div class="kiln-drawer-body">
 				if data.Error != "" {
 					<div class="kiln-card-error">{ data.Error }</div>
 				} else {
-					if data.Message != "" {
-						<div class="kiln-card-ns">Health: <strong>{ data.Message }</strong></div>
+					switch data.ActiveTab {
+						case "events":
+							if len(data.Pods) > 0 {
+								<div class="kiln-panel" style="margin-bottom:0;">
+									<h3>Pods ({ strconv.Itoa(len(data.Pods)) })</h3>
+									<div class="kiln-pod-list">
+										for _, pod := range data.Pods {
+											<div class={ "kiln-pod-row", templ.KV("pod-unhealthy", !pod.IsHealthy) }>
+												<span class="kiln-mono-line">{ pod.Name }</span>
+												<div style="display:flex;align-items:center;gap:0.45rem;">
+													<span class="kiln-chip">ready { pod.Ready }</span>
+													if pod.IsHealthy {
+														<span class="kiln-badge kiln-badge-ready">{ pod.StateLabel }</span>
+													} else {
+														<span class="kiln-badge kiln-badge-failed">{ pod.StateLabel }</span>
+													}
+													if data.SupportsLogs {
+														<button
+															type="button"
+															class="kiln-btn kiln-btn-sm"
+															hx-get={ data.LogsTabURL + "&pod=" + url.QueryEscape(pod.Name) }
+															hx-target="#drawer-root"
+															hx-swap="innerHTML"
+														>
+															@IconTerminal()
+															<span>Logs</span>
+														</button>
+													}
+												</div>
+											</div>
+										}
+									</div>
+								</div>
+							}
+							if len(data.Events) == 0 {
+								<div class="kiln-empty">
+									<p>No recent Kubernetes Events found for this resource.</p>
+								</div>
+							} else {
+								<div class="kiln-panel" style="margin-bottom:0;padding:0;overflow:hidden;">
+									<table class="kiln-table">
+										<thead>
+											<tr>
+												<th>Type</th>
+												<th>Object</th>
+												<th>Reason</th>
+												<th>Message</th>
+												<th>Count</th>
+												<th>Seen</th>
+											</tr>
+										</thead>
+										<tbody>
+											for _, ev := range data.Events {
+												<tr>
+													<td>
+														if ev.Type == "Warning" {
+															<span class="kiln-badge kiln-badge-failed">Warning</span>
+														} else {
+															<span class="kiln-badge kiln-badge-ready">{ ev.Type }</span>
+														}
+													</td>
+													<td><code style="font-size:0.75rem;">{ ev.Object }</code></td>
+													<td><code>{ ev.Reason }</code></td>
+													<td>{ ev.Message }</td>
+													<td>{ strconv.Itoa(int(ev.Count)) }</td>
+													<td style="white-space:nowrap;">{ ev.LastSeen }</td>
+												</tr>
+											}
+										</tbody>
+									</table>
+								</div>
+							}
+						case "logs":
+							if data.Logs != nil {
+								<div id="inspector-logs-panel">
+									@ResourceInspectorLogsBody(*data.Logs)
+								</div>
+							}
+						default:
+							if data.IsSecret {
+								<div class="kiln-notice">
+									@IconLock()
+									<span>Secret data fields are redacted with SHA-256 digests and never exposed in the UI.</span>
+								</div>
+							}
+							if data.Message != "" {
+								<div class="kiln-card-ns">Health: <strong>{ data.Message }</strong></div>
+							}
+							if len(data.Conditions) > 0 {
+								<div class="kiln-panel" style="margin-bottom:0;">
+									<h3>Conditions</h3>
+									<table class="kiln-table">
+										<thead>
+											<tr>
+												<th>Type</th>
+												<th>Status</th>
+												<th>Reason</th>
+												<th>Message</th>
+											</tr>
+										</thead>
+										<tbody>
+											for _, c := range data.Conditions {
+												<tr>
+													<td><strong>{ c.Type }</strong></td>
+													<td>{ c.Status }</td>
+													<td>{ c.Reason }</td>
+													<td>{ c.Message }</td>
+												</tr>
+											}
+										</tbody>
+									</table>
+								</div>
+							}
+							<div>
+								<h3 style="font-size:0.9rem;margin:0 0 0.45rem;">Live YAML</h3>
+								<pre class="kiln-code"><code>{ data.YAML }</code></pre>
+							</div>
 					}
-					if len(data.Conditions) > 0 {
-						<div class="kiln-panel" style="margin-bottom:0;">
-							<h3>Conditions</h3>
-							<table class="kiln-table">
-								<thead>
-									<tr>
-										<th>Type</th>
-										<th>Status</th>
-										<th>Reason</th>
-										<th>Message</th>
-									</tr>
-								</thead>
-								<tbody>
-									for _, c := range data.Conditions {
-										<tr>
-											<td><strong>{ c.Type }</strong></td>
-											<td>{ c.Status }</td>
-											<td>{ c.Reason }</td>
-											<td>{ c.Message }</td>
-										</tr>
-									}
-								</tbody>
-							</table>
-						</div>
-					}
-					<div>
-						<h3 style="font-size:0.9rem;margin:0 0 0.45rem;">Live YAML</h3>
-						<pre class="kiln-code"><code>{ data.YAML }</code></pre>
-					</div>
 				}
 			</div>
 		</aside>
 	</div>
+}
+
+templ ResourceInspectorLogsBody(data ResourceLogsData) {
+	if len(data.Pods) > 0 {
+		<form
+			id="inspector-logs-form"
+			class="kiln-logs-toolbar"
+			hx-get={ data.LogsURL }
+			hx-target="#inspector-logs-panel"
+			hx-swap="innerHTML"
+			hx-trigger="submit, change from:select, change from:input[type=checkbox]"
+		>
+			<select name="pod" aria-label="Select pod">
+				for _, p := range data.Pods {
+					<option value={ p.Name } selected?={ p.Name == data.SelectedPod }>
+						{ fmt.Sprintf("%s (%s)", p.Name, p.StateLabel) }
+					</option>
+				}
+			</select>
+			if len(data.Containers) > 0 {
+				<select name="container" aria-label="Select container">
+					for _, c := range data.Containers {
+						<option value={ c } selected?={ c == data.SelectedContainer }>{ c }</option>
+					}
+				</select>
+			}
+			<select name="tail" aria-label="Tail lines">
+				<option value="100" selected?={ data.TailLines == 100 }>100 lines</option>
+				<option value="200" selected?={ data.TailLines == 200 }>200 lines</option>
+				<option value="500" selected?={ data.TailLines == 500 }>500 lines</option>
+				<option value="1000" selected?={ data.TailLines == 1000 }>1000 lines</option>
+			</select>
+			<label class="kiln-check-inline">
+				<input type="checkbox" name="previous" value="true" checked?={ data.IsPrevious }/>
+				<span>Previous</span>
+			</label>
+			<button type="submit" class="kiln-btn kiln-btn-sm">
+				@IconSync(false)
+				<span>Refresh</span>
+			</button>
+		</form>
+	}
+	if data.Error != "" {
+		<div class="kiln-card-error">{ data.Error }</div>
+	} else if data.Logs == "" {
+		<div class="kiln-empty">
+			<p>No log output available for this container yet.</p>
+		</div>
+	} else {
+		<pre class="kiln-log-viewer"><code>{ data.Logs }</code></pre>
+	}
 }
 
 templ DiffPanel(diff DiffView) {

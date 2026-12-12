@@ -17,6 +17,7 @@ import (
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/source"
 	"github.com/magraef/kiln/internal/ui/static"
+	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -31,6 +32,8 @@ type Options struct {
 	Client       client.Client
 	APIReader    client.Reader
 	ApplyClient  *apply.Client
+	KubeClient   kubernetes.Interface
+	LogFetcher   LogFetcher
 	Artifacts    *source.ArtifactStore
 	Runner       *pipeline.Runner
 	Broker       *Broker
@@ -47,6 +50,8 @@ type Server struct {
 	client      client.Client
 	apiReader   client.Reader
 	applyClient *apply.Client
+	kubeClient  kubernetes.Interface
+	logFetcher  LogFetcher
 	artifacts   *source.ArtifactStore
 	runner      *pipeline.Runner
 	broker      *Broker
@@ -94,6 +99,8 @@ func New(opts Options) (*Server, error) {
 		client:      opts.Client,
 		apiReader:   apiReader,
 		applyClient: opts.ApplyClient,
+		kubeClient:  opts.KubeClient,
+		logFetcher:  opts.LogFetcher,
 		artifacts:   opts.Artifacts,
 		runner:      opts.Runner,
 		broker:      broker,

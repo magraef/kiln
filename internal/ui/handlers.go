@@ -38,6 +38,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/diff", s.handleDeploymentDiffPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/events", s.handleDeploymentEventsPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resource", s.handleResourceInspectorPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resource/logs", s.handleResourceLogsPartial)
 
 	// Sources
 	mux.HandleFunc("GET /sources", s.handleSourcesPage)
@@ -196,6 +197,42 @@ func (s *Server) handleDeploymentEventsPartial(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) handleResourceInspectorPartial(w http.ResponseWriter, r *http.Request) {
+	req, ok := s.parseAndAuthorizeResourceInspect(w, r)
+	if !ok {
+		return
+	}
+
+	data := s.inspectLiveResource(r.Context(), req)
+	s.renderComponent(w, r, components.ResourceInspectorDrawer(data))
+}
+
+func (s *Server) handleResourceLogsPartial(w http.ResponseWriter, r *http.Request) {
+	req, ok := s.parseAndAuthorizeResourceInspect(w, r)
+	if !ok {
+		return
+	}
+
+	if s.applyClient == nil {
+		s.renderComponent(w, r, components.ResourceInspectorLogsBody(components.ResourceLogsData{
+			Error: "dynamic Kubernetes client is not configured",
+		}))
+		return
+	}
+
+	live, err := s.getLiveObject(r.Context(), req.gvk, req.namespace, req.name)
+	if err != nil {
+		s.renderComponent(w, r, components.ResourceInspectorLogsBody(components.ResourceLogsData{
+			Error: fmt.Sprintf("fetching live object: %v", err),
+		}))
+		return
+	}
+
+	logsURL := buildInspectorURL(req.depNS, req.depName, "/logs", req.gvk, req.namespace, req.name, "")
+	data := s.fetchResourceLogs(r.Context(), live, logsURL, req.logParams)
+	s.renderComponent(w, r, components.ResourceInspectorLogsBody(data))
+}
+
+func (s *Server) parseAndAuthorizeResourceInspect(w http.ResponseWriter, r *http.Request) (inspectRequest, bool) {
 	q := r.URL.Query()
 	gvk := schema.GroupVersionKind{
 		Group:   q.Get("group"),
@@ -207,30 +244,46 @@ func (s *Server) handleResourceInspectorPartial(w http.ResponseWriter, r *http.R
 
 	if gvk.Version == "" || gvk.Kind == "" || resName == "" {
 		http.Error(w, "version, kind, and name query parameters are required", http.StatusBadRequest)
-		return
+		return inspectRequest{}, false
 	}
 
 	// Ensure the requested resource belongs to the deployment's inventory so the UI
-	// cannot be used as an arbitrary cluster resource browser.
+	// cannot be used as an arbitrary cluster resource or log browser.
 	depNS := r.PathValue("namespace")
 	depName := r.PathValue("name")
 	var pd kilnv1alpha1.PackageDeployment
 	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: depNS, Name: depName}, &pd); err != nil {
 		if apierrors.IsNotFound(err) {
 			http.NotFound(w, r)
-			return
+			return inspectRequest{}, false
 		}
 		s.renderServerError(w, "verifying resource ownership", err)
-		return
+		return inspectRequest{}, false
 	}
 
 	if !inventoryContains(pd.Status.Inventory, gvk, resNS, resName) {
 		http.Error(w, "resource is not tracked in this deployment's inventory", http.StatusNotFound)
-		return
+		return inspectRequest{}, false
 	}
 
-	data := s.inspectLiveResource(r.Context(), gvk, resNS, resName)
-	s.renderComponent(w, r, components.ResourceInspectorDrawer(data))
+	return inspectRequest{
+		depNS:     depNS,
+		depName:   depName,
+		gvk:       gvk,
+		namespace: resNS,
+		name:      resName,
+		tab:       sanitizeInspectorTab(q.Get("tab")),
+		logParams: parseLogRequestParams(q.Get("pod"), q.Get("container"), q.Get("tail"), q.Get("previous")),
+	}, true
+}
+
+func sanitizeInspectorTab(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "events", "logs":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "yaml"
+	}
 }
 
 func (s *Server) handleSourcesPage(w http.ResponseWriter, r *http.Request) {

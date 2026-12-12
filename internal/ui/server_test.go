@@ -3,6 +3,7 @@ package ui_test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,11 +22,21 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
+type testUIDeps struct {
+	ctrlClient  client.Client
+	applyClient *apply.Client
+	kubeClient  kubernetes.Interface
+	logFetcher  ui.LogFetcher
+	now         time.Time
+}
+
+func newTestUIDeps(t *testing.T) testUIDeps {
 	t.Helper()
 
 	scheme := runtime.NewScheme()
@@ -38,8 +49,9 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 
 	now := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
 	reconcileTime := metav1.NewTime(now.Add(-3 * time.Minute))
+	gitReconcileTime := metav1.NewTime(now.Add(-90 * time.Second))
 
-	src := &kilnv1alpha1.PackageSource{
+	ociSrc := &kilnv1alpha1.PackageSource{
 		ObjectMeta: metav1.ObjectMeta{Name: "platform-oci", Namespace: "prod"},
 		Spec: kilnv1alpha1.PackageSourceSpec{
 			OCI: &kilnv1alpha1.OCISource{
@@ -66,6 +78,35 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 		},
 	}
 
+	gitSrc := &kilnv1alpha1.PackageSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-git", Namespace: "prod"},
+		Spec: kilnv1alpha1.PackageSourceSpec{
+			Interval: metav1.Duration{Duration: 2 * time.Minute},
+			Git: &kilnv1alpha1.GitSource{
+				URL:        "https://github.com/acme/platform-apps.git",
+				Ref:        kilnv1alpha1.GitRef{Branch: "main"},
+				SparsePath: "apps/",
+			},
+		},
+		Status: kilnv1alpha1.PackageSourceStatus{
+			Artifact: &kilnv1alpha1.Artifact{
+				Revision:       "main@9f3a1c2d4e8b7a6c",
+				Digest:         "sha256:9f3a1c2d4e8b7a6c11223344",
+				LastUpdateTime: gitReconcileTime,
+				Size:           45056,
+			},
+			Conditions: []metav1.Condition{
+				{
+					Type:               kilnv1alpha1.ConditionReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             "ArtifactReady",
+					Message:            "fetched commit 9f3a1c2 from branch main",
+					LastTransitionTime: gitReconcileTime,
+				},
+			},
+		},
+	}
+
 	readyDep := &kilnv1alpha1.PackageDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "payments-api", Namespace: "prod"},
 		Spec: kilnv1alpha1.PackageDeploymentSpec{
@@ -80,14 +121,42 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "prod", Name: "payments-cfg", Wave: 0},
 				{Group: "", Version: "v1", Kind: "Secret", Namespace: "prod", Name: "payments-db", Wave: 0},
 				{Group: "apps", Version: "v1", Kind: "Deployment", Namespace: "prod", Name: "payments-api", Wave: 1},
+				{Group: "", Version: "v1", Kind: "Service", Namespace: "prod", Name: "payments-api", Wave: 1},
 			},
 			Conditions: []metav1.Condition{
 				{
 					Type:               kilnv1alpha1.ConditionReady,
 					Status:             metav1.ConditionTrue,
 					Reason:             "ReconciliationSucceeded",
-					Message:            "applied 3 resource(s)",
+					Message:            "applied 4 resource(s)",
 					LastTransitionTime: reconcileTime,
+				},
+			},
+		},
+	}
+
+	gitReadyDep := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-frontend", Namespace: "prod"},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "platform-git"},
+			Path:            "./apps/web-frontend",
+			TargetNamespace: "prod",
+		},
+		Status: kilnv1alpha1.PackageDeploymentStatus{
+			LastAppliedRevision: "main@9f3a1c2d4e8b7a6c",
+			LastReconcileTime:   &gitReconcileTime,
+			Inventory: []kilnv1alpha1.InventoryEntry{
+				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "prod", Name: "web-frontend-cfg", Wave: 0},
+				{Group: "apps", Version: "v1", Kind: "Deployment", Namespace: "prod", Name: "web-frontend", Wave: 1},
+				{Group: "", Version: "v1", Kind: "Service", Namespace: "prod", Name: "web-frontend", Wave: 1},
+			},
+			Conditions: []metav1.Condition{
+				{
+					Type:               kilnv1alpha1.ConditionReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             "ReconciliationSucceeded",
+					Message:            "applied 3 resource(s) from Git",
+					LastTransitionTime: gitReconcileTime,
 				},
 			},
 		},
@@ -96,16 +165,26 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 	failedDep := &kilnv1alpha1.PackageDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "analytics-worker", Namespace: "staging"},
 		Spec: kilnv1alpha1.PackageDeploymentSpec{
-			SourceRef: kilnv1alpha1.SourceReference{Name: "platform-oci", Namespace: "prod"},
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "platform-git", Namespace: "prod"},
+			Path:            "./apps/analytics-worker",
+			TargetNamespace: "staging",
 		},
 		Status: kilnv1alpha1.PackageDeploymentStatus{
+			LastAppliedRevision: "main@9f3a1c2d4e8b7a6c",
+			LastReconcileTime:   &gitReconcileTime,
+			Inventory: []kilnv1alpha1.InventoryEntry{
+				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "staging", Name: "analytics-cfg", Wave: 0},
+				{Group: "", Version: "v1", Kind: "Secret", Namespace: "staging", Name: "analytics-db", Wave: 0},
+				{Group: "apps", Version: "v1", Kind: "Deployment", Namespace: "staging", Name: "analytics-worker", Wave: 1},
+				{Group: "", Version: "v1", Kind: "Service", Namespace: "staging", Name: "analytics-metrics", Wave: 1},
+			},
 			Conditions: []metav1.Condition{
 				{
 					Type:               kilnv1alpha1.ConditionReady,
 					Status:             metav1.ConditionFalse,
 					Reason:             "ApplyFailed",
-					Message:            "health timeout Deployment/worker",
-					LastTransitionTime: reconcileTime,
+					Message:            "health timeout Deployment/analytics-worker (CrashLoopBackOff)",
+					LastTransitionTime: gitReconcileTime,
 				},
 			},
 		},
@@ -114,49 +193,165 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 	ctrlClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&kilnv1alpha1.PackageSource{}, &kilnv1alpha1.PackageDeployment{}).
-		WithObjects(src, readyDep, failedDep).
+		WithObjects(ociSrc, gitSrc, readyDep, gitReadyDep, failedDep).
 		Build()
 
-	liveCM := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "ConfigMap",
-			"metadata":   map[string]any{"name": "payments-cfg", "namespace": "prod"},
-			"data":       map[string]any{"LOG_LEVEL": "info"},
+	liveObjects := []runtime.Object{
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "payments-cfg", "namespace": "prod"},
+				"data":       map[string]any{"LOG_LEVEL": "info", "HTTP_PORT": "8080"},
+			},
 		},
-	}
-	liveSecret := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata":   map[string]any{"name": "payments-db", "namespace": "prod"},
-			"data":       map[string]any{"password": "c3VwZXItc2VjcmV0LXBhc3N3b3Jk"},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": "payments-db", "namespace": "prod"},
+				"data":       map[string]any{"password": "c3VwZXItc2VjcmV0LXBhc3N3b3Jk"},
+			},
 		},
-	}
-	unownedSecret := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata":   map[string]any{"name": "cluster-admin-token", "namespace": "kube-system"},
-			"data":       map[string]any{"token": "dG9wLXNlY3JldA=="},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": "cluster-admin-token", "namespace": "kube-system"},
+				"data":       map[string]any{"token": "dG9wLXNlY3JldA=="},
+			},
 		},
-	}
-	liveDep := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       "Deployment",
-			"metadata":   map[string]any{"name": "payments-api", "namespace": "prod", "generation": int64(2)},
-			"spec":       map[string]any{"replicas": int64(3)},
-			"status": map[string]any{
-				"observedGeneration": int64(2),
-				"updatedReplicas":    int64(3),
-				"readyReplicas":      int64(3),
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "payments-api", "namespace": "prod", "generation": int64(2)},
+				"spec": map[string]any{
+					"replicas": int64(3),
+					"selector": map[string]any{
+						"matchLabels": map[string]any{"app": "payments-api"},
+					},
+				},
+				"status": map[string]any{
+					"observedGeneration": int64(2),
+					"updatedReplicas":    int64(3),
+					"readyReplicas":      int64(3),
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata":   map[string]any{"name": "payments-api", "namespace": "prod"},
+				"spec": map[string]any{
+					"type":     "ClusterIP",
+					"selector": map[string]any{"app": "payments-api"},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "web-frontend-cfg", "namespace": "prod"},
+				"data":       map[string]any{"API_BASE_URL": "https://api.prod.internal"},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "web-frontend", "namespace": "prod", "generation": int64(4)},
+				"spec": map[string]any{
+					"replicas": int64(2),
+					"selector": map[string]any{
+						"matchLabels": map[string]any{"app": "web-frontend"},
+					},
+				},
+				"status": map[string]any{
+					"observedGeneration": int64(4),
+					"updatedReplicas":    int64(2),
+					"readyReplicas":      int64(2),
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata":   map[string]any{"name": "web-frontend", "namespace": "prod"},
+				"spec": map[string]any{
+					"type":     "ClusterIP",
+					"selector": map[string]any{"app": "web-frontend"},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "analytics-cfg", "namespace": "staging"},
+				"data":       map[string]any{"BATCH_SIZE": "500", "CLICKHOUSE_HOST": "clickhouse.staging.svc"},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": "analytics-db", "namespace": "staging"},
+				"data":       map[string]any{"dsn": "cG9zdGdyZXM6Ly9hbmFseXRpY3M6c2VjcmV0QGRiOjU0MzI="},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "analytics-worker", "namespace": "staging", "generation": int64(3)},
+				"spec": map[string]any{
+					"replicas": int64(2),
+					"selector": map[string]any{
+						"matchLabels": map[string]any{"app": "analytics-worker"},
+					},
+				},
+				"status": map[string]any{
+					"observedGeneration":  int64(3),
+					"replicas":            int64(2),
+					"updatedReplicas":     int64(2),
+					"readyReplicas":       int64(1),
+					"unavailableReplicas": int64(1),
+					"conditions": []any{
+						map[string]any{
+							"type":    "Progressing",
+							"status":  "False",
+							"reason":  "ProgressDeadlineExceeded",
+							"message": `ReplicaSet "analytics-worker-6d9f4c" has timed out progressing.`,
+						},
+						map[string]any{
+							"type":    "Available",
+							"status":  "False",
+							"reason":  "MinimumReplicasUnavailable",
+							"message": "Deployment does not have minimum availability.",
+						},
+					},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata":   map[string]any{"name": "analytics-metrics", "namespace": "staging"},
+				"spec": map[string]any{
+					"type":     "ClusterIP",
+					"selector": map[string]any{"app": "analytics-worker"},
+				},
 			},
 		},
 	}
 
 	dynScheme := runtime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClient(dynScheme, liveCM, liveSecret, unownedSecret, liveDep)
+	dyn := dynamicfake.NewSimpleDynamicClient(dynScheme, liveObjects...)
 	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{
 		{Version: "v1"},
 		{Group: "apps", Version: "v1"},
@@ -174,32 +369,340 @@ func newTestUIDeps(t *testing.T) (client.Client, *apply.Client, time.Time) {
 		apimeta.RESTScopeNamespace,
 	)
 	mapper.AddSpecific(
+		schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Service"},
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "services"},
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "services"},
+		apimeta.RESTScopeNamespace,
+	)
+	mapper.AddSpecific(
 		schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
 		schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
 		schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
 		apimeta.RESTScopeNamespace,
 	)
 
-	return ctrlClient, apply.NewClient(dyn, mapper), now
+	kubeClient := k8sfake.NewClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "payments-api-5c8b7f-a1b2",
+				Namespace: "prod",
+				Labels:    map[string]string{"app": "payments-api"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "api"},
+					{Name: "envoy-sidecar"},
+				},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "api", Ready: true, RestartCount: 0},
+					{Name: "envoy-sidecar", Ready: true, RestartCount: 0},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "payments-api-5c8b7f-c3d4",
+				Namespace: "prod",
+				Labels:    map[string]string{"app": "payments-api"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "api"},
+					{Name: "envoy-sidecar"},
+				},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "api", Ready: true, RestartCount: 0},
+					{Name: "envoy-sidecar", Ready: true, RestartCount: 0},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "web-frontend-7b9d4e-x1y2",
+				Namespace: "prod",
+				Labels:    map[string]string{"app": "web-frontend"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "nginx"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "nginx", Ready: true, RestartCount: 0},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-worker-6d9f4c-k2p8",
+				Namespace: "staging",
+				Labels:    map[string]string{"app": "analytics-worker"},
+			},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "db-migrate"}},
+				Containers:     []corev1.Container{{Name: "worker"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				InitContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:  "db-migrate",
+						Ready: true,
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"},
+						},
+					},
+				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:         "worker",
+						Ready:        false,
+						RestartCount: 5,
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "CrashLoopBackOff",
+								Message: "back-off 2m40s restarting failed container=worker",
+							},
+						},
+					},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-worker-6d9f4c-m9q1",
+				Namespace: "staging",
+				Labels:    map[string]string{"app": "analytics-worker"},
+			},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "db-migrate"}},
+				Containers:     []corev1.Container{{Name: "worker"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "worker", Ready: true, RestartCount: 0},
+				},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns-abc123",
+				Namespace: "kube-system",
+				Labels:    map[string]string{"k8s-app": "kube-dns"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "coredns"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+			},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "payments-pd-reconciled",
+				Namespace: "prod",
+				UID:       types.UID("ev-1"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      kilnv1alpha1.KindPackageDeployment,
+				Name:      "payments-api",
+				Namespace: "prod",
+			},
+			Type:          corev1.EventTypeNormal,
+			Reason:        "Reconciled",
+			Message:       "applied 4 resource(s) at revision v1.8.2",
+			Count:         1,
+			LastTimestamp: reconcileTime,
+			Source:        corev1.EventSource{Component: "kilnd"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "payments-dep-scale",
+				Namespace: "prod",
+				UID:       types.UID("ev-2"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Deployment",
+				Name:      "payments-api",
+				Namespace: "prod",
+			},
+			Type:          corev1.EventTypeNormal,
+			Reason:        "ScalingReplicaSet",
+			Message:       "Scaled up replica set payments-api-5c8b7f to 3",
+			Count:         1,
+			LastTimestamp: reconcileTime,
+			Source:        corev1.EventSource{Component: "deployment-controller"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-pd-failed",
+				Namespace: "staging",
+				UID:       types.UID("ev-3"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      kilnv1alpha1.KindPackageDeployment,
+				Name:      "analytics-worker",
+				Namespace: "staging",
+			},
+			Type:          corev1.EventTypeWarning,
+			Reason:        "HealthTimeout",
+			Message:       "Deployment/analytics-worker failed health check: ProgressDeadlineExceeded",
+			Count:         2,
+			LastTimestamp: gitReconcileTime,
+			Source:        corev1.EventSource{Component: "kilnd"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-dep-scale",
+				Namespace: "staging",
+				UID:       types.UID("ev-4"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Deployment",
+				Name:      "analytics-worker",
+				Namespace: "staging",
+			},
+			Type:          corev1.EventTypeNormal,
+			Reason:        "ScalingReplicaSet",
+			Message:       "Scaled up replica set analytics-worker-6d9f4c to 2",
+			Count:         1,
+			LastTimestamp: metav1.NewTime(now.Add(-4 * time.Minute)),
+			Source:        corev1.EventSource{Component: "deployment-controller"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-pod-backoff",
+				Namespace: "staging",
+				UID:       types.UID("ev-5"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Name:      "analytics-worker-6d9f4c-k2p8",
+				Namespace: "staging",
+			},
+			Type:          corev1.EventTypeWarning,
+			Reason:        "BackOff",
+			Message:       "Back-off restarting failed container worker in pod analytics-worker-6d9f4c-k2p8_staging",
+			Count:         6,
+			LastTimestamp: metav1.NewTime(now.Add(-20 * time.Second)),
+			Source:        corev1.EventSource{Component: "kubelet"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "analytics-pod-pulled",
+				Namespace: "staging",
+				UID:       types.UID("ev-6"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Name:      "analytics-worker-6d9f4c-k2p8",
+				Namespace: "staging",
+			},
+			Type:          corev1.EventTypeNormal,
+			Reason:        "Pulled",
+			Message:       `Successfully pulled image "ghcr.io/acme/analytics-worker:9f3a1c2" in 1.4s`,
+			Count:         1,
+			LastTimestamp: metav1.NewTime(now.Add(-3 * time.Minute)),
+			Source:        corev1.EventSource{Component: "kubelet"},
+		},
+		&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kube-system-unrelated",
+				Namespace: "kube-system",
+				UID:       types.UID("ev-7"),
+			},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Name:      "coredns-abc123",
+				Namespace: "kube-system",
+			},
+			Type:          corev1.EventTypeNormal,
+			Reason:        "Started",
+			Message:       "Started container coredns",
+			Count:         1,
+			LastTimestamp: reconcileTime,
+			Source:        corev1.EventSource{Component: "kubelet"},
+		},
+	)
+
+	logFetcher := func(_ context.Context, namespace, pod, container string, _ int64, previous bool) (string, error) {
+		switch {
+		case namespace == "staging" && pod == "analytics-worker-6d9f4c-k2p8" && container == "db-migrate":
+			return strings.Join([]string{
+				"2026-12-11T21:56:11.012Z INFO  db-migrate: connecting to clickhouse.staging.svc:9000",
+				"2026-12-11T21:56:11.482Z INFO  db-migrate: schema version 42 already applied",
+				"2026-12-11T21:56:11.484Z INFO  db-migrate: migration complete, exiting 0",
+			}, "\n"), nil
+		case namespace == "staging" && pod == "analytics-worker-6d9f4c-k2p8" && previous:
+			return strings.Join([]string{
+				"2026-12-11T21:58:02.104Z INFO  worker: starting analytics-worker commit=9f3a1c2 batch_size=500",
+				"2026-12-11T21:58:02.215Z INFO  worker: dialing clickhouse.staging.svc:9000",
+				"2026-12-11T21:58:07.216Z ERROR worker: dial tcp 10.96.44.18:9000: i/o timeout (attempt 3/3)",
+				"2026-12-11T21:58:07.217Z FATAL worker: unable to initialize ingestion sink; exiting with code 1",
+			}, "\n"), nil
+		case namespace == "staging" && pod == "analytics-worker-6d9f4c-k2p8":
+			return strings.Join([]string{
+				"2026-12-11T21:59:31.008Z INFO  worker: starting analytics-worker commit=9f3a1c2 batch_size=500",
+				"2026-12-11T21:59:31.119Z WARN  worker: retrying connection to clickhouse.staging.svc:9000",
+				"2026-12-11T21:59:36.120Z ERROR worker: dial tcp 10.96.44.18:9000: connection refused",
+				"2026-12-11T21:59:36.121Z FATAL worker: crash loop threshold reached; exiting with code 1",
+			}, "\n"), nil
+		case namespace == "prod" && strings.HasPrefix(pod, "payments-api-") && container == "envoy-sidecar":
+			return strings.Join([]string{
+				"2026-12-11T21:58:12.001Z [info][main] envoy ready listening on 0.0.0.0:15001",
+				"2026-12-11T21:59:40.442Z [info][http] GET /healthz 200 1ms upstream=127.0.0.1:8080",
+			}, "\n"), nil
+		case namespace == "prod" && strings.HasPrefix(pod, "payments-api-"):
+			return strings.Join([]string{
+				"2026-12-11T21:57:04.112Z INFO  payments-api: listening on :8080 revision=v1.8.2",
+				"2026-12-11T21:58:51.903Z INFO  payments-api: processed webhook id=evt_9281a latency_ms=14",
+				"2026-12-11T21:59:40.441Z INFO  payments-api: GET /healthz status=200",
+			}, "\n"), nil
+		case namespace == "prod" && strings.HasPrefix(pod, "web-frontend-"):
+			return strings.Join([]string{
+				"2026-12-11T21:58:30.002Z INFO  nginx: serving static bundle from Git commit 9f3a1c2",
+				"2026-12-11T21:59:51.114Z INFO  nginx: GET / 200 2ms",
+			}, "\n"), nil
+		default:
+			return fmt.Sprintf("2026-12-11T21:59:59Z INFO  %s/%s: container running", pod, container), nil
+		}
+	}
+
+	return testUIDeps{
+		ctrlClient:  ctrlClient,
+		applyClient: apply.NewClient(dyn, mapper),
+		kubeClient:  kubeClient,
+		logFetcher:  logFetcher,
+		now:         now,
+	}
 }
 
 func newTestUIServer(t *testing.T, isReadOnly bool) (*ui.Server, client.Client) {
 	t.Helper()
-	ctrlClient, applyClient, now := newTestUIDeps(t)
+	deps := newTestUIDeps(t)
 
 	srv, err := ui.New(ui.Options{
 		BindAddress: "127.0.0.1:0",
 		Version:     "v0.4.0-test",
 		IsReadOnly:  isReadOnly,
-		Client:      ctrlClient,
-		APIReader:   ctrlClient,
-		ApplyClient: applyClient,
-		Now:         func() time.Time { return now },
+		Client:      deps.ctrlClient,
+		APIReader:   deps.ctrlClient,
+		ApplyClient: deps.applyClient,
+		KubeClient:  deps.kubeClient,
+		LogFetcher:  deps.logFetcher,
+		Now:         func() time.Time { return deps.now },
 	})
 	if err != nil {
 		t.Fatalf("ui.New: %v", err)
 	}
-	return srv, ctrlClient
+	return srv, deps.ctrlClient
 }
 
 func TestUI_OverviewAndFiltering(t *testing.T) {
@@ -214,7 +717,7 @@ func TestUI_OverviewAndFiltering(t *testing.T) {
 		t.Fatalf("GET / status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"payments-api", "analytics-worker", "SSE Live", "kiln-theme", "v0.4.0-test"} {
+	for _, want := range []string{"payments-api", "web-frontend", "analytics-worker", "platform-git", "SSE Live", "kiln-theme", "v0.4.0-test"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET / missing %q", want)
 		}
@@ -240,6 +743,20 @@ func TestUI_OverviewAndFiltering(t *testing.T) {
 	}
 	if strings.Contains(filtered, "payments-api") {
 		t.Errorf("did not expect Ready deployment payments-api in Failed filter")
+	}
+
+	// Verify both OCI and Git sources appear on /sources
+	req = httptest.NewRequest(http.MethodGet, "/sources", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sources status = %d, want 200", rec.Code)
+	}
+	sourcesBody := rec.Body.String()
+	for _, want := range []string{"platform-oci", "platform-git", "https://github.com/acme/platform-apps.git", "branch: main"} {
+		if !strings.Contains(sourcesBody, want) {
+			t.Errorf("GET /sources missing %q", want)
+		}
 	}
 }
 
@@ -289,6 +806,97 @@ func TestUI_DetailWaveBoardAndSecretRedaction(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("inspecting unowned Secret returned %d, want 404", rec.Code)
+	}
+}
+
+func TestUI_ResourceInspectorEventsAndLogs(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestUIServer(t, false)
+
+	// 1. Events tab on failing Git-backed Deployment shows both Deployment & crashing Pod events + Pod summary
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/partials/deployments/staging/analytics-worker/resource?group=apps&version=v1&kind=Deployment&namespace=staging&name=analytics-worker&tab=events",
+		nil,
+	)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resource events tab status = %d, want 200", rec.Code)
+	}
+	eventsHTML := rec.Body.String()
+	for _, want := range []string{
+		"analytics-worker-6d9f4c-k2p8",
+		"CrashLoopBackOff",
+		"BackOff",
+		"ScalingReplicaSet",
+		"Pod/analytics-worker-6d9f4c-k2p8",
+		"Deployment/analytics-worker",
+	} {
+		if !strings.Contains(eventsHTML, want) {
+			t.Errorf("resource events tab missing %q", want)
+		}
+	}
+	if strings.Contains(eventsHTML, "coredns-abc123") {
+		t.Errorf("resource events tab leaked unrelated kube-system Pod event")
+	}
+
+	// 2. Logs tab automatically selects the unhealthy crashing pod first
+	req = httptest.NewRequest(
+		http.MethodGet,
+		"/partials/deployments/staging/analytics-worker/resource?group=apps&version=v1&kind=Deployment&namespace=staging&name=analytics-worker&tab=logs",
+		nil,
+	)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resource logs tab status = %d, want 200", rec.Code)
+	}
+	logsHTML := rec.Body.String()
+	for _, want := range []string{
+		"analytics-worker-6d9f4c-k2p8",
+		"db-migrate",
+		"worker",
+		"connection refused",
+	} {
+		if !strings.Contains(logsHTML, want) {
+			t.Errorf("resource logs tab missing %q", want)
+		}
+	}
+
+	// 3. Dedicated logs partial supports previous=true and container switching
+	req = httptest.NewRequest(
+		http.MethodGet,
+		"/partials/deployments/staging/analytics-worker/resource/logs?group=apps&version=v1&kind=Deployment&namespace=staging&name=analytics-worker&pod=analytics-worker-6d9f4c-k2p8&container=worker&previous=true",
+		nil,
+	)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("previous logs partial status = %d, want 200", rec.Code)
+	}
+	prevHTML := rec.Body.String()
+	if !strings.Contains(prevHTML, "unable to initialize ingestion sink") {
+		t.Errorf("expected previous crash logs, got:\n%s", prevHTML)
+	}
+
+	// 4. Requesting logs for an unowned pod is rejected cleanly
+	req = httptest.NewRequest(
+		http.MethodGet,
+		"/partials/deployments/staging/analytics-worker/resource/logs?group=apps&version=v1&kind=Deployment&namespace=staging&name=analytics-worker&pod=coredns-abc123",
+		nil,
+	)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unowned pod log request status = %d, want 200 with error banner", rec.Code)
+	}
+	unownedHTML := rec.Body.String()
+	if !strings.Contains(unownedHTML, "does not belong to Deployment/analytics-worker") {
+		t.Errorf("expected ownership rejection message, got:\n%s", unownedHTML)
+	}
+	if strings.Contains(unownedHTML, "container running") {
+		t.Errorf("leaked logs for unowned pod!")
 	}
 }
 
