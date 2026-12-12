@@ -2,8 +2,10 @@ package components
 
 func statusBadgeClass(status string) string {
 	switch status {
-	case "Ready", "ArtifactReady", "Current":
+	case "Synced", "Ready", "ArtifactReady", "Current":
 		return "kiln-badge kiln-badge-ready"
+	case "Out of Sync":
+		return "kiln-badge kiln-badge-outofsync"
 	case "Syncing", "InProgress", "Reconciling":
 		return "kiln-badge kiln-badge-syncing"
 	case "Failed", "Degraded", "Missing":

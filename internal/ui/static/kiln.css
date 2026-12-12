@@ -31,6 +31,10 @@
   --kiln-warn-bg: rgba(154, 103, 0, 0.1);
   --kiln-warn-border: rgba(154, 103, 0, 0.38);
 
+  --kiln-outofsync: #bc4c00;
+  --kiln-outofsync-bg: rgba(188, 76, 0, 0.1);
+  --kiln-outofsync-border: rgba(188, 76, 0, 0.4);
+
   --kiln-diff-add-bg: #dafbe1;
   --kiln-diff-add-text: #116329;
   --kiln-diff-del-bg: #ffebe9;
@@ -90,6 +94,10 @@
   --kiln-warn: #d29922;
   --kiln-warn-bg: rgba(210, 153, 34, 0.14);
   --kiln-warn-border: rgba(210, 153, 34, 0.45);
+
+  --kiln-outofsync: #f0883e;
+  --kiln-outofsync-bg: rgba(240, 136, 62, 0.14);
+  --kiln-outofsync-border: rgba(240, 136, 62, 0.45);
 
   --kiln-diff-add-bg: rgba(46, 160, 67, 0.18);
   --kiln-diff-add-text: #7ee787;
@@ -405,6 +413,10 @@ body {
   border-color: var(--kiln-danger-border);
 }
 
+.kiln-card.card-outofsync {
+  border-color: var(--kiln-outofsync-border);
+}
+
 .kiln-card-head {
   display: flex;
   align-items: flex-start;
@@ -531,6 +543,12 @@ body {
   border-color: var(--kiln-warn-border);
 }
 
+.kiln-badge-outofsync {
+  color: var(--kiln-outofsync);
+  background: var(--kiln-outofsync-bg);
+  border-color: var(--kiln-outofsync-border);
+}
+
 .kiln-chip {
   display: inline-flex;
   align-items: center;
@@ -614,29 +632,217 @@ body {
   gap: 0.45rem;
 }
 
-.kiln-meta-strip {
+/* Detail Source & Metadata Card */
+.kiln-detail-source-card {
+  background: var(--kiln-surface);
+  border: 1px solid var(--kiln-border);
+  border-radius: 8px;
+  overflow: hidden;
+  margin: 0 0 1rem;
+}
+
+.kiln-detail-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding: 0.75rem 1rem;
+}
+
+.kiln-detail-source-id {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.kiln-detail-source-title {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem 1.35rem;
-  padding: 0.65rem 0.9rem;
-  background: var(--kiln-surface);
-  border: 1px solid var(--kiln-border);
-  border-radius: 6px;
-  font-size: 0.82rem;
-  margin-bottom: 1rem;
+  gap: 0.45rem;
+  min-width: 0;
 }
 
-.kiln-meta-item {
-  display: inline-flex;
+.kiln-detail-source-name {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--kiln-text);
+  text-decoration: none;
+  line-height: 1.3;
+}
+
+.kiln-detail-source-name:hover {
+  color: var(--kiln-accent);
+  text-decoration: underline;
+}
+
+.kiln-detail-source-url {
+  font-family: var(--pico-font-family-monospace);
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--kiln-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kiln-detail-source-action {
+  display: flex;
   align-items: center;
-  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.kiln-detail-commit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.55rem 1rem;
+  background: var(--kiln-surface-subtle);
+  border-top: 1px solid var(--kiln-border-subtle);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.kiln-detail-commit-main {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  flex: 1 1 auto;
   color: var(--kiln-text-muted);
 }
 
-.kiln-meta-item strong {
+.kiln-source-commit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.45rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--kiln-text-muted);
+  margin-top: 0.15rem;
+}
+
+.kiln-detail-commit-main svg,
+.kiln-source-commit svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.kiln-commit-sha {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--pico-font-family-monospace);
+  font-size: 0.75rem;
+  line-height: 1.25;
+  padding: 0.12rem 0.45rem;
+  margin: 0;
+  border-radius: 4px;
+  background: var(--kiln-surface);
+  border: 1px solid var(--kiln-border);
   color: var(--kiln-text);
+  flex-shrink: 0;
+}
+
+.kiln-source-commit .kiln-commit-sha {
+  background: var(--kiln-surface-subtle);
+}
+
+.kiln-commit-msg {
+  color: var(--kiln-text);
+  font-weight: 500;
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.kiln-detail-commit-bar .kiln-commit-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kiln-commit-author {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--kiln-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.kiln-detail-meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.65rem 1.85rem;
+  margin: 0;
+  padding: 0.65rem 1rem;
+  border-top: 1px solid var(--kiln-border-subtle);
+}
+
+.kiln-meta-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.kiln-meta-kv dt {
+  margin: 0;
+  font-size: 0.68rem;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--kiln-text-muted);
+  line-height: 1.2;
+}
+
+.kiln-meta-kv dd {
+  display: flex;
+  align-items: center;
+  min-height: 1.45rem;
+  margin: 0;
+  font-size: 0.83rem;
+  font-weight: 500;
+  color: var(--kiln-text);
+  line-height: 1.35;
+}
+
+.kiln-meta-kv dd code {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--pico-font-family-monospace);
+  font-size: 0.77rem;
+  line-height: 1.25;
+  padding: 0.08rem 0.4rem;
+  margin: 0;
+  border-radius: 4px;
+  background: var(--kiln-surface-subtle);
+  border: 1px solid var(--kiln-border);
+  color: var(--kiln-text);
+}
+
+.kiln-meta-deps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.kiln-outofsync-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.9rem;
+  margin-bottom: 0.85rem;
+  border-radius: 7px;
+  background: var(--kiln-outofsync-bg);
+  border: 1px solid var(--kiln-outofsync-border);
+  color: var(--kiln-text);
+  font-size: 0.83rem;
 }
 
 .kiln-tabs {
@@ -1030,6 +1236,10 @@ body {
   border-color: var(--kiln-danger-border);
 }
 
+.kiln-source-card.card-outofsync {
+  border-color: var(--kiln-outofsync-border);
+}
+
 .kiln-source-main {
   display: flex;
   flex-direction: column;
@@ -1169,5 +1379,18 @@ body {
   }
   .kiln-shell {
     padding: 1rem 0.85rem 2.5rem;
+  }
+  .kiln-detail-source-head {
+    align-items: flex-start;
+  }
+  .kiln-detail-commit-bar {
+    flex-wrap: wrap;
+  }
+  .kiln-detail-commit-main {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+  }
+  .kiln-detail-commit-bar .kiln-commit-msg {
+    white-space: normal;
   }
 }

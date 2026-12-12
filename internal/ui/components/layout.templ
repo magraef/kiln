@@ -19,7 +19,7 @@ templ Layout(title string, nav NavState) {
 				})();
 			</script>
 			<link rel="stylesheet" href="/static/pico.min.css"/>
-			<link rel="stylesheet" href="/static/kiln.css"/>
+			<link rel="stylesheet" href={ cssHref(nav.CSSVersion) }/>
 			<script src="/static/htmx.min.js" defer></script>
 			<script src="/static/sse.js" defer></script>
 		</head>
@@ -136,4 +136,11 @@ templ Layout(title string, nav NavState) {
 			</script>
 		</body>
 	</html>
+}
+
+func cssHref(version string) string {
+	if version == "" {
+		return "/static/kiln.css"
+	}
+	return "/static/kiln.css?v=" + version
 }

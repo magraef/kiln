@@ -15,7 +15,7 @@ templ DeploymentDetailPage(detail DeploymentDetail) {
 		<div
 			id="deployment-detail-header"
 			hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/header?tab=%s", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name), url.QueryEscape(detail.ActiveTab)) }
-			hx-trigger={ fmt.Sprintf("sse:%s", detail.SSEEventName) }
+			hx-trigger={ fmt.Sprintf("sse:%s, sse:sources-changed", detail.SSEEventName) }
 			hx-swap="innerHTML"
 		>
 			@DeploymentDetailHeader(detail)
@@ -121,6 +121,11 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 			<h1>{ detail.Name }</h1>
 			<span class="kiln-chip">{ detail.Namespace }</span>
 			@StatusBadge(detail.Status)
+			if detail.IsOutOfSync && detail.Status != "Out of Sync" {
+				<span class="kiln-badge kiln-badge-outofsync" title={ detail.OutOfSyncMessage }>
+					Out of Sync
+				</span>
+			}
 			if detail.IsPinned {
 				<span class="kiln-badge kiln-badge-pinned" title={ "Pinned to " + detail.PinnedRevision }>
 					Pinned · { detail.PinnedRevision }
@@ -141,16 +146,6 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 				>
 					@IconSync(false)
 					<span>Sync</span>
-				</button>
-				<button
-					type="button"
-					class="kiln-btn"
-					hx-post={ detail.SyncWithSrcURL }
-					hx-swap="none"
-					disabled?={ detail.IsSuspended }
-				>
-					@IconSync(false)
-					<span>Sync Source + App</span>
 				</button>
 			}
 			<a
@@ -199,6 +194,13 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 			}
 		</div>
 	}
+	if detail.Status == "Out of Sync" && detail.OutOfSyncMessage != "" {
+		<div class="kiln-outofsync-banner">
+			<span>
+				<strong>Out of Sync:</strong> { detail.OutOfSyncMessage }
+			</span>
+		</div>
+	}
 	if detail.Status == "Failed" && detail.StatusMessage != "" {
 		<div class="kiln-card-error" style="margin-bottom:0.85rem;">
 			if detail.StatusReason != "" {
@@ -208,33 +210,98 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 			{ detail.StatusMessage }
 		</div>
 	}
-	<div class="kiln-meta-strip">
-		<span class="kiln-meta-item">
-			<span>Source:</span>
-			<a href="/sources"><strong>{ detail.SourceName }</strong></a>
-			if detail.SourceType != "" {
-				@SourceTypeBadge(detail.SourceType)
-			}
-		</span>
-		if detail.Path != "" {
-			<span class="kiln-meta-item"><span>Path:</span> <code>{ detail.Path }</code></span>
-		}
-		if detail.TargetNS != "" {
-			<span class="kiln-meta-item"><span>Target NS:</span> <strong>{ detail.TargetNS }</strong></span>
-		}
-		<span class="kiln-meta-item"><span>Interval:</span> <strong>{ detail.Interval }</strong></span>
-		<span class="kiln-meta-item"><span>Last Reconcile:</span> <strong>{ detail.LastReconcile }</strong></span>
-		if len(detail.DependsOn) > 0 {
-			<span class="kiln-meta-item">
-				<span>Depends On:</span>
-				for _, dep := range detail.DependsOn {
-					<a href={ templ.SafeURL(dep.Href) } class="kiln-chip" style="text-decoration:none;">
-						{ dep.Name } ({ dep.Status })
-					</a>
+	<section class="kiln-detail-source-card" aria-label="Source and deployment metadata">
+		<div class="kiln-detail-source-head">
+			<div class="kiln-detail-source-id">
+				<div class="kiln-detail-source-title">
+					if detail.SourceType != "" {
+						@SourceTypeBadge(detail.SourceType)
+					}
+					<a class="kiln-detail-source-name" href="/sources">{ detail.SourceName }</a>
+					if detail.SourceRefLabel != "" {
+						<span class="kiln-chip">{ detail.SourceRefLabel }</span>
+					}
+				</div>
+				if detail.SourceURL != "" {
+					<div class="kiln-detail-source-url" title={ detail.SourceURL }>{ detail.SourceURL }</div>
 				}
-			</span>
+			</div>
+			if detail.CanPullSource && !detail.Nav.IsReadOnly && detail.SourcePullURL != "" {
+				<div class="kiln-detail-source-action">
+					<button
+						type="button"
+						class="kiln-btn kiln-btn-sm"
+						hx-post={ detail.SourcePullURL }
+						hx-swap="none"
+						disabled?={ detail.IsSourceSuspended }
+						if detail.SourceType == "git" {
+							title="Pull latest commits from Git repository"
+						} else {
+							title="Check OCI registry for newer artifact"
+						}
+					>
+						if detail.SourceType == "git" {
+							@IconPull()
+							<span>Pull</span>
+						} else {
+							@IconSync(false)
+							<span>Refresh</span>
+						}
+					</button>
+				</div>
+			}
+		</div>
+		if detail.SourceType == "git" && (detail.GitCommitShort != "" || detail.GitCommitMessage != "") {
+			<div class="kiln-detail-commit-bar">
+				<div class="kiln-detail-commit-main">
+					@IconGitCommit()
+					if detail.GitCommitShort != "" {
+						<code class="kiln-commit-sha" title={ detail.GitCommitFull }>{ detail.GitCommitShort }</code>
+					}
+					if detail.GitCommitMessage != "" {
+						<span class="kiln-commit-msg" title={ detail.GitCommitMessage }>{ detail.GitCommitMessage }</span>
+					}
+				</div>
+				if detail.GitCommitAuthor != "" {
+					<span class="kiln-commit-author">{ detail.GitCommitAuthor }</span>
+				}
+			</div>
 		}
-	</div>
+		<dl class="kiln-detail-meta-grid">
+			if detail.Path != "" {
+				<div class="kiln-meta-kv">
+					<dt>Path</dt>
+					<dd><code>{ detail.Path }</code></dd>
+				</div>
+			}
+			if detail.TargetNS != "" {
+				<div class="kiln-meta-kv">
+					<dt>Target Namespace</dt>
+					<dd>{ detail.TargetNS }</dd>
+				</div>
+			}
+			<div class="kiln-meta-kv">
+				<dt>Interval</dt>
+				<dd>{ detail.Interval }</dd>
+			</div>
+			<div class="kiln-meta-kv">
+				<dt>Last Reconcile</dt>
+				<dd>{ detail.LastReconcile }</dd>
+			</div>
+			if len(detail.DependsOn) > 0 {
+				<div class="kiln-meta-kv">
+					<dt>Depends On</dt>
+					<dd class="kiln-meta-deps">
+						for _, dep := range detail.DependsOn {
+							<a href={ templ.SafeURL(dep.Href) } class="kiln-chip kiln-chip-link">
+								{ dep.Name } ({ dep.Status })
+							</a>
+						}
+					</dd>
+				</div>
+			}
+		</dl>
+	</section>
 }
 
 templ SyncWaveBoard(waves []WaveColumn) {

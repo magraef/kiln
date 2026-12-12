@@ -21,7 +21,14 @@ const sseHeartbeatInterval = 25 * time.Second
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS)))
 	mux.Handle("GET /static/{path...}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		switch {
+		case s.isDevStatic:
+			w.Header().Set("Cache-Control", "no-store")
+		case r.URL.Query().Get("v") != "":
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		default:
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
 		staticHandler.ServeHTTP(w, r)
 	}))
 
@@ -511,16 +518,22 @@ func (s *Server) handleSyncSource(w http.ResponseWriter, r *http.Request) {
 	ns := r.PathValue("namespace")
 	name := r.PathValue("name")
 
+	var src kilnv1alpha1.PackageSource
 	nowStamp := s.now().UTC().Format(time.RFC3339Nano)
-	if err := s.patchReconcileAnnotation(r.Context(), &kilnv1alpha1.PackageSource{}, ns, name, nowStamp); err != nil {
-		s.renderToastError(w, r, fmt.Sprintf("Failed to refresh source %s/%s", ns, name), err)
+	if err := s.patchReconcileAnnotation(r.Context(), &src, ns, name, nowStamp); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to pull source %s/%s", ns, name), err)
 		return
 	}
 
 	s.broker.Publish(Event{Name: eventSourcesChanged, Data: "sync-requested"})
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "source-sync-requested"})
+	msg := fmt.Sprintf("Refresh triggered for source %s/%s", ns, name)
+	if src.Spec.Git != nil {
+		msg = fmt.Sprintf("Pull triggered for Git source %s/%s", ns, name)
+	}
 	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
 		Variant: "success",
-		Message: fmt.Sprintf("Refresh triggered for source %s/%s", ns, name),
+		Message: msg,
 	}))
 }
 
@@ -590,13 +603,7 @@ func (s *Server) loadDeploymentsView(r *http.Request) (components.DeploymentsVie
 		Namespace: strings.TrimSpace(q.Get("namespace")),
 		Status:    strings.TrimSpace(q.Get("status")),
 	}
-	nav := components.NavState{
-		ActiveTab:       "deployments",
-		Version:         s.version,
-		DeploymentCount: len(depList.Items),
-		SourceCount:     len(srcList.Items),
-		IsReadOnly:      s.isReadOnly,
-	}
+	nav := s.newNavState("deployments", len(depList.Items), len(srcList.Items))
 
 	return buildDeploymentsView(depList.Items, srcList.Items, filter, nav, s.now()), nil
 }
@@ -612,13 +619,7 @@ func (s *Server) loadSourcesView(r *http.Request) (components.SourcesView, error
 		return components.SourcesView{}, fmt.Errorf("listing package deployments: %w", err)
 	}
 
-	nav := components.NavState{
-		ActiveTab:       "sources",
-		Version:         s.version,
-		DeploymentCount: len(depList.Items),
-		SourceCount:     len(srcList.Items),
-		IsReadOnly:      s.isReadOnly,
-	}
+	nav := s.newNavState("sources", len(depList.Items), len(srcList.Items))
 
 	return buildSourcesView(srcList.Items, depList.Items, r.URL.Query().Get("q"), nav, s.now()), nil
 }
@@ -652,15 +653,20 @@ func (s *Server) loadDeploymentContext(
 		}
 	}
 
-	nav := components.NavState{
-		ActiveTab:       activeNav,
-		Version:         s.version,
-		DeploymentCount: len(depList.Items),
-		SourceCount:     len(srcList.Items),
-		IsReadOnly:      s.isReadOnly,
-	}
+	nav := s.newNavState(activeNav, len(depList.Items), len(srcList.Items))
 
 	return &pd, srcPtr, depList.Items, nav, nil
+}
+
+func (s *Server) newNavState(activeTab string, deploymentCount, sourceCount int) components.NavState {
+	return components.NavState{
+		ActiveTab:       activeTab,
+		Version:         s.version,
+		CSSVersion:      s.cssVersionTag(),
+		DeploymentCount: deploymentCount,
+		SourceCount:     sourceCount,
+		IsReadOnly:      s.isReadOnly,
+	}
 }
 
 func (s *Server) renderComponent(w http.ResponseWriter, r *http.Request, c templ.Component) {

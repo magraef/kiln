@@ -3,6 +3,8 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -57,6 +59,8 @@ type Server struct {
 	broker      *Broker
 	logger      *slog.Logger
 	staticFS    fs.FS
+	isDevStatic bool
+	cssVersion  string
 	nowFn       func() time.Time
 	handler     http.Handler
 }
@@ -83,8 +87,10 @@ func New(opts Options) (*Server, error) {
 	}
 
 	var staticFS fs.FS = static.FS
+	isDevStatic := false
 	if opts.DevStaticDir != "" {
 		staticFS = os.DirFS(opts.DevStaticDir)
+		isDevStatic = true
 	}
 
 	bindAddr := opts.BindAddress
@@ -106,10 +112,28 @@ func New(opts Options) (*Server, error) {
 		broker:      broker,
 		logger:      logger,
 		staticFS:    staticFS,
+		isDevStatic: isDevStatic,
+		cssVersion:  computeAssetHash(staticFS, "kiln.css"),
 		nowFn:       opts.Now,
 	}
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func (s *Server) cssVersionTag() string {
+	if s.isDevStatic {
+		return computeAssetHash(s.staticFS, "kiln.css")
+	}
+	return s.cssVersion
+}
+
+func computeAssetHash(fsys fs.FS, name string) string {
+	data, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:5])
 }
 
 // Broker returns the server's SSE event broker so callers can attach it to controller informers.

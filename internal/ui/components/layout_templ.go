@@ -44,7 +44,20 @@ func Layout(title string, nav NavState) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, " · kiln</title><script>\n\t\t\t\t(function () {\n\t\t\t\t\tvar saved = null;\n\t\t\t\t\ttry { saved = localStorage.getItem(\"kiln-theme\"); } catch (e) {}\n\t\t\t\t\tvar prefersDark = window.matchMedia && window.matchMedia(\"(prefers-color-scheme: dark)\").matches;\n\t\t\t\t\tvar theme = (saved === \"dark\" || saved === \"light\") ? saved : (prefersDark ? \"dark\" : \"light\");\n\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", theme);\n\t\t\t\t})();\n\t\t\t</script><link rel=\"stylesheet\" href=\"/static/pico.min.css\"><link rel=\"stylesheet\" href=\"/static/kiln.css\"><script src=\"/static/htmx.min.js\" defer></script><script src=\"/static/sse.js\" defer></script></head><body hx-ext=\"sse\" sse-connect=\"/events\"><header class=\"kiln-header\"><div class=\"kiln-header-inner\"><div class=\"kiln-brand-group\"><a class=\"kiln-brand\" href=\"/\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, " · kiln</title><script>\n\t\t\t\t(function () {\n\t\t\t\t\tvar saved = null;\n\t\t\t\t\ttry { saved = localStorage.getItem(\"kiln-theme\"); } catch (e) {}\n\t\t\t\t\tvar prefersDark = window.matchMedia && window.matchMedia(\"(prefers-color-scheme: dark)\").matches;\n\t\t\t\t\tvar theme = (saved === \"dark\" || saved === \"light\") ? saved : (prefersDark ? \"dark\" : \"light\");\n\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", theme);\n\t\t\t\t})();\n\t\t\t</script><link rel=\"stylesheet\" href=\"/static/pico.min.css\"><link rel=\"stylesheet\" href=\"")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var3 templ.SafeURL
+		templ_7745c5c3_Var3, templ_7745c5c3_Err = templ.JoinURLErrs(cssHref(nav.CSSVersion))
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 22, Col: 56}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var3))
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "\"><script src=\"/static/htmx.min.js\" defer></script><script src=\"/static/sse.js\" defer></script></head><body hx-ext=\"sse\" sse-connect=\"/events\"><header class=\"kiln-header\"><div class=\"kiln-header-inner\"><div class=\"kiln-brand-group\"><a class=\"kiln-brand\" href=\"/\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -52,110 +65,110 @@ func Layout(title string, nav NavState) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "<span>kiln</span> ")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<span>kiln</span> ")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		if nav.Version != "" {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<span class=\"kiln-version\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "<span class=\"kiln-version\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var3 string
-			templ_7745c5c3_Var3, templ_7745c5c3_Err = templ.JoinStringErrs(nav.Version)
+			var templ_7745c5c3_Var4 string
+			templ_7745c5c3_Var4, templ_7745c5c3_Err = templ.JoinStringErrs(nav.Version)
 			if templ_7745c5c3_Err != nil {
 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 34, Col: 48}
 			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var3))
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var4))
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "</span>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</span>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</a><nav class=\"kiln-nav\" aria-label=\"Primary\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, "</a><nav class=\"kiln-nav\" aria-label=\"Primary\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		var templ_7745c5c3_Var4 = []any{templ.KV("active", nav.ActiveTab == "deployments")}
-		templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_Buffer, templ_7745c5c3_Var4...)
+		var templ_7745c5c3_Var5 = []any{templ.KV("active", nav.ActiveTab == "deployments")}
+		templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_Buffer, templ_7745c5c3_Var5...)
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, "<a href=\"/\" class=\"")
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		var templ_7745c5c3_Var5 string
-		templ_7745c5c3_Var5, templ_7745c5c3_Err = templ.ResolveAttributeValue(templ.CSSClasses(templ_7745c5c3_Var4).String())
-		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 1, Col: 0}
-		}
-		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var5)
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "\"><span>Deployments</span> <span class=\"kiln-count\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "<a href=\"/\" class=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var6 string
-		templ_7745c5c3_Var6, templ_7745c5c3_Err = templ.JoinStringErrs(strconv.Itoa(nav.DeploymentCount))
-		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 40, Col: 68}
-		}
-		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var6))
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, "</span></a> ")
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		var templ_7745c5c3_Var7 = []any{templ.KV("active", nav.ActiveTab == "sources")}
-		templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_Buffer, templ_7745c5c3_Var7...)
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<a href=\"/sources\" class=\"")
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		var templ_7745c5c3_Var8 string
-		templ_7745c5c3_Var8, templ_7745c5c3_Err = templ.ResolveAttributeValue(templ.CSSClasses(templ_7745c5c3_Var7).String())
+		templ_7745c5c3_Var6, templ_7745c5c3_Err = templ.ResolveAttributeValue(templ.CSSClasses(templ_7745c5c3_Var5).String())
 		if templ_7745c5c3_Err != nil {
 			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 1, Col: 0}
 		}
-		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var8)
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var6)
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "\"><span>Sources</span> <span class=\"kiln-count\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, "\"><span>Deployments</span> <span class=\"kiln-count\">")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var7 string
+		templ_7745c5c3_Var7, templ_7745c5c3_Err = templ.JoinStringErrs(strconv.Itoa(nav.DeploymentCount))
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 40, Col: 68}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var7))
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "</span></a> ")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var8 = []any{templ.KV("active", nav.ActiveTab == "sources")}
+		templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_Buffer, templ_7745c5c3_Var8...)
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "<a href=\"/sources\" class=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var9 string
-		templ_7745c5c3_Var9, templ_7745c5c3_Err = templ.JoinStringErrs(strconv.Itoa(nav.SourceCount))
+		templ_7745c5c3_Var9, templ_7745c5c3_Err = templ.ResolveAttributeValue(templ.CSSClasses(templ_7745c5c3_Var8).String())
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 44, Col: 64}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 1, Col: 0}
 		}
-		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var9))
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var9)
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "</span></a></nav></div><div class=\"kiln-header-right\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "\"><span>Sources</span> <span class=\"kiln-count\">")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var10 string
+		templ_7745c5c3_Var10, templ_7745c5c3_Err = templ.JoinStringErrs(strconv.Itoa(nav.SourceCount))
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 44, Col: 64}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var10))
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "</span></a></nav></div><div class=\"kiln-header-right\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		if nav.IsReadOnly {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "<span class=\"kiln-readonly-pill\" title=\"Mutating actions are disabled\">Read-Only</span> ")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "<span class=\"kiln-readonly-pill\" title=\"Mutating actions are disabled\">Read-Only</span> ")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "<span id=\"kiln-sse-status\" class=\"kiln-sse-pill\" title=\"Live updates via Server-Sent Events\"><span class=\"kiln-sse-dot\"></span> <span id=\"kiln-sse-label\">SSE Live</span></span> <button type=\"button\" id=\"kiln-theme-toggle\" class=\"kiln-theme-btn\" title=\"Toggle light/dark mode\" aria-label=\"Toggle light/dark mode\"><span class=\"kiln-theme-icon-dark\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "<span id=\"kiln-sse-status\" class=\"kiln-sse-pill\" title=\"Live updates via Server-Sent Events\"><span class=\"kiln-sse-dot\"></span> <span id=\"kiln-sse-label\">SSE Live</span></span> <button type=\"button\" id=\"kiln-theme-toggle\" class=\"kiln-theme-btn\" title=\"Toggle light/dark mode\" aria-label=\"Toggle light/dark mode\"><span class=\"kiln-theme-icon-dark\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -163,7 +176,7 @@ func Layout(title string, nav NavState) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "</span> <span class=\"kiln-theme-icon-light\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "</span> <span class=\"kiln-theme-icon-light\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -171,7 +184,7 @@ func Layout(title string, nav NavState) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "</span></button></div></div></header><main class=\"kiln-shell\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "</span></button></div></div></header><main class=\"kiln-shell\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -179,12 +192,19 @@ func Layout(title string, nav NavState) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "</main><div id=\"drawer-root\"></div><div id=\"toast-container\" class=\"kiln-toast-container\" aria-live=\"polite\"></div><script>\n\t\t\t\t(function () {\n\t\t\t\t\tfunction applyThemeIcon() {\n\t\t\t\t\t\tvar isDark = document.documentElement.getAttribute(\"data-theme\") === \"dark\";\n\t\t\t\t\t\tvar darkIcon = document.querySelector(\".kiln-theme-icon-dark\");\n\t\t\t\t\t\tvar lightIcon = document.querySelector(\".kiln-theme-icon-light\");\n\t\t\t\t\t\tif (darkIcon) darkIcon.style.display = isDark ? \"inline-flex\" : \"none\";\n\t\t\t\t\t\tif (lightIcon) lightIcon.style.display = isDark ? \"none\" : \"inline-flex\";\n\t\t\t\t\t}\n\t\t\t\t\tapplyThemeIcon();\n\n\t\t\t\t\tvar btn = document.getElementById(\"kiln-theme-toggle\");\n\t\t\t\t\tif (btn) {\n\t\t\t\t\t\tbtn.addEventListener(\"click\", function () {\n\t\t\t\t\t\t\tvar cur = document.documentElement.getAttribute(\"data-theme\") === \"dark\" ? \"dark\" : \"light\";\n\t\t\t\t\t\t\tvar next = cur === \"dark\" ? \"light\" : \"dark\";\n\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", next);\n\t\t\t\t\t\t\ttry { localStorage.setItem(\"kiln-theme\", next); } catch (e) {}\n\t\t\t\t\t\t\tapplyThemeIcon();\n\t\t\t\t\t\t});\n\t\t\t\t\t}\n\n\t\t\t\t\tif (window.matchMedia) {\n\t\t\t\t\t\twindow.matchMedia(\"(prefers-color-scheme: dark)\").addEventListener(\"change\", function (e) {\n\t\t\t\t\t\t\tvar saved = null;\n\t\t\t\t\t\t\ttry { saved = localStorage.getItem(\"kiln-theme\"); } catch (err) {}\n\t\t\t\t\t\t\tif (!saved) {\n\t\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", e.matches ? \"dark\" : \"light\");\n\t\t\t\t\t\t\t\tapplyThemeIcon();\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t});\n\t\t\t\t\t}\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:sseOpen\", function () {\n\t\t\t\t\t\tvar pill = document.getElementById(\"kiln-sse-status\");\n\t\t\t\t\t\tvar lbl = document.getElementById(\"kiln-sse-label\");\n\t\t\t\t\t\tif (pill) pill.classList.remove(\"disconnected\");\n\t\t\t\t\t\tif (lbl) lbl.textContent = \"SSE Live\";\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:sseError\", function () {\n\t\t\t\t\t\tvar pill = document.getElementById(\"kiln-sse-status\");\n\t\t\t\t\t\tvar lbl = document.getElementById(\"kiln-sse-label\");\n\t\t\t\t\t\tif (pill) pill.classList.add(\"disconnected\");\n\t\t\t\t\t\tif (lbl) lbl.textContent = \"Reconnecting\";\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:afterSettle\", function () {\n\t\t\t\t\t\tdocument.querySelectorAll(\"[data-kiln-toast='true']\").forEach(function (el) {\n\t\t\t\t\t\t\tif (el.dataset.kilnToastTimer) return;\n\t\t\t\t\t\t\tel.dataset.kilnToastTimer = \"1\";\n\t\t\t\t\t\t\tsetTimeout(function () { el.remove(); }, 3500);\n\t\t\t\t\t\t});\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.addEventListener(\"keydown\", function (e) {\n\t\t\t\t\t\tif (e.key === \"Escape\") {\n\t\t\t\t\t\t\tvar drawer = document.getElementById(\"drawer-root\");\n\t\t\t\t\t\t\tif (drawer) drawer.innerHTML = \"\";\n\t\t\t\t\t\t}\n\t\t\t\t\t});\n\t\t\t\t})();\n\t\t\t</script></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "</main><div id=\"drawer-root\"></div><div id=\"toast-container\" class=\"kiln-toast-container\" aria-live=\"polite\"></div><script>\n\t\t\t\t(function () {\n\t\t\t\t\tfunction applyThemeIcon() {\n\t\t\t\t\t\tvar isDark = document.documentElement.getAttribute(\"data-theme\") === \"dark\";\n\t\t\t\t\t\tvar darkIcon = document.querySelector(\".kiln-theme-icon-dark\");\n\t\t\t\t\t\tvar lightIcon = document.querySelector(\".kiln-theme-icon-light\");\n\t\t\t\t\t\tif (darkIcon) darkIcon.style.display = isDark ? \"inline-flex\" : \"none\";\n\t\t\t\t\t\tif (lightIcon) lightIcon.style.display = isDark ? \"none\" : \"inline-flex\";\n\t\t\t\t\t}\n\t\t\t\t\tapplyThemeIcon();\n\n\t\t\t\t\tvar btn = document.getElementById(\"kiln-theme-toggle\");\n\t\t\t\t\tif (btn) {\n\t\t\t\t\t\tbtn.addEventListener(\"click\", function () {\n\t\t\t\t\t\t\tvar cur = document.documentElement.getAttribute(\"data-theme\") === \"dark\" ? \"dark\" : \"light\";\n\t\t\t\t\t\t\tvar next = cur === \"dark\" ? \"light\" : \"dark\";\n\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", next);\n\t\t\t\t\t\t\ttry { localStorage.setItem(\"kiln-theme\", next); } catch (e) {}\n\t\t\t\t\t\t\tapplyThemeIcon();\n\t\t\t\t\t\t});\n\t\t\t\t\t}\n\n\t\t\t\t\tif (window.matchMedia) {\n\t\t\t\t\t\twindow.matchMedia(\"(prefers-color-scheme: dark)\").addEventListener(\"change\", function (e) {\n\t\t\t\t\t\t\tvar saved = null;\n\t\t\t\t\t\t\ttry { saved = localStorage.getItem(\"kiln-theme\"); } catch (err) {}\n\t\t\t\t\t\t\tif (!saved) {\n\t\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", e.matches ? \"dark\" : \"light\");\n\t\t\t\t\t\t\t\tapplyThemeIcon();\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t});\n\t\t\t\t\t}\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:sseOpen\", function () {\n\t\t\t\t\t\tvar pill = document.getElementById(\"kiln-sse-status\");\n\t\t\t\t\t\tvar lbl = document.getElementById(\"kiln-sse-label\");\n\t\t\t\t\t\tif (pill) pill.classList.remove(\"disconnected\");\n\t\t\t\t\t\tif (lbl) lbl.textContent = \"SSE Live\";\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:sseError\", function () {\n\t\t\t\t\t\tvar pill = document.getElementById(\"kiln-sse-status\");\n\t\t\t\t\t\tvar lbl = document.getElementById(\"kiln-sse-label\");\n\t\t\t\t\t\tif (pill) pill.classList.add(\"disconnected\");\n\t\t\t\t\t\tif (lbl) lbl.textContent = \"Reconnecting\";\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.body.addEventListener(\"htmx:afterSettle\", function () {\n\t\t\t\t\t\tdocument.querySelectorAll(\"[data-kiln-toast='true']\").forEach(function (el) {\n\t\t\t\t\t\t\tif (el.dataset.kilnToastTimer) return;\n\t\t\t\t\t\t\tel.dataset.kilnToastTimer = \"1\";\n\t\t\t\t\t\t\tsetTimeout(function () { el.remove(); }, 3500);\n\t\t\t\t\t\t});\n\t\t\t\t\t});\n\n\t\t\t\t\tdocument.addEventListener(\"keydown\", function (e) {\n\t\t\t\t\t\tif (e.key === \"Escape\") {\n\t\t\t\t\t\t\tvar drawer = document.getElementById(\"drawer-root\");\n\t\t\t\t\t\t\tif (drawer) drawer.innerHTML = \"\";\n\t\t\t\t\t\t}\n\t\t\t\t\t});\n\t\t\t\t})();\n\t\t\t</script></body></html>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		return nil
 	})
+}
+
+func cssHref(version string) string {
+	if version == "" {
+		return "/static/kiln.css"
+	}
+	return "/static/kiln.css?v=" + version
 }
 
 var _ = templruntime.GeneratedTemplate

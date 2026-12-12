@@ -92,6 +92,8 @@ func newTestUIDeps(t *testing.T) testUIDeps {
 			Artifact: &kilnv1alpha1.Artifact{
 				Revision:       "main@9f3a1c2d4e8b7a6c",
 				Digest:         "sha256:9f3a1c2d4e8b7a6c11223344",
+				Message:        "feat: redesign checkout header",
+				Author:         "Alice Meyer",
 				LastUpdateTime: gitReconcileTime,
 				Size:           45056,
 			},
@@ -253,10 +255,35 @@ func newTestUIDeps(t *testing.T) testUIDeps {
 		},
 	}
 
+	outOfSyncDep := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "billing-service", Namespace: "prod"},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "platform-git"},
+			Path:            "./apps/billing",
+			TargetNamespace: "prod",
+		},
+		Status: kilnv1alpha1.PackageDeploymentStatus{
+			LastAppliedRevision: "main@4d2e8a1b7c9f0e11",
+			LastReconcileTime:   &reconcileTime,
+			Inventory: []kilnv1alpha1.InventoryEntry{
+				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "prod", Name: "payments-cfg", Wave: 0},
+			},
+			Conditions: []metav1.Condition{
+				{
+					Type:               kilnv1alpha1.ConditionReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             "ReconciliationSucceeded",
+					Message:            "applied 1 resource(s)",
+					LastTransitionTime: reconcileTime,
+				},
+			},
+		},
+	}
+
 	ctrlClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&kilnv1alpha1.PackageSource{}, &kilnv1alpha1.PackageDeployment{}).
-		WithObjects(ociSrc, gitSrc, readyDep, gitReadyDep, failedDep).
+		WithObjects(ociSrc, gitSrc, readyDep, gitReadyDep, outOfSyncDep, failedDep).
 		Build()
 
 	liveObjects := []runtime.Object{
@@ -1132,6 +1159,37 @@ func TestUI_SSEStreamAndStaticAssets(t *testing.T) {
 		}
 	}
 
+	// Rendered pages link kiln.css with a content-hash query string, and versioned requests get immutable caching.
+	pageReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	pageRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pageRec, pageReq)
+	if !strings.Contains(pageRec.Body.String(), "/static/kiln.css?v=") {
+		t.Errorf("expected rendered page to reference cache-busted /static/kiln.css?v=...")
+	}
+	verReq := httptest.NewRequest(http.MethodGet, "/static/kiln.css?v=test", nil)
+	verRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec, verReq)
+	if got := verRec.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Errorf("versioned static asset Cache-Control = %q, want immutable", got)
+	}
+
+	// DevStaticDir disables browser caching so live CSS edits reload immediately.
+	devDeps := newTestUIDeps(t)
+	devSrv, err := ui.New(ui.Options{
+		Client:       devDeps.ctrlClient,
+		APIReader:    devDeps.ctrlClient,
+		DevStaticDir: "static",
+	})
+	if err != nil {
+		t.Fatalf("ui.New(DevStaticDir): %v", err)
+	}
+	devCSSReq := httptest.NewRequest(http.MethodGet, "/static/kiln.css", nil)
+	devCSSRec := httptest.NewRecorder()
+	devSrv.Handler().ServeHTTP(devCSSRec, devCSSReq)
+	if got := devCSSRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("DevStaticDir Cache-Control = %q, want no-store", got)
+	}
+
 	// Live SSE delivery
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -1172,5 +1230,232 @@ func TestUI_SSEStreamAndStaticAssets(t *testing.T) {
 	}
 	if strings.TrimSpace(eventLine) != "event: deployments-changed" {
 		t.Fatalf("got SSE line %q, want %q", eventLine, "event: deployments-changed")
+	}
+}
+
+func TestUI_GitSourcePullCommitInfoAndSyncStatuses(t *testing.T) {
+	t.Parallel()
+	srv, ctrlClient := newTestUIServer(t, false)
+
+	// 1. Overview page uses "Synced" (not "Ready") and exposes "Out of Sync" filter & badge
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	overview := rec.Body.String()
+	for _, want := range []string{
+		`value="Synced"`,
+		`value="Out of Sync"`,
+		"billing-service",
+		"kiln-badge-outofsync",
+		"Out of Sync",
+	} {
+		if !strings.Contains(overview, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+	if strings.Contains(overview, `value="Ready"`) {
+		t.Errorf("GET / status filter should rename Ready to Synced")
+	}
+
+	// 2. Filtering by status=Synced returns synced deployments only
+	req = httptest.NewRequest(http.MethodGet, "/partials/deployments?status=Synced", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /partials/deployments?status=Synced status = %d, want 200", rec.Code)
+	}
+	syncedHTML := rec.Body.String()
+	for _, want := range []string{"payments-api", "web-frontend"} {
+		if !strings.Contains(syncedHTML, want) {
+			t.Errorf("Synced filter missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"billing-service", "analytics-worker"} {
+		if strings.Contains(syncedHTML, unwanted) {
+			t.Errorf("Synced filter should not include %q", unwanted)
+		}
+	}
+
+	// 3. Filtering by status=Out+of+Sync returns drifted deployments
+	req = httptest.NewRequest(http.MethodGet, "/partials/deployments?status=Out+of+Sync", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /partials/deployments?status=Out+of+Sync status = %d, want 200", rec.Code)
+	}
+	outOfSyncHTML := rec.Body.String()
+	if !strings.Contains(outOfSyncHTML, "billing-service") {
+		t.Errorf("Out of Sync filter missing billing-service")
+	}
+	if strings.Contains(outOfSyncHTML, "web-frontend") {
+		t.Errorf("Out of Sync filter should not include synced web-frontend")
+	}
+
+	// 4. Git deployment detail page: no "Sync Source + App", has Source Pull button + Git commit ID & message + Synced badge
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/web-frontend", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET git detail status = %d, want 200", rec.Code)
+	}
+	gitDetail := rec.Body.String()
+	if strings.Contains(gitDetail, "Sync Source + App") {
+		t.Errorf("git detail page should not render removed Sync Source + App button")
+	}
+	for _, want := range []string{
+		"kiln-detail-source-card",
+		"kiln-detail-source-action",
+		"kiln-detail-commit-bar",
+		"kiln-detail-meta-grid",
+		"/actions/sources/prod/platform-git/sync",
+		"<span>Pull</span>",
+		"9f3a1c2",
+		"9f3a1c2d4e8b7a6c",
+		"feat: redesign checkout header",
+		"Alice Meyer",
+		"branch: main",
+		"Synced",
+	} {
+		if !strings.Contains(gitDetail, want) {
+			t.Errorf("git detail page missing %q", want)
+		}
+	}
+
+	// 5. Mutable OCI deployment detail page (semver): no "Sync Source + App", shows Refresh button, Synced badge
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/payments-api", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET oci detail status = %d, want 200", rec.Code)
+	}
+	ociDetail := rec.Body.String()
+	if strings.Contains(ociDetail, "Sync Source + App") {
+		t.Errorf("oci detail page should not render removed Sync Source + App button")
+	}
+	if strings.Contains(ociDetail, "kiln-detail-commit-bar") {
+		t.Errorf("oci detail page should not render Git commit bar")
+	}
+	for _, want := range []string{
+		"kiln-detail-source-card",
+		"kiln-detail-source-action",
+		"kiln-detail-meta-grid",
+		"/actions/sources/prod/platform-oci/sync",
+		"<span>Refresh</span>",
+		"Synced",
+	} {
+		if !strings.Contains(ociDetail, want) {
+			t.Errorf("mutable oci detail page missing %q", want)
+		}
+	}
+
+	// 5b. Immutable digest-pinned OCI source hides Refresh button on detail page
+	pinnedOCISrc := &kilnv1alpha1.PackageSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-oci-digest", Namespace: "prod"},
+		Spec: kilnv1alpha1.PackageSourceSpec{
+			OCI: &kilnv1alpha1.OCISource{
+				URL: "oci://ghcr.io/acme/packages",
+				Ref: kilnv1alpha1.OCIRef{Digest: "sha256:8f2a1234567890abcdef"},
+			},
+		},
+		Status: kilnv1alpha1.PackageSourceStatus{
+			Artifact: &kilnv1alpha1.Artifact{
+				Revision: "sha256:8f2a1234567890abcdef",
+				Digest:   "sha256:8f2a1234567890abcdef",
+			},
+		},
+	}
+	pinnedOCIDep := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "ledger-digest", Namespace: "prod"},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef: kilnv1alpha1.SourceReference{Name: "platform-oci-digest"},
+		},
+		Status: kilnv1alpha1.PackageDeploymentStatus{
+			LastAppliedRevision: "sha256:8f2a1234567890abcdef",
+			Conditions: []metav1.Condition{
+				{Type: kilnv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: "ReconciliationSucceeded"},
+			},
+		},
+	}
+	if err := ctrlClient.Create(context.Background(), pinnedOCISrc); err != nil {
+		t.Fatalf("Create pinnedOCISrc: %v", err)
+	}
+	if err := ctrlClient.Create(context.Background(), pinnedOCIDep); err != nil {
+		t.Fatalf("Create pinnedOCIDep: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/ledger-digest", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET digest-pinned oci detail status = %d, want 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "/actions/sources/prod/platform-oci-digest/sync") {
+		t.Errorf("immutable digest-pinned oci detail page should not render Refresh button")
+	}
+
+	// 6. Out of Sync detail page renders Out of Sync banner with drift message
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/billing-service", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET out-of-sync detail status = %d, want 200", rec.Code)
+	}
+	driftedDetail := rec.Body.String()
+	for _, want := range []string{
+		"kiln-outofsync-banner",
+		"applied main@4d2e8a1 is behind source main@9f3a1c2",
+		"Out of Sync",
+	} {
+		if !strings.Contains(driftedDetail, want) {
+			t.Errorf("drifted detail page missing %q", want)
+		}
+	}
+
+	// 7. Clicking Pull on Git source patches reconcile annotation and returns Git pull toast
+	req = httptest.NewRequest(http.MethodPost, "/actions/sources/prod/platform-git/sync", nil)
+	req.Header.Set("HX-Request", "true")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST git source pull status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "Pull triggered for Git source prod/platform-git") {
+		t.Errorf("unexpected pull toast body: %s", rec.Body.String())
+	}
+	var gitSrc kilnv1alpha1.PackageSource
+	if err := ctrlClient.Get(context.Background(), types.NamespacedName{Namespace: "prod", Name: "platform-git"}, &gitSrc); err != nil {
+		t.Fatalf("Get PackageSource platform-git: %v", err)
+	}
+	if gitSrc.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation] == "" {
+		t.Errorf("expected reconcile annotation on platform-git after Pull")
+	}
+
+	// 8. Sources page displays Synced status, Git commit info, and Pull/Refresh labels
+	req = httptest.NewRequest(http.MethodGet, "/sources", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sources status = %d, want 200", rec.Code)
+	}
+	sourcesHTML := rec.Body.String()
+	for _, want := range []string{"Synced", "feat: redesign checkout header", "9f3a1c2", "<span>Pull</span>", "<span>Refresh</span>"} {
+		if !strings.Contains(sourcesHTML, want) {
+			t.Errorf("GET /sources missing %q", want)
+		}
+	}
+
+	// 9. Read-only mode hides Pull button on Git deployment detail page
+	roSrv, _ := newTestUIServer(t, true)
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/web-frontend", nil)
+	rec = httptest.NewRecorder()
+	roSrv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET read-only git detail status = %d, want 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "/actions/sources/prod/platform-git/sync") {
+		t.Errorf("read-only mode should hide Git Pull button on detail page")
 	}
 }

@@ -5,6 +5,7 @@ package components
 type NavState struct {
 	ActiveTab       string
 	Version         string
+	CSSVersion      string
 	DeploymentCount int
 	SourceCount     int
 	IsReadOnly      bool
@@ -21,7 +22,8 @@ type DeploymentFilter struct {
 // DeploymentSummary aggregates status totals for the overview metric strip.
 type DeploymentSummary struct {
 	Total     int
-	Ready     int
+	Synced    int
+	OutOfSync int
 	Syncing   int
 	Failed    int
 	Suspended int
@@ -37,22 +39,24 @@ type DependencyRef struct {
 
 // DeploymentCard holds display fields for a single application card on the overview page.
 type DeploymentCard struct {
-	Name           string
-	Namespace      string
-	Status         string
-	StatusReason   string
-	StatusMessage  string
-	SourceType     string
-	SourceSummary  string
-	Revision       string
-	ResourceCount  int
-	WaveCount      int
-	LastReconcile  string
-	IsSuspended    bool
-	IsPinned       bool
-	PinnedRevision string
-	DependsOn      []DependencyRef
-	Href           string
+	Name             string
+	Namespace        string
+	Status           string
+	StatusReason     string
+	StatusMessage    string
+	IsOutOfSync      bool
+	OutOfSyncMessage string
+	SourceType       string
+	SourceSummary    string
+	Revision         string
+	ResourceCount    int
+	WaveCount        int
+	LastReconcile    string
+	IsSuspended      bool
+	IsPinned         bool
+	PinnedRevision   string
+	DependsOn        []DependencyRef
+	Href             string
 }
 
 // DeploymentsView is the view model for the deployments overview page and partial.
@@ -200,43 +204,52 @@ type DiffView struct {
 
 // DeploymentDetail holds full metadata for a PackageDeployment detail page.
 type DeploymentDetail struct {
-	Nav            NavState
-	Name           string
-	Namespace      string
-	Status         string
-	StatusReason   string
-	StatusMessage  string
-	SourceName     string
-	SourceNS       string
-	SourceType     string
-	SourceURL      string
-	Path           string
-	TargetNS       string
-	Interval       string
-	Revision       string
-	LastReconcile  string
-	IsSuspended    bool
-	IsPinned       bool
-	PinnedRevision string
-	Prune          bool
-	Wait           bool
-	Force          bool
-	ResourceCount  int
-	OverrideCount  int
-	HistoryCount   int
-	ActiveTab      string
-	DependsOn      []DependencyRef
-	Conditions     []ConditionRow
-	Overrides      []OverrideRow
-	History        []RolloutHistoryRow
-	Waves          []WaveColumn
-	Events         []EventRow
-	Diff           *DiffView
-	SSEEventName   string
-	SyncURL        string
-	SyncWithSrcURL string
-	SuspendURL     string
-	ResumeURL      string
+	Nav               NavState
+	Name              string
+	Namespace         string
+	Status            string
+	StatusReason      string
+	StatusMessage     string
+	IsOutOfSync       bool
+	OutOfSyncMessage  string
+	SourceName        string
+	SourceNS          string
+	SourceType        string
+	SourceURL         string
+	SourceRefLabel    string
+	SourcePullURL     string
+	CanPullSource     bool
+	IsSourceSuspended bool
+	GitCommitShort    string
+	GitCommitFull     string
+	GitCommitMessage  string
+	GitCommitAuthor   string
+	Path              string
+	TargetNS          string
+	Interval          string
+	Revision          string
+	LastReconcile     string
+	IsSuspended       bool
+	IsPinned          bool
+	PinnedRevision    string
+	Prune             bool
+	Wait              bool
+	Force             bool
+	ResourceCount     int
+	OverrideCount     int
+	HistoryCount      int
+	ActiveTab         string
+	DependsOn         []DependencyRef
+	Conditions        []ConditionRow
+	Overrides         []OverrideRow
+	History           []RolloutHistoryRow
+	Waves             []WaveColumn
+	Events            []EventRow
+	Diff              *DiffView
+	SSEEventName      string
+	SyncURL           string
+	SuspendURL        string
+	ResumeURL         string
 }
 
 // SourceCardData holds display fields for a single PackageSource row.
@@ -247,6 +260,10 @@ type SourceCardData struct {
 	URL             string
 	RefLabel        string
 	Revision        string
+	CommitShort     string
+	CommitFull      string
+	CommitMessage   string
+	CommitAuthor    string
 	DigestShort     string
 	ArtifactSize    string
 	LastUpdate      string

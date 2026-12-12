@@ -15,7 +15,44 @@ import (
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
-func classifyDeploymentStatus(pd *kilnv1alpha1.PackageDeployment) (status, reason, message string) {
+func isDeploymentOutOfSync(
+	pd *kilnv1alpha1.PackageDeployment,
+	src *kilnv1alpha1.PackageSource,
+) (bool, string, string) {
+	if pd.Generation > 0 && pd.Status.ObservedGeneration > 0 && pd.Generation != pd.Status.ObservedGeneration {
+		return true, "SpecChanged", "deployment spec has changes pending reconciliation"
+	}
+
+	if pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != "" {
+		pinned := strings.TrimSpace(pd.Spec.PinnedRevision.Revision)
+		if pd.Status.LastAppliedRevision != pinned {
+			if pd.Status.LastAppliedRevision == "" {
+				return true, "NeverSynced", fmt.Sprintf("pinned revision %s has not been applied yet", shortRevision(pinned))
+			}
+			return true, "RevisionDrift", fmt.Sprintf("applied %s differs from pinned %s", shortRevision(pd.Status.LastAppliedRevision), shortRevision(pinned))
+		}
+		return false, "", ""
+	}
+
+	if src != nil && src.Status.Artifact != nil && strings.TrimSpace(src.Status.Artifact.Revision) != "" {
+		srcRev := strings.TrimSpace(src.Status.Artifact.Revision)
+		if pd.Status.LastAppliedRevision == "" {
+			return true, "NeverSynced", fmt.Sprintf("source revision %s has not been applied yet", shortRevision(srcRev))
+		}
+		if pd.Status.LastAppliedRevision != srcRev {
+			return true, "RevisionDrift", fmt.Sprintf("applied %s is behind source %s", shortRevision(pd.Status.LastAppliedRevision), shortRevision(srcRev))
+		}
+	} else if pd.Status.LastAppliedRevision == "" {
+		return true, "NeverSynced", "deployment has not been applied yet"
+	}
+
+	return false, "", ""
+}
+
+func classifyDeploymentStatus(
+	pd *kilnv1alpha1.PackageDeployment,
+	src *kilnv1alpha1.PackageSource,
+) (status, reason, message string) {
 	if pd.Spec.Suspend {
 		return "Suspended", "Suspended", "reconciliation is paused"
 	}
@@ -35,7 +72,10 @@ func classifyDeploymentStatus(pd *kilnv1alpha1.PackageDeployment) (status, reaso
 	readyCond := apimeta.FindStatusCondition(pd.Status.Conditions, kilnv1alpha1.ConditionReady)
 	if readyCond != nil {
 		if readyCond.Status == metav1.ConditionTrue {
-			return "Ready", readyCond.Reason, readyCond.Message
+			if outOfSync, outReason, outMsg := isDeploymentOutOfSync(pd, src); outOfSync {
+				return "Out of Sync", outReason, outMsg
+			}
+			return "Synced", readyCond.Reason, readyCond.Message
 		}
 		return "Failed", readyCond.Reason, readyCond.Message
 	}
@@ -63,12 +103,33 @@ func classifySourceStatus(src *kilnv1alpha1.PackageSource) (status, reason, mess
 	readyCond := apimeta.FindStatusCondition(src.Status.Conditions, kilnv1alpha1.ConditionReady)
 	if readyCond != nil {
 		if readyCond.Status == metav1.ConditionTrue {
-			return "ArtifactReady", readyCond.Reason, readyCond.Message
+			if src.Generation > 0 && src.Status.ObservedGeneration > 0 && src.Generation != src.Status.ObservedGeneration {
+				return "Out of Sync", "SpecChanged", "source spec has changes pending fetch"
+			}
+			if src.Status.Artifact == nil {
+				return "Out of Sync", "NoArtifact", "source has no fetched artifact yet"
+			}
+			return "Synced", readyCond.Reason, readyCond.Message
 		}
 		return "Failed", readyCond.Reason, readyCond.Message
 	}
 
 	return "Syncing", "Initializing", "waiting for initial fetch"
+}
+
+func matchesStatusFilter(status string, isOutOfSync bool, filterStatus string) bool {
+	if filterStatus == "" {
+		return true
+	}
+	norm := strings.ToLower(strings.TrimSpace(filterStatus))
+	switch norm {
+	case "ready", "synced":
+		return strings.EqualFold(status, "Synced")
+	case "out of sync", "outofsync", "out-of-sync":
+		return strings.EqualFold(status, "Out of Sync") || isOutOfSync
+	default:
+		return strings.EqualFold(status, norm)
+	}
 }
 
 func buildDeploymentsView(
@@ -90,11 +151,19 @@ func buildDeploymentsView(
 	for i := range deployments {
 		pd := &deployments[i]
 		nsSet[pd.Namespace] = struct{}{}
-		st, _, _ := classifyDeploymentStatus(pd)
+		srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
+		var srcPtr *kilnv1alpha1.PackageSource
+		if src, ok := srcIndex[types.NamespacedName{Namespace: srcNS, Name: pd.Spec.SourceRef.Name}]; ok {
+			cp := src
+			srcPtr = &cp
+		}
+		st, _, _ := classifyDeploymentStatus(pd, srcPtr)
 		depStatusIndex[types.NamespacedName{Namespace: pd.Namespace, Name: pd.Name}] = st
 		switch st {
-		case "Ready":
-			summary.Ready++
+		case "Synced":
+			summary.Synced++
+		case "Out of Sync":
+			summary.OutOfSync++
 		case "Syncing":
 			summary.Syncing++
 		case "Failed":
@@ -125,17 +194,23 @@ func buildDeploymentsView(
 
 	for i := range sortedDeps {
 		pd := &sortedDeps[i]
-		status, reason, msg := classifyDeploymentStatus(pd)
+		srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
+		src, hasSrc := srcIndex[types.NamespacedName{Namespace: srcNS, Name: pd.Spec.SourceRef.Name}]
+		var srcPtr *kilnv1alpha1.PackageSource
+		if hasSrc {
+			cp := src
+			srcPtr = &cp
+		}
+		status, reason, msg := classifyDeploymentStatus(pd, srcPtr)
+		outOfSync, _, outOfSyncMsg := isDeploymentOutOfSync(pd, srcPtr)
 
 		if filter.Namespace != "" && pd.Namespace != filter.Namespace {
 			continue
 		}
-		if filter.Status != "" && !strings.EqualFold(status, filter.Status) {
+		if !matchesStatusFilter(status, outOfSync, filter.Status) {
 			continue
 		}
 
-		srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
-		src, hasSrc := srcIndex[types.NamespacedName{Namespace: srcNS, Name: pd.Spec.SourceRef.Name}]
 		sourceType, sourceSummary := formatSourceSummary(pd, src, hasSrc)
 
 		if queryLower != "" {
@@ -168,6 +243,12 @@ func buildDeploymentsView(
 			lastReconcile = "Paused"
 		case status == "Syncing":
 			lastReconcile = "Reconciling..."
+		case status == "Out of Sync":
+			if pd.Status.LastReconcileTime != nil {
+				lastReconcile = "Out of sync · last " + formatRelativeTime(pd.Status.LastReconcileTime.Time, now)
+			} else {
+				lastReconcile = "Out of sync"
+			}
 		case pd.Status.LastReconcileTime != nil:
 			lastReconcile = "Synced " + formatRelativeTime(pd.Status.LastReconcileTime.Time, now)
 		}
@@ -179,22 +260,24 @@ func buildDeploymentsView(
 		}
 
 		cards = append(cards, components.DeploymentCard{
-			Name:           pd.Name,
-			Namespace:      pd.Namespace,
-			Status:         status,
-			StatusReason:   reason,
-			StatusMessage:  msg,
-			SourceType:     sourceType,
-			SourceSummary:  sourceSummary,
-			Revision:       shortRevision(pd.Status.LastAppliedRevision),
-			ResourceCount:  len(pd.Status.Inventory),
-			WaveCount:      countDistinctWaves(pd.Status.Inventory),
-			LastReconcile:  lastReconcile,
-			IsSuspended:    pd.Spec.Suspend,
-			IsPinned:       isPinned,
-			PinnedRevision: pinnedRev,
-			DependsOn:      deps,
-			Href:           deploymentDetailPath(pd.Namespace, pd.Name),
+			Name:             pd.Name,
+			Namespace:        pd.Namespace,
+			Status:           status,
+			StatusReason:     reason,
+			StatusMessage:    msg,
+			IsOutOfSync:      outOfSync,
+			OutOfSyncMessage: outOfSyncMsg,
+			SourceType:       sourceType,
+			SourceSummary:    sourceSummary,
+			Revision:         shortRevision(pd.Status.LastAppliedRevision),
+			ResourceCount:    len(pd.Status.Inventory),
+			WaveCount:        countDistinctWaves(pd.Status.Inventory),
+			LastReconcile:    lastReconcile,
+			IsSuspended:      pd.Spec.Suspend,
+			IsPinned:         isPinned,
+			PinnedRevision:   pinnedRev,
+			DependsOn:        deps,
+			Href:             deploymentDetailPath(pd.Namespace, pd.Name),
 		})
 	}
 
@@ -214,25 +297,36 @@ func buildDeploymentDetailBase(
 	activeTab string,
 	now time.Time,
 ) components.DeploymentDetail {
-	status, reason, msg := classifyDeploymentStatus(pd)
+	status, reason, msg := classifyDeploymentStatus(pd, src)
+	outOfSync, _, outOfSyncMsg := isDeploymentOutOfSync(pd, src)
 	srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
 
 	sourceType := ""
 	sourceURL := ""
+	sourceRefLabel := ""
+	canPullSource := false
+	isSourceSuspended := false
 	if src != nil {
-		if src.Spec.Git != nil {
-			sourceType = "git"
-			sourceURL = src.Spec.Git.URL
-		} else if src.Spec.OCI != nil {
-			sourceType = "oci"
-			sourceURL = src.Spec.OCI.URL
+		sourceType, sourceURL, sourceRefLabel = describeSourceSpec(src)
+		if sourceType == "unknown" {
+			sourceType = ""
 		}
+		canPullSource = src.Spec.Git != nil || (src.Spec.OCI != nil && strings.TrimSpace(src.Spec.OCI.Ref.Digest) == "")
+		isSourceSuspended = src.Spec.Suspend
 	}
+
+	gitCommitShort, gitCommitFull, gitCommitMsg, gitCommitAuthor := resolveGitCommitMetadata(pd, src)
 
 	depStatuses := make(map[types.NamespacedName]string, len(allDeps))
 	for i := range allDeps {
 		d := &allDeps[i]
-		st, _, _ := classifyDeploymentStatus(d)
+		var depSrc *kilnv1alpha1.PackageSource
+		if src != nil &&
+			effectiveNamespace(d.Spec.SourceRef.Namespace, d.Namespace) == src.Namespace &&
+			d.Spec.SourceRef.Name == src.Name {
+			depSrc = src
+		}
+		st, _, _ := classifyDeploymentStatus(d, depSrc)
 		depStatuses[types.NamespacedName{Namespace: d.Namespace, Name: d.Name}] = st
 	}
 
@@ -298,6 +392,8 @@ func buildDeploymentDetailBase(
 
 	escNS := url.PathEscape(pd.Namespace)
 	escName := url.PathEscape(pd.Name)
+	escSrcNS := url.PathEscape(srcNS)
+	escSrcName := url.PathEscape(pd.Spec.SourceRef.Name)
 
 	isPinned := pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != ""
 	pinnedRev := ""
@@ -331,42 +427,51 @@ func buildDeploymentDetailBase(
 	}
 
 	return components.DeploymentDetail{
-		Nav:            nav,
-		Name:           pd.Name,
-		Namespace:      pd.Namespace,
-		Status:         status,
-		StatusReason:   reason,
-		StatusMessage:  msg,
-		SourceName:     pd.Spec.SourceRef.Name,
-		SourceNS:       srcNS,
-		SourceType:     sourceType,
-		SourceURL:      sourceURL,
-		Path:           pd.Spec.Path,
-		TargetNS:       pd.Spec.TargetNamespace,
-		Interval:       pd.Spec.EffectiveInterval().String(),
-		Revision:       revision,
-		LastReconcile:  lastReconcile,
-		IsSuspended:    pd.Spec.Suspend,
-		IsPinned:       isPinned,
-		PinnedRevision: pinnedRev,
-		Prune:          pd.Spec.ShouldPrune(),
-		Wait:           pd.Spec.ShouldWait(),
-		Force:          pd.Spec.Force,
-		ResourceCount:  len(pd.Status.Inventory),
-		OverrideCount:  len(pd.Spec.ConfigOverrides),
-		HistoryCount:   len(historyRows),
-		ActiveTab:      activeTab,
-		DependsOn:      deps,
-		Conditions:     conditions,
-		Overrides:      overrides,
-		History:        historyRows,
-		Waves:          []components.WaveColumn{},
-		Events:         []components.EventRow{},
-		SSEEventName:   deploymentSSEEvent(pd.Namespace, pd.Name),
-		SyncURL:        fmt.Sprintf("/actions/deployments/%s/%s/sync", escNS, escName),
-		SyncWithSrcURL: fmt.Sprintf("/actions/deployments/%s/%s/sync?withSource=true", escNS, escName),
-		SuspendURL:     fmt.Sprintf("/actions/deployments/%s/%s/suspend", escNS, escName),
-		ResumeURL:      fmt.Sprintf("/actions/deployments/%s/%s/resume-latest", escNS, escName),
+		Nav:               nav,
+		Name:              pd.Name,
+		Namespace:         pd.Namespace,
+		Status:            status,
+		StatusReason:      reason,
+		StatusMessage:     msg,
+		IsOutOfSync:       outOfSync,
+		OutOfSyncMessage:  outOfSyncMsg,
+		SourceName:        pd.Spec.SourceRef.Name,
+		SourceNS:          srcNS,
+		SourceType:        sourceType,
+		SourceURL:         sourceURL,
+		SourceRefLabel:    sourceRefLabel,
+		SourcePullURL:     fmt.Sprintf("/actions/sources/%s/%s/sync", escSrcNS, escSrcName),
+		CanPullSource:     canPullSource,
+		IsSourceSuspended: isSourceSuspended,
+		GitCommitShort:    gitCommitShort,
+		GitCommitFull:     gitCommitFull,
+		GitCommitMessage:  gitCommitMsg,
+		GitCommitAuthor:   gitCommitAuthor,
+		Path:              pd.Spec.Path,
+		TargetNS:          pd.Spec.TargetNamespace,
+		Interval:          pd.Spec.EffectiveInterval().String(),
+		Revision:          revision,
+		LastReconcile:     lastReconcile,
+		IsSuspended:       pd.Spec.Suspend,
+		IsPinned:          isPinned,
+		PinnedRevision:    pinnedRev,
+		Prune:             pd.Spec.ShouldPrune(),
+		Wait:              pd.Spec.ShouldWait(),
+		Force:             pd.Spec.Force,
+		ResourceCount:     len(pd.Status.Inventory),
+		OverrideCount:     len(pd.Spec.ConfigOverrides),
+		HistoryCount:      len(historyRows),
+		ActiveTab:         activeTab,
+		DependsOn:         deps,
+		Conditions:        conditions,
+		Overrides:         overrides,
+		History:           historyRows,
+		Waves:             []components.WaveColumn{},
+		Events:            []components.EventRow{},
+		SSEEventName:      deploymentSSEEvent(pd.Namespace, pd.Name),
+		SyncURL:           fmt.Sprintf("/actions/deployments/%s/%s/sync", escNS, escName),
+		SuspendURL:        fmt.Sprintf("/actions/deployments/%s/%s/suspend", escNS, escName),
+		ResumeURL:         fmt.Sprintf("/actions/deployments/%s/%s/resume-latest", escNS, escName),
 	}
 }
 
@@ -410,11 +515,20 @@ func buildSourcesView(
 
 		status, reason, msg := classifySourceStatus(src)
 		revision := ""
+		commitShort := ""
+		commitFull := ""
+		commitMessage := ""
+		commitAuthor := ""
 		digestShort := ""
 		sizeLabel := ""
 		lastUpdate := ""
 		if src.Status.Artifact != nil {
 			revision = shortRevision(src.Status.Artifact.Revision)
+			if sourceType == "git" {
+				commitShort, commitFull = extractGitCommit(src.Status.Artifact.Revision)
+				commitMessage = strings.TrimSpace(src.Status.Artifact.Message)
+				commitAuthor = strings.TrimSpace(src.Status.Artifact.Author)
+			}
 			digestShort = shortDigest(src.Status.Artifact.Digest)
 			sizeLabel = formatBytes(src.Status.Artifact.Size)
 			lastUpdate = formatRelativeTime(src.Status.Artifact.LastUpdateTime.Time, now)
@@ -431,6 +545,10 @@ func buildSourcesView(
 			URL:             srcURL,
 			RefLabel:        refLabel,
 			Revision:        revision,
+			CommitShort:     commitShort,
+			CommitFull:      commitFull,
+			CommitMessage:   commitMessage,
+			CommitAuthor:    commitAuthor,
 			DigestShort:     digestShort,
 			ArtifactSize:    sizeLabel,
 			LastUpdate:      lastUpdate,
@@ -450,6 +568,60 @@ func buildSourcesView(
 		Query:   query,
 		Sources: rows,
 	}
+}
+
+func resolveGitCommitMetadata(
+	pd *kilnv1alpha1.PackageDeployment,
+	src *kilnv1alpha1.PackageSource,
+) (shortSHA, fullSHA, message, author string) {
+	if src == nil || src.Spec.Git == nil {
+		return "", "", "", ""
+	}
+
+	srcRev := ""
+	if src.Status.Artifact != nil {
+		srcRev = strings.TrimSpace(src.Status.Artifact.Revision)
+		message = strings.TrimSpace(src.Status.Artifact.Message)
+		author = strings.TrimSpace(src.Status.Artifact.Author)
+	}
+	if srcRev == "" {
+		srcRev = strings.TrimSpace(pd.Status.LastAppliedRevision)
+	}
+	if srcRev == "" {
+		srcRev = strings.TrimSpace(pd.Status.LastAttemptedRevision)
+	}
+	shortSHA, fullSHA = extractGitCommit(srcRev)
+
+	if (message == "" || author == "") && len(pd.Status.History) > 0 {
+		for _, h := range pd.Status.History {
+			if h.Revision == srcRev || (srcRev == "" && h.Revision == pd.Status.LastAppliedRevision) {
+				if message == "" {
+					message = strings.TrimSpace(h.Message)
+				}
+				if author == "" {
+					author = strings.TrimSpace(h.Author)
+				}
+				break
+			}
+		}
+	}
+
+	return shortSHA, fullSHA, message, author
+}
+
+func extractGitCommit(rev string) (shortSHA, fullSHA string) {
+	rev = strings.TrimSpace(rev)
+	if rev == "" {
+		return "", ""
+	}
+	fullSHA = rev
+	if _, after, ok := strings.Cut(rev, "@"); ok && after != "" && !strings.HasPrefix(after, "sha256:") {
+		fullSHA = after
+	}
+	if len(fullSHA) > 7 && isHexString(fullSHA) {
+		return fullSHA[:7], fullSHA
+	}
+	return shortRevision(fullSHA), fullSHA
 }
 
 func describeSourceSpec(src *kilnv1alpha1.PackageSource) (sourceType, srcURL, refLabel string) {
@@ -559,6 +731,9 @@ func shortRevision(rev string) string {
 		return ""
 	}
 	if tag, digest, ok := strings.Cut(rev, "@"); ok {
+		if len(digest) > 7 && isHexString(digest) {
+			return tag + "@" + digest[:7]
+		}
 		return tag + "@" + shortDigest(digest)
 	}
 	if strings.HasPrefix(rev, "sha256:") {

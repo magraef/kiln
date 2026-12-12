@@ -31,7 +31,8 @@ templ DeploymentsPage(view DeploymentsView) {
 			</select>
 			<select name="status" aria-label="Filter by status">
 				<option value="" selected?={ view.Filter.Status == "" }>All statuses</option>
-				<option value="Ready" selected?={ view.Filter.Status == "Ready" }>Ready</option>
+				<option value="Synced" selected?={ view.Filter.Status == "Synced" }>Synced</option>
+				<option value="Out of Sync" selected?={ view.Filter.Status == "Out of Sync" }>Out of Sync</option>
 				<option value="Syncing" selected?={ view.Filter.Status == "Syncing" }>Syncing</option>
 				<option value="Failed" selected?={ view.Filter.Status == "Failed" }>Failed</option>
 				<option value="Suspended" selected?={ view.Filter.Status == "Suspended" }>Suspended</option>
@@ -75,7 +76,7 @@ templ DeploymentCardsList(view DeploymentsView) {
 }
 
 templ DeploymentCardItem(card DeploymentCard, isReadOnly bool) {
-	<article class={ "kiln-card", templ.KV("card-failed", card.Status == "Failed") }>
+	<article class={ "kiln-card", templ.KV("card-failed", card.Status == "Failed"), templ.KV("card-outofsync", card.Status == "Out of Sync") }>
 		<div>
 			<div class="kiln-card-head">
 				<div>
@@ -86,6 +87,11 @@ templ DeploymentCardItem(card DeploymentCard, isReadOnly bool) {
 					if card.IsPinned {
 						<span class="kiln-badge kiln-badge-pinned" title={ "Pinned to " + card.PinnedRevision }>
 							Pinned · { card.PinnedRevision }
+						</span>
+					}
+					if card.IsOutOfSync && card.Status != "Out of Sync" {
+						<span class="kiln-badge kiln-badge-outofsync" title={ card.OutOfSyncMessage }>
+							Out of Sync
 						</span>
 					}
 					@StatusBadge(card.Status)

@@ -51,7 +51,7 @@ templ SourcesList(view SourcesView) {
 }
 
 templ SourceCardItem(src SourceCardData, isReadOnly bool) {
-	<article class={ "kiln-source-card", templ.KV("card-failed", src.Status == "Failed") }>
+	<article class={ "kiln-source-card", templ.KV("card-failed", src.Status == "Failed"), templ.KV("card-outofsync", src.Status == "Out of Sync") }>
 		<div class="kiln-source-main">
 			<div class="kiln-source-title">
 				@SourceTypeBadge(src.SourceType)
@@ -59,6 +59,20 @@ templ SourceCardItem(src SourceCardData, isReadOnly bool) {
 				<span class="kiln-card-ns">{ src.Namespace }</span>
 			</div>
 			<div class="kiln-source-url">{ src.URL }</div>
+			if src.SourceType == "git" && (src.CommitShort != "" || src.CommitMessage != "") {
+				<div class="kiln-source-commit">
+					@IconGitCommit()
+					if src.CommitShort != "" {
+						<code class="kiln-commit-sha" title={ src.CommitFull }>{ src.CommitShort }</code>
+					}
+					if src.CommitMessage != "" {
+						<span class="kiln-commit-msg" title={ src.CommitMessage }>{ src.CommitMessage }</span>
+					}
+					if src.CommitAuthor != "" {
+						<span class="kiln-commit-author">· by { src.CommitAuthor }</span>
+					}
+				</div>
+			}
 			<div class="kiln-chip-row" style="margin-top:0.2rem;">
 				if src.RefLabel != "" {
 					<span class="kiln-chip">{ src.RefLabel }</span>
@@ -91,8 +105,13 @@ templ SourceCardItem(src SourceCardData, isReadOnly bool) {
 						hx-post={ src.SyncURL }
 						hx-swap="none"
 					>
-						@IconSync(false)
-						<span>Refresh</span>
+						if src.SourceType == "git" {
+							@IconPull()
+							<span>Pull</span>
+						} else {
+							@IconSync(false)
+							<span>Refresh</span>
+						}
 					</button>
 				}
 				<button

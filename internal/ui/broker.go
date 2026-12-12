@@ -95,10 +95,14 @@ func (b *Broker) AttachToManager(ctx context.Context, mgr ctrl.Manager) error {
 	if err != nil {
 		return fmt.Errorf("attaching source informer for ui sse: %w", err)
 	}
+	publishSource := func(_ any) {
+		b.Publish(Event{Name: eventSourcesChanged, Data: "updated"})
+		b.Publish(Event{Name: eventDeploymentsChanged, Data: "source-updated"})
+	}
 	if _, err := srcInformer.AddEventHandler(k8scache.ResourceEventHandlerFuncs{
-		AddFunc:    func(_ any) { b.Publish(Event{Name: eventSourcesChanged, Data: "updated"}) },
-		UpdateFunc: func(_, _ any) { b.Publish(Event{Name: eventSourcesChanged, Data: "updated"}) },
-		DeleteFunc: func(_ any) { b.Publish(Event{Name: eventSourcesChanged, Data: "updated"}) },
+		AddFunc:    publishSource,
+		UpdateFunc: func(_, newObj any) { publishSource(newObj) },
+		DeleteFunc: publishSource,
 	}); err != nil {
 		return fmt.Errorf("registering source sse handler: %w", err)
 	}
