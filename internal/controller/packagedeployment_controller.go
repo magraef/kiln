@@ -21,6 +21,8 @@ import (
 	"github.com/magraef/kiln/internal/secrets"
 	"github.com/magraef/kiln/internal/secrets/sops"
 	"github.com/magraef/kiln/internal/source"
+	"github.com/magraef/kiln/internal/source/git"
+	"github.com/magraef/kiln/internal/source/oci"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -45,6 +47,9 @@ type PackageDeploymentReconciler struct {
 	APIReader               client.Reader
 	ApplyClient             *apply.Client
 	Artifacts               *source.ArtifactStore
+	OCIClientFactory        func(opts oci.ClientOptions) *oci.Client
+	GitClient               *git.Client
+	GitWorkDir              string
 	Runner                  *pipeline.Runner
 	Recorder                record.EventRecorder
 	Logger                  *slog.Logger
@@ -115,7 +120,8 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		packageReadyGauge.WithLabelValues(pd.Namespace, pd.Name).Set(0)
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
-	if src.Status.Artifact == nil || src.Status.Artifact.Digest == "" {
+	isPinned := pd.Spec.PinnedRevision != nil
+	if !isPinned && (src.Status.Artifact == nil || src.Status.Artifact.Digest == "") {
 		msg := fmt.Sprintf("PackageSource %s/%s has no artifact yet", srcNS, src.Name)
 		r.setCondition(&pd, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "SourceNotReady", msg)
 		pd.Status.ObservedGeneration = pd.Generation
@@ -124,10 +130,20 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
-	// 5. Revision & Config Short-Circuit (zero YAML parsing / zero API calls when nothing changed inside interval).
+	// 5. Resolve target artifact (either PackageSource latest or per-deployment pinned revision).
+	targetArtifact, err := r.resolveTargetArtifact(ctx, &pd, &src)
+	if err != nil {
+		attemptedRev := ""
+		if isPinned {
+			attemptedRev = strings.TrimSpace(pd.Spec.PinnedRevision.Revision)
+		}
+		return r.failReconcile(ctx, &pd, attemptedRev, "PinnedArtifactFetchFailed", err)
+	}
+
+	// 6. Revision & Config Short-Circuit (zero YAML parsing / zero API calls when nothing changed inside interval).
 	now := r.now()
 	configHash := computeConfigHash(&pd.Spec)
-	effectiveKey := src.Status.Artifact.Digest + ":" + src.Status.Artifact.Revision + ":" + configHash
+	effectiveKey := targetArtifact.Digest + ":" + targetArtifact.Revision + ":" + configHash
 	interval := pd.Spec.EffectiveInterval()
 	requestedAt := ""
 	if pd.Annotations != nil {
@@ -150,11 +166,11 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	r.setCondition(&pd, kilnv1alpha1.ConditionReconciling, metav1.ConditionTrue, "Reconciling", "reconciling package deployment")
 	_ = r.Client.Status().Update(ctx, &pd)
 
-	// 6. Load Kpt package from bounded artifact store.
+	// 7. Load Kpt package from bounded artifact store.
 	if r.Artifacts == nil {
 		return ctrl.Result{}, fmt.Errorf("controller: nil ArtifactStore on PackageDeploymentReconciler")
 	}
-	artifactFS, err := r.Artifacts.OpenFS(src.Status.Artifact.Digest)
+	artifactFS, err := r.Artifacts.OpenFS(targetArtifact.Digest)
 	if err != nil {
 		if errors.Is(err, source.ErrArtifactNotFound) {
 			msg := fmt.Sprintf("waiting for PackageSource %s/%s artifact cache repopulation", srcNS, src.Name)
@@ -162,31 +178,31 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			_ = r.Client.Status().Update(ctx, &pd)
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "ArtifactLoadFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "ArtifactLoadFailed", err)
 	}
 
 	pkgFS, err := subPackageFS(artifactFS, pd.Spec.Path)
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "PathInvalid", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PathInvalid", err)
 	}
 
 	pkg, err := pkgmodel.LoadPackageFromFS(pkgFS)
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "PackageLoadFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PackageLoadFailed", err)
 	}
 
-	// 7. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
+	// 8. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
 	//    pipeline inputs and rendered live Secrets can be decrypted ephemerally in memory.
 	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "DecryptionSetupFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "DecryptionSetupFailed", err)
 	}
 	defer cleanupDec()
 
-	// 8. Convert configOverrides and execute in-memory Kptfile pipeline.
+	// 9. Convert configOverrides and execute in-memory Kptfile pipeline.
 	overrides, err := parseConfigOverrides(pd.Spec.ConfigOverrides)
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "InvalidConfigOverride", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "InvalidConfigOverride", err)
 	}
 	runner := r.Runner
 	if runner == nil {
@@ -197,11 +213,11 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		Decrypter: decrypter,
 	})
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "PipelineFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PipelineFailed", err)
 	}
 	rendered := pkgmodel.StripLocalConfig(runRes.Items)
 
-	// 9. Apply ordered SSA waves, wait for kstatus health, and prune orphans.
+	// 10. Apply ordered SSA waves, wait for kstatus health, and prune orphans.
 	if r.ApplyClient == nil {
 		return ctrl.Result{}, fmt.Errorf("controller: nil ApplyClient on PackageDeploymentReconciler")
 	}
@@ -221,14 +237,14 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		Decrypter:        decrypter,
 	})
 	if err != nil {
-		return r.failReconcile(ctx, &pd, src.Status.Artifact.Revision, "ApplyFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "ApplyFailed", err)
 	}
 
-	// 10. Persist status inventory, conditions, metrics, and Kubernetes Events.
+	// 11. Persist status inventory, rollout history, conditions, metrics, and Kubernetes Events.
 	reconcileTime := metav1.NewTime(now)
 	pd.Status.ObservedGeneration = pd.Generation
-	pd.Status.LastAttemptedRevision = src.Status.Artifact.Revision
-	pd.Status.LastAppliedRevision = src.Status.Artifact.Revision
+	pd.Status.LastAttemptedRevision = targetArtifact.Revision
+	pd.Status.LastAppliedRevision = targetArtifact.Revision
 	pd.Status.ConfigHash = configHash
 	pd.Status.LastAppliedKey = effectiveKey
 	pd.Status.LastReconcileTime = &reconcileTime
@@ -236,12 +252,18 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		pd.Status.LastHandledReconcileAt = requestedAt
 	}
 	pd.Status.Inventory = fromInventoryEntries(applyRes.Inventory)
+	recordRolloutHistory(&pd, targetArtifact, reconcileTime)
 
+	pinnedSuffix := ""
+	if isPinned {
+		pinnedSuffix = " (pinned)"
+	}
 	msg := fmt.Sprintf(
-		"applied %d resource(s), pruned %d at revision %s",
+		"applied %d resource(s), pruned %d at revision %s%s",
 		len(applyRes.Applied),
 		len(applyRes.Pruned),
-		src.Status.Artifact.Revision,
+		targetArtifact.Revision,
+		pinnedSuffix,
 	)
 	r.setCondition(&pd, kilnv1alpha1.ConditionReady, metav1.ConditionTrue, "ReconciliationSucceeded", msg)
 	r.setCondition(&pd, kilnv1alpha1.ConditionStalled, metav1.ConditionFalse, "ReconciliationSucceeded", "")
@@ -258,7 +280,8 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if r.Logger != nil {
 		r.Logger.Info("reconciled package deployment",
 			"deployment", req.NamespacedName.String(),
-			"revision", src.Status.Artifact.Revision,
+			"revision", targetArtifact.Revision,
+			"pinned", isPinned,
 			"applied", len(applyRes.Applied),
 			"pruned", len(applyRes.Pruned),
 		)
@@ -589,4 +612,250 @@ func fromInventoryEntries(in []inventory.Entry) []kilnv1alpha1.InventoryEntry {
 		})
 	}
 	return out
+}
+
+func (r *PackageDeploymentReconciler) resolveTargetArtifact(
+	ctx context.Context,
+	pd *kilnv1alpha1.PackageDeployment,
+	src *kilnv1alpha1.PackageSource,
+) (*kilnv1alpha1.Artifact, error) {
+	if pd.Spec.PinnedRevision == nil {
+		return src.Status.Artifact, nil
+	}
+
+	pinnedRev := strings.TrimSpace(pd.Spec.PinnedRevision.Revision)
+	pinnedDigest := strings.TrimSpace(pd.Spec.PinnedRevision.Digest)
+	if pinnedRev == "" {
+		return nil, fmt.Errorf("spec.pinnedRevision.revision must be non-empty")
+	}
+
+	// Preserve human-readable commit/OCI metadata from rollout history or current source artifact.
+	var msg, author string
+	for _, entry := range pd.Status.History {
+		if entry.Revision == pinnedRev || (pinnedDigest != "" && entry.Digest == pinnedDigest) {
+			msg = entry.Message
+			author = entry.Author
+			if pinnedDigest == "" {
+				pinnedDigest = entry.Digest
+			}
+			break
+		}
+	}
+	if src.Status.Artifact != nil &&
+		(src.Status.Artifact.Revision == pinnedRev || (pinnedDigest != "" && src.Status.Artifact.Digest == pinnedDigest)) {
+		if msg == "" {
+			msg = src.Status.Artifact.Message
+		}
+		if author == "" {
+			author = src.Status.Artifact.Author
+		}
+		if pinnedDigest == "" {
+			pinnedDigest = src.Status.Artifact.Digest
+		}
+	}
+
+	// Fast path: reuse artifact if it is already present in the bounded local ArtifactStore.
+	if pinnedDigest != "" && r.Artifacts != nil && r.Artifacts.Has(pinnedDigest) {
+		return &kilnv1alpha1.Artifact{
+			Revision: pinnedRev,
+			Digest:   pinnedDigest,
+			Message:  msg,
+			Author:   author,
+		}, nil
+	}
+
+	// Slow path (evicted from cache or after controller restart): fetch the exact pinned revision on demand.
+	fetched, err := r.fetchPinnedArtifact(ctx, src, pinnedRev, pinnedDigest)
+	if err != nil {
+		return nil, err
+	}
+	if fetched.Message == "" {
+		fetched.Message = msg
+	}
+	if fetched.Author == "" {
+		fetched.Author = author
+	}
+	return fetched, nil
+}
+
+func (r *PackageDeploymentReconciler) fetchPinnedArtifact(
+	ctx context.Context,
+	src *kilnv1alpha1.PackageSource,
+	pinnedRev, pinnedDigest string,
+) (*kilnv1alpha1.Artifact, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+
+	switch {
+	case src.Spec.Git != nil:
+		spec := src.Spec.Git
+		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, "")
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+
+		gitClient := r.GitClient
+		if gitClient == nil {
+			gitClient = git.NewClient()
+		}
+
+		commitSHA := extractGitCommit(pinnedRev)
+		fetched, err := gitClient.Fetch(ctx, git.FetchOptions{
+			URL:            spec.URL,
+			Commit:         commitSHA,
+			SparsePath:     spec.SparsePath,
+			Username:       creds.username,
+			Password:       creds.password,
+			Token:          creds.token,
+			SSHPrivateKey:  creds.sshPrivateKey,
+			SSHKeyPassword: creds.sshKeyPassword,
+			SSHUser:        creds.sshUser,
+			KnownHosts:     creds.knownHosts,
+			WorkDir:        r.GitWorkDir,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("fetching pinned git revision %q: %w", pinnedRev, err)
+		}
+		if r.Artifacts != nil {
+			if err := r.Artifacts.Put(fetched.Digest, fetched.TarGz); err != nil {
+				return nil, fmt.Errorf("caching pinned git artifact: %w", err)
+			}
+		}
+		return &kilnv1alpha1.Artifact{
+			Revision:       pinnedRev,
+			Digest:         fetched.Digest,
+			Message:        fetched.Message,
+			Author:         fetched.Author,
+			LastUpdateTime: metav1.Now(),
+			Size:           fetched.Size,
+		}, nil
+
+	case src.Spec.OCI != nil:
+		spec := src.Spec.OCI
+		targetRegistry := ""
+		if parsedRef, err := oci.ParseReference(spec.URL); err == nil {
+			targetRegistry = parsedRef.Registry
+		}
+		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, targetRegistry)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+
+		factory := r.OCIClientFactory
+		if factory == nil {
+			factory = oci.NewClient
+		}
+		ociClient := factory(oci.ClientOptions{
+			PlainHTTP: spec.Insecure,
+			Username:  creds.username,
+			Password:  creds.password,
+			Token:     creds.token,
+		})
+
+		base := strings.TrimSpace(spec.URL)
+		fullRef := base
+		if targetDigest := extractOCIDigest(pinnedRev, pinnedDigest); targetDigest != "" {
+			fullRef = base + "@" + targetDigest
+		} else {
+			fullRef = base + ":" + pinnedRev
+		}
+
+		pulled, err := ociClient.Pull(ctx, fullRef)
+		if err != nil {
+			return nil, fmt.Errorf("fetching pinned oci revision %q: %w", pinnedRev, err)
+		}
+		if r.Artifacts != nil {
+			if err := r.Artifacts.Put(pulled.Digest, pulled.TarGz); err != nil {
+				return nil, fmt.Errorf("caching pinned oci artifact: %w", err)
+			}
+		}
+		return &kilnv1alpha1.Artifact{
+			Revision:       pinnedRev,
+			Digest:         pulled.Digest,
+			Message:        truncateSummary(firstNonEmptyString(pulled.Annotations["org.opencontainers.image.description"], pulled.Annotations["org.opencontainers.image.title"]), 120),
+			Author:         truncateSummary(pulled.Annotations["org.opencontainers.image.authors"], 80),
+			LastUpdateTime: metav1.Now(),
+			Size:           pulled.Size,
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("PackageSource %s/%s configures neither git nor oci", src.Namespace, src.Name)
+	}
+}
+
+func extractGitCommit(rev string) string {
+	rev = strings.TrimSpace(rev)
+	if _, after, ok := strings.Cut(rev, "@"); ok && after != "" {
+		return after
+	}
+	return rev
+}
+
+func extractOCIDigest(rev, digest string) string {
+	if strings.HasPrefix(digest, "sha256:") {
+		return digest
+	}
+	if _, after, ok := strings.Cut(rev, "@"); ok && strings.HasPrefix(after, "sha256:") {
+		return after
+	}
+	if strings.HasPrefix(rev, "sha256:") {
+		return rev
+	}
+	return ""
+}
+
+func recordRolloutHistory(
+	pd *kilnv1alpha1.PackageDeployment,
+	artifact *kilnv1alpha1.Artifact,
+	deployedAt metav1.Time,
+) {
+	if pd == nil || artifact == nil || artifact.Revision == "" {
+		return
+	}
+	limit := pd.Spec.EffectiveRevisionHistoryLimit()
+	if limit == 0 {
+		pd.Status.History = nil
+		return
+	}
+
+	// Deduplicate periodic re-syncs of the same top revision so older rollouts stay available.
+	if len(pd.Status.History) > 0 &&
+		pd.Status.History[0].Revision == artifact.Revision &&
+		pd.Status.History[0].Digest == artifact.Digest {
+		if pd.Status.History[0].Message == "" && artifact.Message != "" {
+			pd.Status.History[0].Message = artifact.Message
+		}
+		if pd.Status.History[0].Author == "" && artifact.Author != "" {
+			pd.Status.History[0].Author = artifact.Author
+		}
+		if len(pd.Status.History) > limit {
+			pd.Status.History = pd.Status.History[:limit]
+		}
+		return
+	}
+
+	entry := kilnv1alpha1.RolloutHistoryEntry{
+		Revision:   artifact.Revision,
+		Digest:     artifact.Digest,
+		Message:    artifact.Message,
+		Author:     artifact.Author,
+		DeployedAt: deployedAt,
+	}
+
+	next := make([]kilnv1alpha1.RolloutHistoryEntry, 0, limit)
+	next = append(next, entry)
+	for _, existing := range pd.Status.History {
+		if existing.Revision == entry.Revision && existing.Digest == entry.Digest {
+			continue
+		}
+		if len(next) >= limit {
+			break
+		}
+		next = append(next, existing)
+	}
+	pd.Status.History = next
 }

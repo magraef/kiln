@@ -172,21 +172,29 @@ func buildDeploymentsView(
 			lastReconcile = "Synced " + formatRelativeTime(pd.Status.LastReconcileTime.Time, now)
 		}
 
+		isPinned := pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != ""
+		pinnedRev := ""
+		if isPinned {
+			pinnedRev = shortRevision(pd.Spec.PinnedRevision.Revision)
+		}
+
 		cards = append(cards, components.DeploymentCard{
-			Name:          pd.Name,
-			Namespace:     pd.Namespace,
-			Status:        status,
-			StatusReason:  reason,
-			StatusMessage: msg,
-			SourceType:    sourceType,
-			SourceSummary: sourceSummary,
-			Revision:      shortRevision(pd.Status.LastAppliedRevision),
-			ResourceCount: len(pd.Status.Inventory),
-			WaveCount:     countDistinctWaves(pd.Status.Inventory),
-			LastReconcile: lastReconcile,
-			IsSuspended:   pd.Spec.Suspend,
-			DependsOn:     deps,
-			Href:          deploymentDetailPath(pd.Namespace, pd.Name),
+			Name:           pd.Name,
+			Namespace:      pd.Namespace,
+			Status:         status,
+			StatusReason:   reason,
+			StatusMessage:  msg,
+			SourceType:     sourceType,
+			SourceSummary:  sourceSummary,
+			Revision:       shortRevision(pd.Status.LastAppliedRevision),
+			ResourceCount:  len(pd.Status.Inventory),
+			WaveCount:      countDistinctWaves(pd.Status.Inventory),
+			LastReconcile:  lastReconcile,
+			IsSuspended:    pd.Spec.Suspend,
+			IsPinned:       isPinned,
+			PinnedRevision: pinnedRev,
+			DependsOn:      deps,
+			Href:           deploymentDetailPath(pd.Namespace, pd.Name),
 		})
 	}
 
@@ -291,6 +299,37 @@ func buildDeploymentDetailBase(
 	escNS := url.PathEscape(pd.Namespace)
 	escName := url.PathEscape(pd.Name)
 
+	isPinned := pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != ""
+	pinnedRev := ""
+	if isPinned {
+		pinnedRev = shortRevision(pd.Spec.PinnedRevision.Revision)
+	}
+
+	historyRows := make([]components.RolloutHistoryRow, 0, len(pd.Status.History))
+	for i, h := range pd.Status.History {
+		q := url.Values{}
+		q.Set("revision", h.Revision)
+		if h.Digest != "" {
+			q.Set("digest", h.Digest)
+		}
+		isCurrent := pd.Status.LastAppliedRevision != "" && h.Revision == pd.Status.LastAppliedRevision
+		if isPinned {
+			isCurrent = h.Revision == strings.TrimSpace(pd.Spec.PinnedRevision.Revision)
+		}
+		historyRows = append(historyRows, components.RolloutHistoryRow{
+			Index:         i + 1,
+			Revision:      h.Revision,
+			ShortRevision: shortRevision(h.Revision),
+			Digest:        h.Digest,
+			DigestShort:   shortDigest(h.Digest),
+			Message:       h.Message,
+			Author:        h.Author,
+			DeployedAt:    formatRelativeTime(h.DeployedAt.Time, now),
+			IsCurrent:     isCurrent,
+			RollbackURL:   fmt.Sprintf("/actions/deployments/%s/%s/rollback?%s", escNS, escName, q.Encode()),
+		})
+	}
+
 	return components.DeploymentDetail{
 		Nav:            nav,
 		Name:           pd.Name,
@@ -308,21 +347,26 @@ func buildDeploymentDetailBase(
 		Revision:       revision,
 		LastReconcile:  lastReconcile,
 		IsSuspended:    pd.Spec.Suspend,
+		IsPinned:       isPinned,
+		PinnedRevision: pinnedRev,
 		Prune:          pd.Spec.ShouldPrune(),
 		Wait:           pd.Spec.ShouldWait(),
 		Force:          pd.Spec.Force,
 		ResourceCount:  len(pd.Status.Inventory),
 		OverrideCount:  len(pd.Spec.ConfigOverrides),
+		HistoryCount:   len(historyRows),
 		ActiveTab:      activeTab,
 		DependsOn:      deps,
 		Conditions:     conditions,
 		Overrides:      overrides,
+		History:        historyRows,
 		Waves:          []components.WaveColumn{},
 		Events:         []components.EventRow{},
 		SSEEventName:   deploymentSSEEvent(pd.Namespace, pd.Name),
 		SyncURL:        fmt.Sprintf("/actions/deployments/%s/%s/sync", escNS, escName),
 		SyncWithSrcURL: fmt.Sprintf("/actions/deployments/%s/%s/sync?withSource=true", escNS, escName),
 		SuspendURL:     fmt.Sprintf("/actions/deployments/%s/%s/suspend", escNS, escName),
+		ResumeURL:      fmt.Sprintf("/actions/deployments/%s/%s/resume-latest", escNS, escName),
 	}
 }
 

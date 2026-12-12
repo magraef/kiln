@@ -115,6 +115,20 @@ spec:
                       properties:
                         name:
                           type: string
+                pinnedRevision:
+                  type: object
+                  required:
+                    - revision
+                  properties:
+                    revision:
+                      type: string
+                    digest:
+                      type: string
+                revisionHistoryLimit:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                  maximum: 10
             status:
               type: object
               properties:
@@ -134,6 +148,26 @@ spec:
                   format: date-time
                 lastHandledReconcileAt:
                   type: string
+                history:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - revision
+                      - digest
+                      - deployedAt
+                    properties:
+                      revision:
+                        type: string
+                      digest:
+                        type: string
+                      message:
+                        type: string
+                      author:
+                        type: string
+                      deployedAt:
+                        type: string
+                        format: date-time
                 inventory:
                   type: array
                   items:

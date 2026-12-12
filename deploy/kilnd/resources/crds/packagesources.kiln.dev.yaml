@@ -110,6 +110,10 @@ spec:
                       type: string
                     digest:
                       type: string
+                    message:
+                      type: string
+                    author:
+                      type: string
                     lastUpdateTime:
                       type: string
                       format: date-time

@@ -581,6 +581,7 @@ Kiln is **not** intended to:
 
 - [Getting Started Guide](docs/getting-started.md) — installation, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
 - [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md) — single-package multi-cluster overrides, adding custom resources (`extra/`, `secrets/`), Kpt subpackages, `apply-setters` vs `apply-replacements` vs `ApplyFeature`, and safe `kiln import update`
+- [Rollout History & Rollback](docs/rollout-history-and-rollback.md) — `status.history` retention, per-deployment `spec.pinnedRevision` rollbacks, cache-miss Git/OCI fallback, `kiln rollout history|undo|resume`, and embedded UI rollback workflow
 - [Built-in KRM Functions Reference](docs/krm-functions-reference.md) — exact schemas, path selectors, and behavior for all compiled-in Kiln and Kpt catalog functions
 - [Helm-to-Package & KRM Function Generator](docs/helm-importer.md) — architecture and internals of `kiln import helm` and `kiln import update`
 

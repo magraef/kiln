@@ -44,6 +44,16 @@ templ DeploymentDetailPage(detail DeploymentDetail) {
 				}
 			</a>
 			<a
+				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "history")) }
+				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "history") }
+			>
+				@IconHistory()
+				<span>History</span>
+				if detail.HistoryCount > 0 {
+					<span class="kiln-count">{ strconv.Itoa(detail.HistoryCount) }</span>
+				}
+			</a>
+			<a
 				href={ templ.SafeURL(deploymentTabURL(detail.Namespace, detail.Name, "events")) }
 				class={ "kiln-tab", templ.KV("active", detail.ActiveTab == "events") }
 			>
@@ -67,6 +77,15 @@ templ DeploymentDetailPage(detail DeploymentDetail) {
 				</div>
 			case "overrides":
 				@OverridesPanel(detail)
+			case "history":
+				<div
+					id="deployment-history-panel"
+					hx-get={ fmt.Sprintf("/partials/deployments/%s/%s/history", url.PathEscape(detail.Namespace), url.PathEscape(detail.Name)) }
+					hx-trigger={ fmt.Sprintf("sse:%s", detail.SSEEventName) }
+					hx-swap="innerHTML"
+				>
+					@HistoryPanel(detail)
+				</div>
 			case "events":
 				<div
 					id="deployment-events-panel"
@@ -102,6 +121,11 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 			<h1>{ detail.Name }</h1>
 			<span class="kiln-chip">{ detail.Namespace }</span>
 			@StatusBadge(detail.Status)
+			if detail.IsPinned {
+				<span class="kiln-badge kiln-badge-pinned" title={ "Pinned to " + detail.PinnedRevision }>
+					Pinned · { detail.PinnedRevision }
+				</span>
+			}
 			if detail.Revision != "" {
 				<span class="kiln-chip" title={ detail.Revision }>{ detail.Revision }</span>
 			}
@@ -154,6 +178,27 @@ templ DeploymentDetailHeader(detail DeploymentDetail) {
 			}
 		</div>
 	</div>
+	if detail.IsPinned {
+		<div class="kiln-pinned-banner">
+			<div class="kiln-pinned-banner-msg">
+				@IconHistory()
+				<span>
+					Rolled back and pinned to <code>{ detail.PinnedRevision }</code>. Drift healing remains active, while new upstream commits from <strong>{ detail.SourceName }</strong> are ignored until resumed.
+				</span>
+			</div>
+			if !detail.Nav.IsReadOnly {
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-sm"
+					hx-post={ detail.ResumeURL }
+					hx-swap="none"
+				>
+					@IconPlay()
+					<span>Resume Latest</span>
+				</button>
+			}
+		</div>
+	}
 	if detail.Status == "Failed" && detail.StatusMessage != "" {
 		<div class="kiln-card-error" style="margin-bottom:0.85rem;">
 			if detail.StatusReason != "" {
@@ -612,6 +657,108 @@ templ EventsPanel(events []EventRow) {
 							<td>{ ev.Message }</td>
 							<td>{ strconv.Itoa(int(ev.Count)) }</td>
 							<td>{ ev.LastSeen }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+	</div>
+}
+
+templ HistoryPanel(detail DeploymentDetail) {
+	<div class="kiln-panel">
+		<div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:0.7rem;flex-wrap:wrap;">
+			<h3 style="margin:0;">Successful Rollout History ({ strconv.Itoa(len(detail.History)) })</h3>
+			if detail.IsPinned && !detail.Nav.IsReadOnly {
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-sm"
+					hx-post={ detail.ResumeURL }
+					hx-swap="none"
+				>
+					@IconPlay()
+					<span>Resume Latest</span>
+				</button>
+			}
+		</div>
+		if len(detail.History) == 0 {
+			<p class="kiln-card-ns">No successful rollouts recorded in <code>status.history</code> yet.</p>
+		} else {
+			<table class="kiln-table">
+				<thead>
+					<tr>
+						<th>#</th>
+						<th>Revision</th>
+						<th>Commit / Artifact Message</th>
+						<th>Author</th>
+						<th>Deployed</th>
+						if !detail.Nav.IsReadOnly {
+							<th style="text-align:right;">Action</th>
+						}
+					</tr>
+				</thead>
+				<tbody>
+					for _, entry := range detail.History {
+						<tr>
+							<td><code>#{ strconv.Itoa(entry.Index) }</code></td>
+							<td>
+								<div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+									<code title={ entry.Revision }>{ entry.ShortRevision }</code>
+									if entry.IsCurrent {
+										if detail.IsPinned {
+											<span class="kiln-badge kiln-badge-pinned">Pinned</span>
+										} else {
+											<span class="kiln-badge kiln-badge-ready">Active</span>
+										}
+									}
+								</div>
+								if entry.DigestShort != "" {
+									<div class="kiln-card-ns" title={ entry.Digest }>{ entry.DigestShort }</div>
+								}
+							</td>
+							<td>
+								if entry.Message != "" {
+									{ entry.Message }
+								} else {
+									<span class="kiln-card-ns">—</span>
+								}
+							</td>
+							<td>
+								if entry.Author != "" {
+									{ entry.Author }
+								} else {
+									<span class="kiln-card-ns">—</span>
+								}
+							</td>
+							<td style="white-space:nowrap;">{ entry.DeployedAt }</td>
+							if !detail.Nav.IsReadOnly {
+								<td style="text-align:right;white-space:nowrap;">
+									if entry.IsCurrent && detail.IsPinned {
+										<button
+											type="button"
+											class="kiln-btn kiln-btn-sm"
+											hx-post={ detail.ResumeURL }
+											hx-swap="none"
+										>
+											@IconPlay()
+											<span>Resume Latest</span>
+										</button>
+									} else if entry.IsCurrent {
+										<span class="kiln-card-ns">Current</span>
+									} else {
+										<button
+											type="button"
+											class="kiln-btn kiln-btn-sm"
+											hx-post={ entry.RollbackURL }
+											hx-confirm={ fmt.Sprintf("Rollback %s/%s and pin to revision %s?", detail.Namespace, detail.Name, entry.ShortRevision) }
+											hx-swap="none"
+										>
+											@IconUndo()
+											<span>Rollback</span>
+										</button>
+									}
+								</td>
+							}
 						</tr>
 					}
 				</tbody>

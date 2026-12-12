@@ -128,6 +128,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 		newDiffCommand(cfg.runner, cfg.applyClientFactory, cfg.decrypterFactory),
 		newApplyCommand(cfg.runner, cfg.applyClientFactory, cfg.decrypterFactory),
 		newDestroyCommand(cfg.applyClientFactory),
+		newRolloutCommand(cfg.applyClientFactory),
 		newPkgCommand(),
 		newBootstrapCommand(cfg.runner, cfg.applyClientFactory),
 		newVersionCommand(),

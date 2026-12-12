@@ -60,10 +60,12 @@ type FetchOptions struct {
 	MaxArchiveBytes int64
 }
 
-// FetchResult contains the resolved commit SHA and deterministic tar.gz snapshot of the repository subtree.
+// FetchResult contains the resolved commit SHA, metadata, and deterministic tar.gz snapshot of the repository subtree.
 type FetchResult struct {
 	Revision string
 	Digest   string
+	Message  string
+	Author   string
 	TarGz    []byte
 	Size     int64
 }
@@ -171,9 +173,26 @@ func (c *Client) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, er
 	return &FetchResult{
 		Revision: commitObj.Hash.String(),
 		Digest:   digest,
+		Message:  firstCommitLine(commitObj.Message, 120),
+		Author:   strings.TrimSpace(commitObj.Author.Name),
 		TarGz:    tarGz,
 		Size:     int64(len(tarGz)),
 	}, nil
+}
+
+func firstCommitLine(msg string, maxRunes int) string {
+	for _, line := range strings.Split(msg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		runes := []rune(trimmed)
+		if maxRunes > 3 && len(runes) > maxRunes {
+			return string(runes[:maxRunes-3]) + "..."
+		}
+		return trimmed
+	}
+	return ""
 }
 
 func (c *Client) fetchCommit(

@@ -36,6 +36,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/header", s.handleDeploymentHeaderPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resources", s.handleDeploymentResourcesPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/diff", s.handleDeploymentDiffPartial)
+	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/history", s.handleDeploymentHistoryPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/events", s.handleDeploymentEventsPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resource", s.handleResourceInspectorPartial)
 	mux.HandleFunc("GET /partials/deployments/{namespace}/{name}/resource/logs", s.handleResourceLogsPartial)
@@ -48,6 +49,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /actions/deployments/sync-all", s.handleSyncAllDeployments)
 	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/sync", s.handleSyncDeployment)
 	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/suspend", s.handleToggleSuspendDeployment)
+	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/rollback", s.handleRollbackDeployment)
+	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/resume-latest", s.handleResumeLatestDeployment)
 	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/sync", s.handleSyncSource)
 	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/suspend", s.handleToggleSuspendSource)
 }
@@ -187,6 +190,24 @@ func (s *Server) handleDeploymentDiffPartial(w http.ResponseWriter, r *http.Requ
 
 	diffView := s.computeDeploymentDiff(r.Context(), pd, src)
 	s.renderComponent(w, r, components.DiffPanel(diffView))
+}
+
+func (s *Server) handleDeploymentHistoryPartial(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	pd, src, allDeps, nav, err := s.loadDeploymentContext(r.Context(), ns, name, "deployments")
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			http.NotFound(w, r)
+			return
+		}
+		s.renderServerError(w, "loading deployment history", err)
+		return
+	}
+
+	detail := buildDeploymentDetailBase(pd, src, allDeps, nav, "history", s.now())
+	s.renderComponent(w, r, components.HistoryPanel(detail))
 }
 
 func (s *Server) handleDeploymentEventsPartial(w http.ResponseWriter, r *http.Request) {
@@ -401,6 +422,91 @@ func (s *Server) handleToggleSuspendDeployment(w http.ResponseWriter, r *http.Re
 	}))
 }
 
+func (s *Server) handleRollbackDeployment(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+	reqRev := strings.TrimSpace(r.URL.Query().Get("revision"))
+	reqDigest := strings.TrimSpace(r.URL.Query().Get("digest"))
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &pd); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to load deployment %s/%s", ns, name), err)
+		return
+	}
+
+	// Only allow rolling back to a recorded successful revision from status.history.
+	var target *kilnv1alpha1.RolloutHistoryEntry
+	for i := range pd.Status.History {
+		entry := &pd.Status.History[i]
+		if reqRev != "" && entry.Revision == reqRev {
+			if reqDigest == "" || entry.Digest == reqDigest {
+				target = entry
+				break
+			}
+		}
+	}
+	if target == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+			Variant: "error",
+			Message: fmt.Sprintf("Revision %q not found in rollout history for %s/%s", shortRevision(reqRev), ns, name),
+		}))
+		return
+	}
+
+	orig := pd.DeepCopy()
+	pd.Spec.PinnedRevision = &kilnv1alpha1.PinnedRevisionSpec{
+		Revision: target.Revision,
+		Digest:   target.Digest,
+	}
+	if pd.Annotations == nil {
+		pd.Annotations = map[string]string{}
+	}
+	pd.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation] = s.now().UTC().Format(time.RFC3339Nano)
+
+	if err := s.client.Patch(r.Context(), &pd, client.MergeFrom(orig)); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to rollback %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "rollback-requested"})
+	s.broker.Publish(Event{Name: deploymentSSEEvent(ns, name), Data: "rollback-requested"})
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("Rolling back %s/%s to %s (pinned)", ns, name, shortRevision(target.Revision)),
+	}))
+}
+
+func (s *Server) handleResumeLatestDeployment(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := s.client.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &pd); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to load deployment %s/%s", ns, name), err)
+		return
+	}
+
+	orig := pd.DeepCopy()
+	pd.Spec.PinnedRevision = nil
+	if pd.Annotations == nil {
+		pd.Annotations = map[string]string{}
+	}
+	pd.Annotations[kilnv1alpha1.ReconcileRequestedAtAnnotation] = s.now().UTC().Format(time.RFC3339Nano)
+
+	if err := s.client.Patch(r.Context(), &pd, client.MergeFrom(orig)); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to resume latest for %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventDeploymentsChanged, Data: "resume-latest"})
+	s.broker.Publish(Event{Name: deploymentSSEEvent(ns, name), Data: "resume-latest"})
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("Resumed tracking latest source revision for %s/%s", ns, name),
+	}))
+}
+
 func (s *Server) handleSyncSource(w http.ResponseWriter, r *http.Request) {
 	ns := r.PathValue("namespace")
 	name := r.PathValue("name")
@@ -580,7 +686,7 @@ func (s *Server) renderToastError(w http.ResponseWriter, r *http.Request, messag
 
 func sanitizeDetailTab(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "diff", "overrides", "events":
+	case "diff", "overrides", "history", "events":
 		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return "resources"

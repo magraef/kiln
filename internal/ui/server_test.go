@@ -117,6 +117,29 @@ func newTestUIDeps(t *testing.T) testUIDeps {
 		Status: kilnv1alpha1.PackageDeploymentStatus{
 			LastAppliedRevision: "v1.8.2@sha256:8f2a1234567890abcdef",
 			LastReconcileTime:   &reconcileTime,
+			History: []kilnv1alpha1.RolloutHistoryEntry{
+				{
+					Revision:   "v1.8.2@sha256:8f2a1234567890abcdef",
+					Digest:     "sha256:8f2a1234567890abcdef",
+					Message:    "fix: idempotency key validation on webhooks",
+					Author:     "release-bot",
+					DeployedAt: reconcileTime,
+				},
+				{
+					Revision:   "v1.8.1@sha256:5e4d3c2b1a0987654321",
+					Digest:     "sha256:5e4d3c2b1a0987654321",
+					Message:    "perf: increase pg connection pool to 32",
+					Author:     "release-bot",
+					DeployedAt: metav1.NewTime(now.Add(-4 * time.Hour)),
+				},
+				{
+					Revision:   "v1.8.0@sha256:11223344556677889900",
+					Digest:     "sha256:11223344556677889900",
+					Message:    "feat: add SEPA instant payout support",
+					Author:     "release-bot",
+					DeployedAt: metav1.NewTime(now.Add(-26 * time.Hour)),
+				},
+			},
 			Inventory: []kilnv1alpha1.InventoryEntry{
 				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "prod", Name: "payments-cfg", Wave: 0},
 				{Group: "", Version: "v1", Kind: "Secret", Namespace: "prod", Name: "payments-db", Wave: 0},
@@ -145,6 +168,29 @@ func newTestUIDeps(t *testing.T) testUIDeps {
 		Status: kilnv1alpha1.PackageDeploymentStatus{
 			LastAppliedRevision: "main@9f3a1c2d4e8b7a6c",
 			LastReconcileTime:   &gitReconcileTime,
+			History: []kilnv1alpha1.RolloutHistoryEntry{
+				{
+					Revision:   "main@9f3a1c2d4e8b7a6c",
+					Digest:     "sha256:9f3a1c2d4e8b7a6c11223344",
+					Message:    "feat: redesign checkout header",
+					Author:     "Alice Meyer",
+					DeployedAt: gitReconcileTime,
+				},
+				{
+					Revision:   "main@4d2e8a1b7c9f0e11",
+					Digest:     "sha256:4d2e8a1b7c9f0e1155667788",
+					Message:    "fix: preserve locale cookie on redirect",
+					Author:     "Bob Schulz",
+					DeployedAt: metav1.NewTime(now.Add(-3 * time.Hour)),
+				},
+				{
+					Revision:   "main@1a0b2c3d4e5f6789",
+					Digest:     "sha256:1a0b2c3d4e5f678999aabbcc",
+					Message:    "chore: upgrade nginx base image to 1.27",
+					Author:     "Carol Novak",
+					DeployedAt: metav1.NewTime(now.Add(-20 * time.Hour)),
+				},
+			},
 			Inventory: []kilnv1alpha1.InventoryEntry{
 				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "prod", Name: "web-frontend-cfg", Wave: 0},
 				{Group: "apps", Version: "v1", Kind: "Deployment", Namespace: "prod", Name: "web-frontend", Wave: 1},
@@ -170,8 +216,25 @@ func newTestUIDeps(t *testing.T) testUIDeps {
 			TargetNamespace: "staging",
 		},
 		Status: kilnv1alpha1.PackageDeploymentStatus{
-			LastAppliedRevision: "main@9f3a1c2d4e8b7a6c",
-			LastReconcileTime:   &gitReconcileTime,
+			LastAttemptedRevision: "main@9f3a1c2d4e8b7a6c",
+			LastAppliedRevision:   "main@7c8d9e0f1a2b3c4d",
+			LastReconcileTime:     &gitReconcileTime,
+			History: []kilnv1alpha1.RolloutHistoryEntry{
+				{
+					Revision:   "main@7c8d9e0f1a2b3c4d",
+					Digest:     "sha256:7c8d9e0f1a2b3c4d11223344",
+					Message:    "fix: clickhouse connection pool backoff",
+					Author:     "Dana Weber",
+					DeployedAt: metav1.NewTime(now.Add(-2 * time.Hour)),
+				},
+				{
+					Revision:   "main@3e4f5a6b7c8d9e01",
+					Digest:     "sha256:3e4f5a6b7c8d9e0155667788",
+					Message:    "feat: batch ingestion metrics",
+					Author:     "Alice Meyer",
+					DeployedAt: metav1.NewTime(now.Add(-9 * time.Hour)),
+				},
+			},
 			Inventory: []kilnv1alpha1.InventoryEntry{
 				{Group: "", Version: "v1", Kind: "ConfigMap", Namespace: "staging", Name: "analytics-cfg", Wave: 0},
 				{Group: "", Version: "v1", Kind: "Secret", Namespace: "staging", Name: "analytics-db", Wave: 0},
@@ -969,6 +1032,89 @@ func TestUI_ActionsAndCSRFAndReadOnly(t *testing.T) {
 	roSrv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("read-only POST status = %d, want 403", rec.Code)
+	}
+}
+
+func TestUI_RolloutHistoryRollbackAndResume(t *testing.T) {
+	t.Parallel()
+	srv, ctrlClient := newTestUIServer(t, false)
+
+	// 1. History tab renders stored successful rollouts and commit messages
+	req := httptest.NewRequest(http.MethodGet, "/deployments/prod/web-frontend?tab=history", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET history tab status = %d, want 200", rec.Code)
+	}
+	histHTML := rec.Body.String()
+	for _, want := range []string{
+		"Successful Rollout History (3)",
+		"feat: redesign checkout header",
+		"fix: preserve locale cookie on redirect",
+		"Alice Meyer",
+		"Rollback",
+	} {
+		if !strings.Contains(histHTML, want) {
+			t.Errorf("history tab missing %q", want)
+		}
+	}
+
+	// 2. Reject rollback to unknown revision not present in status.history
+	req = httptest.NewRequest(http.MethodPost, "/actions/deployments/prod/web-frontend/rollback?revision=main@0000000000000000", nil)
+	req.Header.Set("HX-Request", "true")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("rollback unknown revision status = %d, want 400", rec.Code)
+	}
+
+	// 3. Valid rollback pins PackageDeployment and renders Pinned banner on detail page
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/actions/deployments/prod/web-frontend/rollback?revision=main@4d2e8a1b7c9f0e11&digest=sha256:4d2e8a1b7c9f0e1155667788",
+		nil,
+	)
+	req.Header.Set("HX-Request", "true")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollback POST status = %d, want 200", rec.Code)
+	}
+
+	var pd kilnv1alpha1.PackageDeployment
+	if err := ctrlClient.Get(context.Background(), types.NamespacedName{Namespace: "prod", Name: "web-frontend"}, &pd); err != nil {
+		t.Fatalf("Get PackageDeployment after rollback: %v", err)
+	}
+	if pd.Spec.PinnedRevision == nil || pd.Spec.PinnedRevision.Revision != "main@4d2e8a1b7c9f0e11" {
+		t.Fatalf("Spec.PinnedRevision = %+v, want main@4d2e8a1b7c9f0e11", pd.Spec.PinnedRevision)
+	}
+
+	// Detail header and overview card must show Pinned badge + Resume Latest button
+	req = httptest.NewRequest(http.MethodGet, "/deployments/prod/web-frontend?tab=history", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	pinnedHTML := rec.Body.String()
+	for _, want := range []string{"kiln-pinned-banner", "Resume Latest", "Pinned"} {
+		if !strings.Contains(pinnedHTML, want) {
+			t.Errorf("pinned detail page missing %q", want)
+		}
+	}
+
+	// 4. Resume Latest clears Spec.PinnedRevision
+	req = httptest.NewRequest(http.MethodPost, "/actions/deployments/prod/web-frontend/resume-latest", nil)
+	req.Header.Set("HX-Request", "true")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resume-latest POST status = %d, want 200", rec.Code)
+	}
+
+	pd = kilnv1alpha1.PackageDeployment{}
+	if err := ctrlClient.Get(context.Background(), types.NamespacedName{Namespace: "prod", Name: "web-frontend"}, &pd); err != nil {
+		t.Fatalf("Get PackageDeployment after resume: %v", err)
+	}
+	if pd.Spec.PinnedRevision != nil {
+		t.Fatalf("expected Spec.PinnedRevision to be nil after resume-latest, got %+v", pd.Spec.PinnedRevision)
 	}
 }
 

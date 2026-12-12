@@ -204,6 +204,8 @@ func (r *PackageSourceReconciler) reconcileOCI(
 	return &kilnv1alpha1.Artifact{
 		Revision:       revision,
 		Digest:         pulled.Digest,
+		Message:        truncateSummary(firstNonEmptyString(pulled.Annotations["org.opencontainers.image.description"], pulled.Annotations["org.opencontainers.image.title"]), 120),
+		Author:         truncateSummary(pulled.Annotations["org.opencontainers.image.authors"], 80),
 		LastUpdateTime: metav1.Now(),
 		Size:           pulled.Size,
 	}, true, nil
@@ -266,6 +268,8 @@ func (r *PackageSourceReconciler) reconcileGit(
 	return &kilnv1alpha1.Artifact{
 		Revision:       fetched.Revision,
 		Digest:         fetched.Digest,
+		Message:        fetched.Message,
+		Author:         fetched.Author,
 		LastUpdateTime: metav1.Now(),
 		Size:           fetched.Size,
 	}, true, nil
@@ -287,12 +291,22 @@ func (r *PackageSourceReconciler) loadCredentials(
 	ref *kilnv1alpha1.LocalObjectReference,
 	targetRegistry string,
 ) (sourceCredentials, func(), error) {
-	if ref == nil || strings.TrimSpace(ref.Name) == "" {
-		return sourceCredentials{}, func() {}, nil
-	}
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
+	}
+	return loadSourceCredentials(ctx, reader, namespace, ref, targetRegistry)
+}
+
+func loadSourceCredentials(
+	ctx context.Context,
+	reader client.Reader,
+	namespace string,
+	ref *kilnv1alpha1.LocalObjectReference,
+	targetRegistry string,
+) (sourceCredentials, func(), error) {
+	if ref == nil || strings.TrimSpace(ref.Name) == "" {
+		return sourceCredentials{}, func() {}, nil
 	}
 
 	var sec corev1.Secret
@@ -340,6 +354,30 @@ func firstNonEmpty(candidates ...[]byte) []byte {
 		}
 	}
 	return nil
+}
+
+func firstNonEmptyString(candidates ...string) string {
+	for _, c := range candidates {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func truncateSummary(raw string, maxRunes int) string {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		runes := []rune(trimmed)
+		if maxRunes > 3 && len(runes) > maxRunes {
+			return string(runes[:maxRunes-3]) + "..."
+		}
+		return trimmed
+	}
+	return ""
 }
 
 func parseDockerConfigAuth(raw []byte, targetRegistry string) (string, string) {

@@ -45,21 +45,46 @@ type InventoryEntry struct {
 	SpecHash  string `json:"specHash,omitempty"`
 }
 
+// PinnedRevisionSpec pins a PackageDeployment to a specific revision, overriding the
+// referenced PackageSource's latest artifact until cleared via rollout resume.
+type PinnedRevisionSpec struct {
+	Revision string `json:"revision"`
+	Digest   string `json:"digest,omitempty"`
+}
+
+// RolloutHistoryEntry records a successful reconciliation revision for rollback selection.
+type RolloutHistoryEntry struct {
+	Revision   string      `json:"revision"`
+	Digest     string      `json:"digest"`
+	Message    string      `json:"message,omitempty"`
+	Author     string      `json:"author,omitempty"`
+	DeployedAt metav1.Time `json:"deployedAt"`
+}
+
+const (
+	// DefaultRevisionHistoryLimit is the default number of successful rollouts kept in status.history.
+	DefaultRevisionHistoryLimit = 3
+	// MaxRevisionHistoryLimit caps status.history length so PackageDeployment objects stay small in etcd.
+	MaxRevisionHistoryLimit = 10
+)
+
 // PackageDeploymentSpec defines the desired state of a reconciled Kpt package.
 type PackageDeploymentSpec struct {
-	SourceRef       SourceReference      `json:"sourceRef"`
-	Path            string               `json:"path,omitempty"`
-	TargetNamespace string               `json:"targetNamespace,omitempty"`
-	Interval        metav1.Duration      `json:"interval,omitempty"`
-	RetryInterval   *metav1.Duration     `json:"retryInterval,omitempty"`
-	Timeout         *metav1.Duration     `json:"timeout,omitempty"`
-	Suspend         bool                 `json:"suspend,omitempty"`
-	Prune           *bool                `json:"prune,omitempty"`
-	Force           bool                 `json:"force,omitempty"`
-	Wait            *bool                `json:"wait,omitempty"`
-	DependsOn       []NamespacedNameRef  `json:"dependsOn,omitempty"`
-	ConfigOverrides []ConfigOverrideSpec `json:"configOverrides,omitempty"`
-	Decryption      *DecryptionSpec      `json:"decryption,omitempty"`
+	SourceRef            SourceReference      `json:"sourceRef"`
+	Path                 string               `json:"path,omitempty"`
+	TargetNamespace      string               `json:"targetNamespace,omitempty"`
+	Interval             metav1.Duration      `json:"interval,omitempty"`
+	RetryInterval        *metav1.Duration     `json:"retryInterval,omitempty"`
+	Timeout              *metav1.Duration     `json:"timeout,omitempty"`
+	Suspend              bool                 `json:"suspend,omitempty"`
+	Prune                *bool                `json:"prune,omitempty"`
+	Force                bool                 `json:"force,omitempty"`
+	Wait                 *bool                `json:"wait,omitempty"`
+	DependsOn            []NamespacedNameRef  `json:"dependsOn,omitempty"`
+	ConfigOverrides      []ConfigOverrideSpec `json:"configOverrides,omitempty"`
+	Decryption           *DecryptionSpec      `json:"decryption,omitempty"`
+	PinnedRevision       *PinnedRevisionSpec  `json:"pinnedRevision,omitempty"`
+	RevisionHistoryLimit *int32               `json:"revisionHistoryLimit,omitempty"`
 }
 
 // ShouldPrune returns whether orphaned resources should be pruned (defaults to true).
@@ -102,17 +127,33 @@ func (s *PackageDeploymentSpec) EffectiveTimeout() time.Duration {
 	return 5 * time.Minute
 }
 
+// EffectiveRevisionHistoryLimit returns the configured rollout history cap, defaulting to 3 and capped at 10.
+func (s *PackageDeploymentSpec) EffectiveRevisionHistoryLimit() int {
+	if s.RevisionHistoryLimit == nil {
+		return DefaultRevisionHistoryLimit
+	}
+	limit := int(*s.RevisionHistoryLimit)
+	if limit < 0 {
+		return DefaultRevisionHistoryLimit
+	}
+	if limit > MaxRevisionHistoryLimit {
+		return MaxRevisionHistoryLimit
+	}
+	return limit
+}
+
 // PackageDeploymentStatus records observed reconciliation state and owned resource inventory.
 type PackageDeploymentStatus struct {
-	ObservedGeneration     int64              `json:"observedGeneration,omitempty"`
-	LastAttemptedRevision  string             `json:"lastAttemptedRevision,omitempty"`
-	LastAppliedRevision    string             `json:"lastAppliedRevision,omitempty"`
-	ConfigHash             string             `json:"configHash,omitempty"`
-	LastAppliedKey         string             `json:"lastAppliedKey,omitempty"`
-	LastReconcileTime      *metav1.Time       `json:"lastReconcileTime,omitempty"`
-	LastHandledReconcileAt string             `json:"lastHandledReconcileAt,omitempty"`
-	Inventory              []InventoryEntry   `json:"inventory,omitempty"`
-	Conditions             []metav1.Condition `json:"conditions,omitempty"`
+	ObservedGeneration     int64                 `json:"observedGeneration,omitempty"`
+	LastAttemptedRevision  string                `json:"lastAttemptedRevision,omitempty"`
+	LastAppliedRevision    string                `json:"lastAppliedRevision,omitempty"`
+	ConfigHash             string                `json:"configHash,omitempty"`
+	LastAppliedKey         string                `json:"lastAppliedKey,omitempty"`
+	LastReconcileTime      *metav1.Time          `json:"lastReconcileTime,omitempty"`
+	LastHandledReconcileAt string                `json:"lastHandledReconcileAt,omitempty"`
+	History                []RolloutHistoryEntry `json:"history,omitempty"`
+	Inventory              []InventoryEntry      `json:"inventory,omitempty"`
+	Conditions             []metav1.Condition    `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -202,6 +243,14 @@ func (in *PackageDeploymentSpec) DeepCopyInto(out *PackageDeploymentSpec) {
 	if in.Decryption != nil {
 		out.Decryption = in.Decryption.DeepCopy()
 	}
+	if in.PinnedRevision != nil {
+		val := *in.PinnedRevision
+		out.PinnedRevision = &val
+	}
+	if in.RevisionHistoryLimit != nil {
+		val := *in.RevisionHistoryLimit
+		out.RevisionHistoryLimit = &val
+	}
 }
 
 // DeepCopy creates a deep copy of PackageDeploymentSpec.
@@ -220,6 +269,10 @@ func (in *PackageDeploymentStatus) DeepCopyInto(out *PackageDeploymentStatus) {
 	if in.LastReconcileTime != nil {
 		t := *in.LastReconcileTime
 		out.LastReconcileTime = &t
+	}
+	if in.History != nil {
+		out.History = make([]RolloutHistoryEntry, len(in.History))
+		copy(out.History, in.History)
 	}
 	if in.Inventory != nil {
 		out.Inventory = make([]InventoryEntry, len(in.Inventory))

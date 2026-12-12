@@ -147,6 +147,7 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		ApplyClient:             applyClient,
 		Artifacts:               artifacts,
+		GitWorkDir:              filepath.Join(cacheDir, "git"),
 		Runner:                  runner,
 		Recorder:                mgr.GetEventRecorderFor("kilnd-deployment-controller"),
 		Logger:                  logger,

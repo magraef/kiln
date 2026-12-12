@@ -37,20 +37,22 @@ type DependencyRef struct {
 
 // DeploymentCard holds display fields for a single application card on the overview page.
 type DeploymentCard struct {
-	Name          string
-	Namespace     string
-	Status        string
-	StatusReason  string
-	StatusMessage string
-	SourceType    string
-	SourceSummary string
-	Revision      string
-	ResourceCount int
-	WaveCount     int
-	LastReconcile string
-	IsSuspended   bool
-	DependsOn     []DependencyRef
-	Href          string
+	Name           string
+	Namespace      string
+	Status         string
+	StatusReason   string
+	StatusMessage  string
+	SourceType     string
+	SourceSummary  string
+	Revision       string
+	ResourceCount  int
+	WaveCount      int
+	LastReconcile  string
+	IsSuspended    bool
+	IsPinned       bool
+	PinnedRevision string
+	DependsOn      []DependencyRef
+	Href           string
 }
 
 // DeploymentsView is the view model for the deployments overview page and partial.
@@ -88,6 +90,20 @@ type EventRow struct {
 	Count     int32
 	LastSeen  string
 	Component string
+}
+
+// RolloutHistoryRow represents a single successful historical rollout shown in the History tab.
+type RolloutHistoryRow struct {
+	Index         int
+	Revision      string
+	ShortRevision string
+	Digest        string
+	DigestShort   string
+	Message       string
+	Author        string
+	DeployedAt    string
+	IsCurrent     bool
+	RollbackURL   string
 }
 
 // ResourceCardData holds live health and identity for a single deployed inventory resource.
@@ -200,15 +216,19 @@ type DeploymentDetail struct {
 	Revision       string
 	LastReconcile  string
 	IsSuspended    bool
+	IsPinned       bool
+	PinnedRevision string
 	Prune          bool
 	Wait           bool
 	Force          bool
 	ResourceCount  int
 	OverrideCount  int
+	HistoryCount   int
 	ActiveTab      string
 	DependsOn      []DependencyRef
 	Conditions     []ConditionRow
 	Overrides      []OverrideRow
+	History        []RolloutHistoryRow
 	Waves          []WaveColumn
 	Events         []EventRow
 	Diff           *DiffView
@@ -216,6 +236,7 @@ type DeploymentDetail struct {
 	SyncURL        string
 	SyncWithSrcURL string
 	SuspendURL     string
+	ResumeURL      string
 }
 
 // SourceCardData holds display fields for a single PackageSource row.

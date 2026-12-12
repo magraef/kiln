@@ -784,12 +784,16 @@ kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run]
 kiln pkg push <pkg-dir> oci://<registry>/<repo>:<tag> [--revision <sha>] [--insecure]
 kiln pkg pull oci://<registry>/<repo>[:<tag>] [--semver '<range>'] -o <out-dir>
 
-# GitOps controller bootstrap
+# GitOps controller bootstrap & rollbacks
 kiln bootstrap [--namespace kiln-system] [--image <img:tag>] [--source-url <url>] [--source-semver '<range>' | --source-ref <ref>] [--root-path <path>]
+kiln rollout history <deployment> [-n <ns>] [-o table|json]
+kiln rollout undo <deployment> [-n <ns>] [--to <index|sha>] [--wait] [--timeout 5m]
+kiln rollout resume <deployment> [-n <ns>] [--wait] [--timeout 5m]
 ```
 
 For deeper guides and reference documentation, see:
 
 - [Multi-Cluster Reuse, Composition & Parameter Propagation](multi-cluster-and-composition.md)
+- [Rollout History & Rollback](rollout-history-and-rollback.md)
 - [Built-in KRM Functions Reference](krm-functions-reference.md)
 - [Helm-to-Package & KRM Function Generator](helm-importer.md)

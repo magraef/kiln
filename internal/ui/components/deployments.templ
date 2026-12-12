@@ -82,7 +82,14 @@ templ DeploymentCardItem(card DeploymentCard, isReadOnly bool) {
 					<a class="kiln-card-title" href={ templ.SafeURL(card.Href) }>{ card.Name }</a>
 					<div class="kiln-card-ns">{ card.Namespace }</div>
 				</div>
-				@StatusBadge(card.Status)
+				<div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;justify-content:flex-end;">
+					if card.IsPinned {
+						<span class="kiln-badge kiln-badge-pinned" title={ "Pinned to " + card.PinnedRevision }>
+							Pinned · { card.PinnedRevision }
+						</span>
+					}
+					@StatusBadge(card.Status)
+				</div>
 			</div>
 			if card.Status == "Failed" && card.StatusMessage != "" {
 				<div class="kiln-card-error" style="margin-top:0.55rem;">

@@ -30,14 +30,20 @@ func (s *Server) computeDeploymentDiff(
 	if s.applyClient == nil || s.artifacts == nil {
 		return components.DiffView{Error: "live diff is unavailable in this controller configuration"}
 	}
-	if src == nil || src.Status.Artifact == nil || src.Status.Artifact.Digest == "" {
+	targetDigest := ""
+	if pd.Spec.PinnedRevision != nil && pd.Spec.PinnedRevision.Digest != "" {
+		targetDigest = pd.Spec.PinnedRevision.Digest
+	} else if src != nil && src.Status.Artifact != nil {
+		targetDigest = src.Status.Artifact.Digest
+	}
+	if targetDigest == "" {
 		return components.DiffView{Error: "referenced PackageSource has no cached artifact yet"}
 	}
 
-	artifactFS, err := s.artifacts.OpenFS(src.Status.Artifact.Digest)
+	artifactFS, err := s.artifacts.OpenFS(targetDigest)
 	if err != nil {
 		if errors.Is(err, source.ErrArtifactNotFound) {
-			return components.DiffView{Error: "source artifact is not currently cached; refresh the source and retry"}
+			return components.DiffView{Error: "target artifact is not currently cached; trigger sync and retry"}
 		}
 		return components.DiffView{Error: fmt.Sprintf("loading source artifact: %v", err)}
 	}

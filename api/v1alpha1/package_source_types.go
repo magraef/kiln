@@ -62,6 +62,8 @@ func (s *PackageSourceSpec) EffectiveInterval() time.Duration {
 type Artifact struct {
 	Revision       string      `json:"revision"`
 	Digest         string      `json:"digest"`
+	Message        string      `json:"message,omitempty"`
+	Author         string      `json:"author,omitempty"`
 	LastUpdateTime metav1.Time `json:"lastUpdateTime"`
 	Size           int64       `json:"size"`
 }

@@ -577,6 +577,185 @@ func TestControllers_OCISemverSourceReconcileAndUpgrade(t *testing.T) {
 	}
 }
 
+func TestController_RolloutHistoryAndPinnedRollback(t *testing.T) {
+	srv := newTestOCIRegistry(t)
+	defer srv.Close()
+
+	registryHost := strings.TrimPrefix(srv.URL, "http://")
+	repoURL := "oci://" + registryHost + "/acme/rollback-app"
+	pushClient := oci.NewClient(oci.ClientOptions{PlainHTTP: true, HTTPClient: srv.Client()})
+
+	pushVersion := func(tag, val, desc string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "Kptfile"), "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: rollback-app\n")
+		writeFile(t, filepath.Join(dir, "cm.yaml"), fmt.Sprintf(
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\n  namespace: demo\ndata:\n  release: %q\n", val,
+		))
+		if _, err := pushClient.Push(context.Background(), dir, repoURL+":"+tag, oci.PushOptions{
+			PackageName: "rollback-app",
+			Annotations: map[string]string{
+				"org.opencontainers.image.description": desc,
+				"org.opencontainers.image.authors":     "release-bot",
+			},
+		}); err != nil {
+			t.Fatalf("push %s: %v", tag, err)
+		}
+	}
+
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = kilnv1alpha1.AddToScheme(scheme)
+
+	waitFalse := false
+	ociSrc := &kilnv1alpha1.PackageSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-src", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageSourceSpec{
+			OCI: &kilnv1alpha1.OCISource{
+				URL:      repoURL,
+				Insecure: true,
+				Ref:      kilnv1alpha1.OCIRef{Semver: "^1.0.0"},
+			},
+		},
+	}
+	ociDep := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-app", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "rb-src"},
+			TargetNamespace: "demo",
+			Wait:            &waitFalse,
+		},
+	}
+
+	ctrlClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&kilnv1alpha1.PackageSource{}, &kilnv1alpha1.PackageDeployment{}).
+		WithObjects(ociSrc, ociDep).
+		Build()
+
+	artifacts, err := source.NewArtifactStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	applyClient, _ := newFakeApplyClient(t)
+
+	ociFactory := func(opts oci.ClientOptions) *oci.Client {
+		opts.HTTPClient = srv.Client()
+		return oci.NewClient(opts)
+	}
+	srcRec := &controller.PackageSourceReconciler{
+		Client:           ctrlClient,
+		APIReader:        ctrlClient,
+		Artifacts:        artifacts,
+		OCIClientFactory: ociFactory,
+		Recorder:         record.NewFakeRecorder(32),
+	}
+	depRec := &controller.PackageDeploymentReconciler{
+		Client:           ctrlClient,
+		APIReader:        ctrlClient,
+		ApplyClient:      applyClient,
+		Artifacts:        artifacts,
+		OCIClientFactory: ociFactory,
+		Recorder:         record.NewFakeRecorder(32),
+	}
+
+	ctx := context.Background()
+	srcReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "rb-src"}}
+	depReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "rb-app"}}
+
+	// 1. Roll out 4 releases -> status.history must retain the last 3 successful revisions with descriptions.
+	for _, rel := range []struct{ tag, val, desc string }{
+		{"v1.0.0", "1.0.0", "initial release"},
+		{"v1.1.0", "1.1.0", "add metrics endpoint"},
+		{"v1.2.0", "1.2.0", "optimize query cache"},
+		{"v1.3.0", "1.3.0", "new checkout flow"},
+	} {
+		pushVersion(rel.tag, rel.val, rel.desc)
+		if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+			t.Fatalf("src reconcile %s: %v", rel.tag, err)
+		}
+		if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+			t.Fatalf("dep reconcile %s: %v", rel.tag, err)
+		}
+	}
+
+	var gotDep kilnv1alpha1.PackageDeployment
+	if err := ctrlClient.Get(ctx, depReq.NamespacedName, &gotDep); err != nil {
+		t.Fatalf("Get PackageDeployment: %v", err)
+	}
+	if len(gotDep.Status.History) != 3 {
+		t.Fatalf("len(status.history) = %d, want 3 (history=%+v)", len(gotDep.Status.History), gotDep.Status.History)
+	}
+	if !strings.HasPrefix(gotDep.Status.History[0].Revision, "v1.3.0@") ||
+		!strings.HasPrefix(gotDep.Status.History[1].Revision, "v1.2.0@") ||
+		!strings.HasPrefix(gotDep.Status.History[2].Revision, "v1.1.0@") {
+		t.Fatalf("unexpected history order: %+v", gotDep.Status.History)
+	}
+	if gotDep.Status.History[2].Message != "add metrics endpoint" || gotDep.Status.History[2].Author != "release-bot" {
+		t.Fatalf("history metadata not preserved: %+v", gotDep.Status.History[2])
+	}
+
+	// 2. Simulate controller restart (brand-new empty ArtifactStore) and rollback to v1.1.0 via pinnedRevision.
+	freshArtifacts, err := source.NewArtifactStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("NewArtifactStore fresh: %v", err)
+	}
+	srcRec.Artifacts = freshArtifacts
+	depRec.Artifacts = freshArtifacts
+
+	target := gotDep.Status.History[2] // v1.1.0
+	gotDep.Spec.PinnedRevision = &kilnv1alpha1.PinnedRevisionSpec{
+		Revision: target.Revision,
+		Digest:   target.Digest,
+	}
+	gotDep.Generation++
+	if err := ctrlClient.Update(ctx, &gotDep); err != nil {
+		t.Fatalf("Update pinnedRevision: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("dep reconcile pinned rollback: %v", err)
+	}
+
+	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	cm, err := applyClient.Dynamic.Resource(cmGVR).Namespace("demo").Get(ctx, "app-cfg", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get rolled-back ConfigMap: %v", err)
+	}
+	if cm.Object["data"].(map[string]any)["release"] != "1.1.0" {
+		t.Fatalf("rolled-back ConfigMap release = %v, want 1.1.0", cm.Object["data"])
+	}
+
+	// 3. Push v1.4.0 to upstream source -> pinned deployment must stay on 1.1.0!
+	pushVersion("v1.4.0", "1.4.0", "hotfix release")
+	if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+		t.Fatalf("src reconcile v1.4.0: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("dep reconcile while pinned: %v", err)
+	}
+	cm, _ = applyClient.Dynamic.Resource(cmGVR).Namespace("demo").Get(ctx, "app-cfg", metav1.GetOptions{})
+	if cm.Object["data"].(map[string]any)["release"] != "1.1.0" {
+		t.Fatalf("pinned deployment drifted to %v, want 1.1.0", cm.Object["data"])
+	}
+
+	// 4. Resume latest -> clears pinnedRevision and immediately reconciles v1.4.0.
+	if err := ctrlClient.Get(ctx, depReq.NamespacedName, &gotDep); err != nil {
+		t.Fatalf("Get before resume: %v", err)
+	}
+	gotDep.Spec.PinnedRevision = nil
+	gotDep.Generation++
+	if err := ctrlClient.Update(ctx, &gotDep); err != nil {
+		t.Fatalf("Update clear pinnedRevision: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, depReq); err != nil {
+		t.Fatalf("dep reconcile after resume: %v", err)
+	}
+	cm, _ = applyClient.Dynamic.Resource(cmGVR).Namespace("demo").Get(ctx, "app-cfg", metav1.GetOptions{})
+	if cm.Object["data"].(map[string]any)["release"] != "1.4.0" {
+		t.Fatalf("resumed ConfigMap release = %v, want 1.4.0", cm.Object["data"])
+	}
+}
+
 func newTestOCIRegistry(t *testing.T) *httptest.Server {
 	t.Helper()
 

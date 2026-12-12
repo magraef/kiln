@@ -906,6 +906,35 @@ body {
   color: var(--kiln-text);
 }
 
+.kiln-pinned-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.95rem;
+  margin-bottom: 0.85rem;
+  border-radius: 7px;
+  background: var(--kiln-warn-bg);
+  border: 1px solid var(--kiln-warn-border);
+  color: var(--kiln-text);
+  font-size: 0.84rem;
+}
+
+.kiln-pinned-banner-msg {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex: 1;
+  min-width: 240px;
+}
+
+.kiln-badge-pinned {
+  color: var(--kiln-warn);
+  background: var(--kiln-warn-bg);
+  border-color: var(--kiln-warn-border);
+}
+
 /* Code / YAML / Diff blocks */
 .kiln-code {
   margin: 0;
