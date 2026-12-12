@@ -131,6 +131,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 		newRolloutCommand(cfg.applyClientFactory),
 		newPkgCommand(),
 		newBootstrapCommand(cfg.runner, cfg.applyClientFactory),
+		newSecretCommand(cfg.applyClientFactory),
 		newVersionCommand(),
 	)
 	return rootCmd

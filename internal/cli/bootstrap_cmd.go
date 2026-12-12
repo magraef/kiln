@@ -25,9 +25,11 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 		sourceType   string
 		sourceRef    string
 		sourceSemver string
+		sourceSecret string
 		insecure     bool
 		rootPath     string
 		rootName     string
+		sopsSecret   string
 		wait         bool
 		timeout      time.Duration
 		dryRun       bool
@@ -71,9 +73,11 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 					sourceType,
 					sourceRef,
 					sourceSemver,
+					sourceSecret,
 					insecure,
 					rootName,
 					rootPath,
+					sopsSecret,
 				)
 				if err != nil {
 					return err
@@ -121,9 +125,11 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 	cmd.Flags().StringVar(&sourceType, "source-type", "", "Source type (oci or git); auto-detected from oci:// prefix when omitted")
 	cmd.Flags().StringVar(&sourceRef, "source-ref", "", "OCI tag/digest or Git branch for the initial PackageSource")
 	cmd.Flags().StringVar(&sourceSemver, "source-semver", "", "Optional OCI semver range constraint (e.g. ^1.0.0) for the initial PackageSource")
+	cmd.Flags().StringVar(&sourceSecret, "source-secret", "", "Optional Secret name (in --namespace) for Git/OCI PackageSource authentication")
 	cmd.Flags().BoolVar(&insecure, "insecure", false, "Allow plain HTTP for OCI PackageSource")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Optional package path inside --source-url for a root App-of-Apps PackageDeployment")
 	cmd.Flags().StringVar(&rootName, "root-name", "root", "Name of the initial root PackageDeployment when --root-path is set")
+	cmd.Flags().StringVar(&sopsSecret, "sops-secret", "", "Optional SOPS age decryption Secret name (in --namespace) wired onto the root PackageDeployment")
 	cmd.Flags().BoolVar(&wait, "wait", true, "Wait for CRDs and kilnd Deployment to report Ready")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum time to wait for bootstrap readiness")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Run server-side dry-run without persisting changes")
@@ -203,9 +209,9 @@ func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error
 }
 
 func buildBootstrapSeedNodes(
-	namespace, sourceName, sourceURL, sourceType, sourceRef, sourceSemver string,
+	namespace, sourceName, sourceURL, sourceType, sourceRef, sourceSemver, sourceSecret string,
 	insecure bool,
-	rootName, rootPath string,
+	rootName, rootPath, sopsSecret string,
 ) ([]*yaml.RNode, error) {
 	resolvedType := strings.ToLower(strings.TrimSpace(sourceType))
 	if resolvedType == "" {
@@ -235,16 +241,23 @@ func buildBootstrapSeedNodes(
 		case ref != "":
 			ociMap["ref"] = map[string]any{"tag": ref}
 		}
+		if sec := strings.TrimSpace(sourceSecret); sec != "" {
+			ociMap["secretRef"] = map[string]any{"name": sec}
+		}
 		srcSpec["oci"] = ociMap
 	case "git":
 		branch := strings.TrimSpace(sourceRef)
 		if branch == "" {
 			branch = "main"
 		}
-		srcSpec["git"] = map[string]any{
+		gitMap := map[string]any{
 			"url": sourceURL,
 			"ref": map[string]any{"branch": branch},
 		}
+		if sec := strings.TrimSpace(sourceSecret); sec != "" {
+			gitMap["secretRef"] = map[string]any{"name": sec}
+		}
+		srcSpec["git"] = gitMap
 	default:
 		return nil, fmt.Errorf("unsupported --source-type %q (expected oci or git)", sourceType)
 	}
@@ -268,6 +281,24 @@ func buildBootstrapSeedNodes(
 	out := []*yaml.RNode{srcNode}
 
 	if strings.TrimSpace(rootPath) != "" {
+		depSpec := map[string]any{
+			"sourceRef": map[string]any{
+				"name":      sourceName,
+				"namespace": namespace,
+			},
+			"path":     rootPath,
+			"interval": "10m",
+			"prune":    true,
+			"wait":     true,
+		}
+		if sec := strings.TrimSpace(sopsSecret); sec != "" {
+			depSpec["decryption"] = map[string]any{
+				"provider": "sops",
+				"secretRef": map[string]any{
+					"name": sec,
+				},
+			}
+		}
 		depObj := map[string]any{
 			"apiVersion": kilnv1alpha1.APIVersion,
 			"kind":       "PackageDeployment",
@@ -278,16 +309,7 @@ func buildBootstrapSeedNodes(
 					kilnv1alpha1.AnnotationApplyWave: "6",
 				},
 			},
-			"spec": map[string]any{
-				"sourceRef": map[string]any{
-					"name":      sourceName,
-					"namespace": namespace,
-				},
-				"path":     rootPath,
-				"interval": "10m",
-				"prune":    true,
-				"wait":     true,
-			},
+			"spec": depSpec,
 		}
 		depNode, err := pkgmodel.MapToNode(depObj)
 		if err != nil {

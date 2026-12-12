@@ -558,25 +558,32 @@ kiln bootstrap \
 Optionally seed an initial root `PackageSource` and App-of-Apps `PackageDeployment` at bootstrap time:
 
 ```bash
-# OCI source tracking semver ^1.0.0
+# OCI source tracking semver ^1.0.0 with registry auth & SOPS decryption
+kiln secret create oci ghcr-creds --server ghcr.io --username "$GITHUB_ACTOR" --password-env GITHUB_TOKEN
+kiln secret create sops-age sops-age --generate
 kiln bootstrap \
   --namespace kiln-system \
   --image ghcr.io/my-org/kilnd:v0.1.0 \
   --source-url oci://ghcr.io/my-org/platform-root \
   --source-semver '^1.0.0' \
-  --root-path .
+  --source-secret ghcr-creds \
+  --root-path . \
+  --sops-secret sops-age
 
-# Or a Git monorepo source
+# Or a private Git monorepo source over SSH
+kiln secret create git-ssh git-ssh-secret --private-key-file ~/.ssh/id_ed25519 --ssh-host github.com
 kiln bootstrap \
   --namespace kiln-system \
   --image ghcr.io/my-org/kilnd:v0.1.0 \
-  --source-url https://github.com/my-org/cluster-config.git \
+  --source-url ssh://git@github.com/my-org/cluster-config.git \
   --source-ref main \
-  --root-path ./clusters/prod
+  --source-secret git-ssh-secret \
+  --root-path ./clusters/prod \
+  --sops-secret sops-age
 ```
 
 > [!TIP]
-> Pass `--dry-run` to preview bootstrap resources without modifying the cluster, or `--package-dir ./deploy/kilnd` if you customized the embedded manifests in [`deploy/kilnd/`](../deploy/kilnd/).
+> Pass `--dry-run` to preview bootstrap resources without modifying the cluster, or `--package-dir ./deploy/kilnd` if you customized the embedded manifests in [`deploy/kilnd/`](../deploy/kilnd/). Secrets created with `kiln secret create` are applied outside `kiln-bootstrap`'s prune inventory, so re-running `kiln bootstrap` will never prune them.
 
 ### 8.3 Configure `PackageSource` (OCI & Git)
 
@@ -585,10 +592,13 @@ kiln bootstrap \
 Supports `ref.semver`, `ref.tag`, or `ref.digest`. For private registries, point `secretRef` to either a standard `kubernetes.io/dockerconfigjson` Secret or an Opaque Secret containing `username`/`password` or `token`:
 
 ```bash
-kubectl -n kiln-system create secret docker-registry ghcr-creds \
-  --docker-server=ghcr.io \
-  --docker-username="$GITHUB_ACTOR" \
-  --docker-password="$GITHUB_TOKEN"
+kiln secret create oci ghcr-creds \
+  --namespace kiln-system \
+  --server ghcr.io \
+  --username "$GITHUB_ACTOR" \
+  --password-env GITHUB_TOKEN
+# Or from an existing Docker config.json:
+# kiln secret create oci ghcr-creds --from-docker-config ~/.docker/config.json
 ```
 
 ```yaml
@@ -616,9 +626,17 @@ Supports `ref.branch`, `ref.tag`, or `ref.commit`, plus `sparsePath` to extract 
 - **SSH auth Secret keys:** `identity` (or `sshPrivateKey`), optional `identityPassword` (or `passphrase`), optional `sshUser` (defaults to `git`), and recommended `known_hosts`
 
 ```bash
-# Example HTTPS token Secret
-kubectl -n kiln-system create secret generic git-creds \
-  --from-literal=token="$GIT_PAT"
+# Example HTTPS token Secret (reads from env or --token-file so tokens never enter shell history)
+kiln secret create git-token git-creds \
+  --namespace kiln-system \
+  --username x-access-token \
+  --token-env GIT_PAT
+
+# Example SSH auth Secret (auto-scans host keys with --ssh-host, or pass --known-hosts-file)
+kiln secret create git-ssh git-ssh-secret \
+  --namespace kiln-system \
+  --private-key-file ~/.ssh/id_ed25519 \
+  --ssh-host github.com
 ```
 
 ```yaml
@@ -643,8 +661,15 @@ spec:
 If your package contains SOPS-encrypted secrets, create an `age` key Secret in the same namespace as the `PackageDeployment` (any key ending in `.agekey`, named `keys.txt`, or containing `AGE-SECRET-KEY-` is loaded):
 
 ```bash
-kubectl -n kiln-system create secret generic sops-age \
-  --from-file=age.agekey="$HOME/.config/sops/age/keys.txt"
+# Import an existing age private key
+kiln secret create sops-age sops-age \
+  --namespace kiln-system \
+  --key-file "$HOME/.config/sops/age/keys.txt"
+
+# Or generate a fresh X25519 age keypair (prints the age1... public key for .sops.yaml)
+kiln secret create sops-age sops-age \
+  --namespace kiln-system \
+  --generate
 ```
 
 Now create a `PackageDeployment` that references your `PackageSource`. Notice how `configOverrides` lets you customize `ApplyFeature` toggles and `ConfigMap` parameter files (such as `config/params.yaml`) per cluster **without duplicating or forking the package** (optional `apiVersion` and `namespace` fields disambiguate targets if needed), and `dependsOn` enforces App-of-Apps rollout ordering:
@@ -784,8 +809,12 @@ kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run]
 kiln pkg push <pkg-dir> oci://<registry>/<repo>:<tag> [--revision <sha>] [--insecure]
 kiln pkg pull oci://<registry>/<repo>[:<tag>] [--semver '<range>'] -o <out-dir>
 
-# GitOps controller bootstrap & rollbacks
-kiln bootstrap [--namespace kiln-system] [--image <img:tag>] [--source-url <url>] [--source-semver '<range>' | --source-ref <ref>] [--root-path <path>]
+# GitOps controller bootstrap, secrets & rollbacks
+kiln secret create git-ssh <name> [-n kiln-system] --private-key-file <path> (--known-hosts-file <path> | --ssh-host <host>) [--passphrase-file <path> | --passphrase-env <VAR>] [--export] [--dry-run]
+kiln secret create git-token <name> [-n kiln-system] [--username <user>] (--token-file <path> | --token-env <VAR>) [--export] [--dry-run]
+kiln secret create oci <name> [-n kiln-system] (--from-docker-config <path> | --server <host> --username <user> (--password-file <path> | --password-env <VAR>)) [--export] [--dry-run]
+kiln secret create sops-age <name> [-n kiln-system] (--generate | --key-file <path> | --key-env <VAR>) [--key-name age.agekey] [--export] [--dry-run]
+kiln bootstrap [--namespace kiln-system] [--image <img:tag>] [--source-url <url>] [--source-semver '<range>' | --source-ref <ref>] [--source-secret <name>] [--root-path <path>] [--sops-secret <name>]
 kiln rollout history <deployment> [-n <ns>] [-o table|json]
 kiln rollout undo <deployment> [-n <ns>] [--to <index|sha>] [--wait] [--timeout 5m]
 kiln rollout resume <deployment> [-n <ns>] [--wait] [--timeout 5m]
