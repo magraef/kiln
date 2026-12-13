@@ -55,7 +55,7 @@ This builds the CLI, controller, and standalone KRM function binaries into `./bi
 
 - `./bin/kiln` — CLI (includes `kiln import helm`, `kustomize`, and `yaml`)
 - `./bin/kilnd` — lightweight GitOps controller (strictly excludes Helm/Kustomize SDKs)
-- `./bin/kiln-fn-{apply-feature,pod-checksum,validate-features}` — standalone KRM function binaries (and `FROM scratch` OCI images via `Dockerfile.fn`) for `kpt fn render` parity
+- `./bin/kiln-fn-{apply-feature,pod-checksum,validate-features}` — standalone KRM function binaries (and `FROM scratch` OCI images via `build/Dockerfile.fn`) for `kpt fn render` parity
 
 Add `./bin` to your `PATH` (or copy the binaries to `/usr/local/bin`):
 
@@ -624,10 +624,10 @@ kiln pkg pull oci://ghcr.io/my-org/kiln-demo --semver '^1.0.0' -o ./out/demo
 
 ### 8.1 Build the Distroless Controller Image
 
-Build and push (or load into `kind`/`k3d`) the static distroless image from the included [`Dockerfile`](../Dockerfile):
+Build and push (or load into `kind`/`k3d`) the static distroless image from the included [`build/Dockerfile`](../build/Dockerfile):
 
 ```bash
-docker build -t ghcr.io/my-org/kilnd:v0.1.0 .
+docker build -f build/Dockerfile -t ghcr.io/my-org/kilnd:v0.1.0 .
 docker push ghcr.io/my-org/kilnd:v0.1.0
 ```
 

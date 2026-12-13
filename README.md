@@ -510,6 +510,10 @@ api/
 ├── v1alpha1/                  # PackageSource, PackageDeployment, FunctionSource & ImportLock Go types
 └── fn/v1alpha1/               # ApplyFeature & FeatureDefinition KRM functionConfig schemas
 
+build/
+├── Dockerfile                 # Multi-stage distroless container image for `kilnd`
+└── Dockerfile.fn              # Multi-target `FROM scratch` container images for `kiln-fn/*`
+
 deploy/
 └── kilnd/                     # Embedded feature-driven Kpt package for `kilnd` (ui, wasm, leader-election, single-namespace)
 
