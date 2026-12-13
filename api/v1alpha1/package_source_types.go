@@ -7,9 +7,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// LocalObjectReference references an object (such as a Secret) in the same namespace.
+// LocalObjectReference references an object (such as a Secret) in the same namespace
+// or, when Namespace is set, in the controller's global secret namespace (e.g. kiln-system).
 type LocalObjectReference struct {
-	Name string `json:"name"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // GitRef selects a Git branch, tag, or commit SHA.

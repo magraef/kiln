@@ -65,6 +65,9 @@ spec:
                   properties:
                     name:
                       type: string
+                    namespace:
+                      type: string
+                      description: Optional namespace (only own namespace or global controller namespace such as kiln-system is allowed).
                 suspend:
                   type: boolean
                   default: false

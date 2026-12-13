@@ -36,6 +36,7 @@ type PackageSourceReconciler struct {
 	Recorder                record.EventRecorder
 	Logger                  *slog.Logger
 	MaxConcurrentReconciles int
+	GlobalSecretNamespace   string
 }
 
 // Reconcile synchronizes a PackageSource with its remote OCI or Git upstream.
@@ -295,7 +296,7 @@ func (r *PackageSourceReconciler) loadCredentials(
 	if reader == nil {
 		reader = r.Client
 	}
-	return loadSourceCredentials(ctx, reader, namespace, ref, targetRegistry)
+	return loadSourceCredentials(ctx, reader, namespace, ref, targetRegistry, r.GlobalSecretNamespace)
 }
 
 func loadSourceCredentials(
@@ -304,14 +305,20 @@ func loadSourceCredentials(
 	namespace string,
 	ref *kilnv1alpha1.LocalObjectReference,
 	targetRegistry string,
+	globalSecretNS string,
 ) (sourceCredentials, func(), error) {
 	if ref == nil || strings.TrimSpace(ref.Name) == "" {
 		return sourceCredentials{}, func() {}, nil
 	}
 
+	secretNS, err := ResolveSecretNamespace(namespace, ref.Namespace, globalSecretNS)
+	if err != nil {
+		return sourceCredentials{}, func() {}, err
+	}
+
 	var sec corev1.Secret
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &sec); err != nil {
-		return sourceCredentials{}, func() {}, fmt.Errorf("reading source credentials secret %s/%s: %w", namespace, ref.Name, err)
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: secretNS, Name: ref.Name}, &sec); err != nil {
+		return sourceCredentials{}, func() {}, fmt.Errorf("reading source credentials secret %s/%s: %w", secretNS, ref.Name, err)
 	}
 
 	creds := sourceCredentials{

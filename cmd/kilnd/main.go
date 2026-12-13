@@ -36,24 +36,26 @@ import (
 
 func main() {
 	var (
-		metricsAddr           string
-		probeAddr             string
-		uiAddr                string
-		uiReadOnly            bool
-		uiDevStaticDir        string
-		concurrency           int
-		watchNamespace        string
-		cacheDir              string
-		cacheMaxBytes         int64
-		leaderElect           bool
-		leaderElectionID      string
-		showVersion           bool
-		wasmEnable            bool
-		wasmFunctionNamespace string
-		wasmTimeout           time.Duration
-		wasmMaxMemoryMB       uint
-		wasmMaxCachedModules  int
-		wasmSecretPolicy      string
+		metricsAddr                  string
+		probeAddr                    string
+		uiAddr                       string
+		uiReadOnly                   bool
+		uiDevStaticDir               string
+		concurrency                  int
+		watchNamespace               string
+		globalSecretNamespace        string
+		cacheDir                     string
+		cacheMaxBytes                int64
+		leaderElect                  bool
+		leaderElectionID             string
+		showVersion                  bool
+		wasmEnable                   bool
+		wasmFunctionNamespace        string
+		wasmAllowUserFunctionSources bool
+		wasmTimeout                  time.Duration
+		wasmMaxMemoryMB              uint
+		wasmMaxCachedModules         int
+		wasmSecretPolicy             string
 	)
 
 	defWasm := wasm.DefaultControllerPolicy()
@@ -64,13 +66,15 @@ func main() {
 	flag.StringVar(&uiDevStaticDir, "ui-dev-static-dir", "", "Optional directory to serve UI static assets from disk during development")
 	flag.IntVar(&concurrency, "concurrency", 2, "Maximum concurrent reconciles per controller")
 	flag.StringVar(&watchNamespace, "namespace", "", "Optional single namespace to watch for single-namespace tenancy mode")
+	flag.StringVar(&globalSecretNamespace, "global-secret-namespace", "", "Global namespace whose Secrets can be referenced across namespaces (defaults to POD_NAMESPACE or kiln-system)")
 	flag.StringVar(&cacheDir, "cache-dir", filepath.Join(os.TempDir(), "kiln-cache"), "Directory for bounded digest-keyed artifact cache and ephemeral git worktrees")
 	flag.Int64Var(&cacheMaxBytes, "cache-max-bytes", source.DefaultCacheMaxBytes, "Maximum bytes retained in the local artifact store")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for controller manager")
 	flag.StringVar(&leaderElectionID, "leader-election-id", "kilnd.kiln.dev", "Leader election lease name")
 	flag.BoolVar(&showVersion, "version", false, "Print kilnd version and exit")
 	flag.BoolVar(&wasmEnable, "wasm-enable", defWasm.Enabled, "Enable sandboxed wazero execution of custom WASI KRM functions")
-	flag.StringVar(&wasmFunctionNamespace, "wasm-function-namespace", "", "Namespace searched for admin-managed FunctionSource CRs (defaults to --namespace, POD_NAMESPACE, or kiln-system)")
+	flag.StringVar(&wasmFunctionNamespace, "wasm-function-namespace", "", "Namespace searched for global FunctionSource CRs (defaults to --global-secret-namespace, POD_NAMESPACE, or kiln-system)")
+	flag.BoolVar(&wasmAllowUserFunctionSources, "wasm-allow-user-function-sources", false, "Allow PackageDeployments to use FunctionSource CRs defined in their own namespace (in addition to global FunctionSources)")
 	flag.DurationVar(&wasmTimeout, "wasm-timeout", defWasm.Timeout, "Maximum execution duration per WASM KRM function invocation")
 	flag.UintVar(&wasmMaxMemoryMB, "wasm-max-memory-mb", uint((defWasm.MaxMemoryPages*64)/1024), "Maximum linear memory in MiB per WASM KRM function instance")
 	flag.IntVar(&wasmMaxCachedModules, "wasm-max-cached-modules", defWasm.MaxCachedModules, "Maximum compiled WASM modules kept in L1 LRU memory cache")
@@ -145,6 +149,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	globalNS := strings.TrimSpace(globalSecretNamespace)
+	if globalNS == "" {
+		globalNS = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	}
+	if globalNS == "" {
+		globalNS = controller.DefaultGlobalSecretNamespace
+	}
+
 	srcReconciler := &controller.PackageSourceReconciler{
 		Client:                  mgr.GetClient(),
 		APIReader:               mgr.GetAPIReader(),
@@ -153,6 +165,7 @@ func main() {
 		Recorder:                mgr.GetEventRecorderFor("kilnd-source-controller"),
 		Logger:                  logger,
 		MaxConcurrentReconciles: concurrency,
+		GlobalSecretNamespace:   globalNS,
 	}
 	if err := srcReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("failed to setup PackageSource controller", "error", err)
@@ -168,13 +181,7 @@ func main() {
 		}
 		fnNS := strings.TrimSpace(wasmFunctionNamespace)
 		if fnNS == "" {
-			fnNS = strings.TrimSpace(watchNamespace)
-		}
-		if fnNS == "" {
-			fnNS = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
-		}
-		if fnNS == "" {
-			fnNS = "kiln-system"
+			fnNS = globalNS
 		}
 		wasmPolicy := wasm.DefaultControllerPolicy()
 		wasmPolicy.Enabled = true
@@ -191,10 +198,14 @@ func main() {
 
 		wasm.RegisterMetrics(ctrlmetrics.Registry)
 		wasmRes, err := wasm.NewResolver(context.Background(), wasm.ResolverOptions{
-			Policy:           wasmPolicy,
-			CacheDir:         cacheDir,
-			Logger:           logger,
-			SourceAuthorizer: controller.NewFunctionSourceAuthorizer(mgr.GetAPIReader(), fnNS, wasmPolicy),
+			Policy:   wasmPolicy,
+			CacheDir: cacheDir,
+			Logger:   logger,
+			SourceAuthorizer: controller.NewFunctionSourceAuthorizer(mgr.GetAPIReader(), controller.FunctionSourceAuthorizerOptions{
+				GlobalNamespace:     fnNS,
+				AllowUserNamespaces: wasmAllowUserFunctionSources,
+				DefaultPolicy:       wasmPolicy,
+			}),
 		})
 		if err != nil {
 			logger.Error("failed to initialize wazero WASM resolver", "error", err)
@@ -204,7 +215,7 @@ func main() {
 			_ = wasmRes.Close(context.Background())
 		}()
 		runnerOpts = append(runnerOpts, pipeline.WithResolver(registry.NewChainResolver(registry.Default(), wasmRes)))
-		logger.Info("enabled sandboxed wazero WASM KRM functions", "function_source_namespace", fnNS, "secret_policy", secPolicy)
+		logger.Info("enabled sandboxed wazero WASM KRM functions", "function_source_namespace", fnNS, "allow_user_function_sources", wasmAllowUserFunctionSources, "secret_policy", secPolicy)
 	}
 
 	runner := pipeline.New(runnerOpts...)
@@ -218,6 +229,7 @@ func main() {
 		Recorder:                mgr.GetEventRecorderFor("kilnd-deployment-controller"),
 		Logger:                  logger,
 		MaxConcurrentReconciles: concurrency,
+		GlobalSecretNamespace:   globalNS,
 	}
 	if err := depReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("failed to setup PackageDeployment controller", "error", err)

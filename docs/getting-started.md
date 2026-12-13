@@ -690,7 +690,11 @@ spec:
     sparsePath: packages
     secretRef:
       name: git-creds
+      # namespace: kiln-system   # Optional: reference a global Secret in kiln-system from another namespace
 ```
+
+> [!NOTE]
+> **Global shared Secrets (`kiln-system`):** `PackageSource` (Git/OCI), `PackageDeployment` (`decryption.secretRef`), and `FunctionSource` all support an optional `secretRef.namespace`. A resource in any user namespace may reference Secrets in its **own** namespace or in the controller's global namespace (`kiln-system`, configurable via `--global-secret-namespace`), and is strictly denied from referencing Secrets in any other user namespace.
 
 ### 8.4 Configure `PackageDeployment`
 

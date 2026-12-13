@@ -54,6 +54,7 @@ type PackageDeploymentReconciler struct {
 	Recorder                record.EventRecorder
 	Logger                  *slog.Logger
 	MaxConcurrentReconciles int
+	GlobalSecretNamespace   string
 	Now                     func() time.Time
 }
 
@@ -208,7 +209,8 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if runner == nil {
 		runner = pipeline.New()
 	}
-	runRes, err := runner.Run(ctx, pkg, pipeline.RunOptions{
+	runCtx := WithDeploymentNamespace(ctx, pd.Namespace)
+	runRes, err := runner.Run(runCtx, pkg, pipeline.RunOptions{
 		Overrides: overrides,
 		Decrypter: decrypter,
 	})
@@ -359,6 +361,11 @@ func (r *PackageDeploymentReconciler) loadDecrypter(
 		return nil, func() {}, fmt.Errorf("decryption.secretRef.name is required for sops provider")
 	}
 
+	secretNS, err := ResolveSecretNamespace(pd.Namespace, pd.Spec.Decryption.SecretRef.Namespace, r.GlobalSecretNamespace)
+	if err != nil {
+		return nil, func() {}, err
+	}
+
 	// Strictly cacheless read via APIReader so Secret contents never sit in controller-runtime cache.
 	reader := r.APIReader
 	if reader == nil {
@@ -366,10 +373,10 @@ func (r *PackageDeploymentReconciler) loadDecrypter(
 	}
 	var sec corev1.Secret
 	if err := reader.Get(ctx, types.NamespacedName{
-		Namespace: pd.Namespace,
+		Namespace: secretNS,
 		Name:      pd.Spec.Decryption.SecretRef.Name,
 	}, &sec); err != nil {
-		return nil, func() {}, fmt.Errorf("reading decryption secret %s/%s: %w", pd.Namespace, pd.Spec.Decryption.SecretRef.Name, err)
+		return nil, func() {}, fmt.Errorf("reading decryption secret %s/%s: %w", secretNS, pd.Spec.Decryption.SecretRef.Name, err)
 	}
 
 	var keyBuf []byte
@@ -691,7 +698,7 @@ func (r *PackageDeploymentReconciler) fetchPinnedArtifact(
 	switch {
 	case src.Spec.Git != nil:
 		spec := src.Spec.Git
-		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, "")
+		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, "", r.GlobalSecretNamespace)
 		if err != nil {
 			return nil, err
 		}
@@ -739,7 +746,7 @@ func (r *PackageDeploymentReconciler) fetchPinnedArtifact(
 		if parsedRef, err := oci.ParseReference(spec.URL); err == nil {
 			targetRegistry = parsedRef.Registry
 		}
-		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, targetRegistry)
+		creds, cleanup, err := loadSourceCredentials(ctx, reader, src.Namespace, spec.SecretRef, targetRegistry, r.GlobalSecretNamespace)
 		if err != nil {
 			return nil, err
 		}

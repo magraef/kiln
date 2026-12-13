@@ -311,7 +311,8 @@ args:
 | Flag | Default | Description |
 |---|---|---|
 | `--wasm-enable` | `false` | Master kill-switch opting into sandboxed WASM execution |
-| `--wasm-function-namespace` | `--namespace`, `POD_NAMESPACE`, or `kiln-system` | Admin-controlled namespace searched for `FunctionSource` CRs |
+| `--wasm-function-namespace` | `--global-secret-namespace`, `POD_NAMESPACE`, or `kiln-system` | Admin-controlled namespace searched for global `FunctionSource` CRs |
+| `--wasm-allow-user-function-sources` | `false` | Opt in to allowing `PackageDeployment`s to also match `FunctionSource` CRs in their own namespace |
 | `--wasm-timeout` | `5s` | Hard CPU/wall-clock deadline per invocation |
 | `--wasm-max-memory-mb` | `64` | Hard WASM linear memory cap per instance |
 | `--wasm-max-cached-modules` | `32` | Bounded L1 LRU cache of compiled modules |
@@ -347,6 +348,11 @@ spec:
 ```
 
 `FunctionSource` supports both `kubernetes.io/dockerconfigjson` Secrets and Opaque Secrets with `username`/`password` or `token` keys. Raw Secret bytes are zeroed immediately after constructing the OCI client, and pulled `.wasm` blobs are cached by immutable digest so warm reconciles do not re-read the Secret.
+
+**Multi-namespace isolation:**
+- When `--wasm-allow-user-function-sources=false` *(default)*, only `FunctionSource` objects in `kiln-system` are evaluated.
+- When `--wasm-allow-user-function-sources=true`, a `PackageDeployment` in namespace `team-a` checks `FunctionSource` objects in `team-a` first, then falls back to `kiln-system` (it can never match `FunctionSource`s in `team-b`).
+- A `FunctionSource` in `team-a` may reference a `secretRef` in `team-a` or a shared global Secret in `kiln-system` (`secretRef.namespace: kiln-system`), and is strictly denied from referencing Secrets in any other user namespace.
 
 ---
 
