@@ -47,8 +47,8 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 				Resolver:  wasmResolver,
 			})
 			if runErr != nil {
-				var valErr *pipeline.ValidationError
-				if !errors.As(runErr, &valErr) {
+				valErr, ok := errors.AsType[*pipeline.ValidationError](runErr)
+				if !ok {
 					return runErr
 				}
 				if writeErr := writeValidationResults(cmd.OutOrStdout(), valErr.Results, outputFormat); writeErr != nil {

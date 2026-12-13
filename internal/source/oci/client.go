@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/opencontainers/go-digest"
@@ -61,10 +62,16 @@ type Client struct {
 	opts ClientOptions
 }
 
+// DefaultHTTPTimeout caps OCI registry HTTP operations when no custom HTTPClient is provided.
+const DefaultHTTPTimeout = 60 * time.Second
+
 // NewClient constructs an OCI package registry Client.
 func NewClient(opts ClientOptions) *Client {
 	if opts.MaxArchiveBytes <= 0 {
 		opts.MaxArchiveBytes = DefaultMaxArchiveBytes
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: DefaultHTTPTimeout}
 	}
 	return &Client{opts: opts}
 }

@@ -37,23 +37,23 @@ var clusterScopedKinds = map[string]bool{
 	"VolumeAttachment":               true,
 }
 
-// NewSetNamespace returns an in-process set-namespace ResourceListProcessor.
-func NewSetNamespace() framework.ResourceListProcessor {
+// NewSetNamespace returns an in-process set-namespace ResourceListProcessorFunc.
+func NewSetNamespace() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processSetNamespace)
 }
 
-// NewSetLabels returns an in-process set-labels ResourceListProcessor.
-func NewSetLabels() framework.ResourceListProcessor {
+// NewSetLabels returns an in-process set-labels ResourceListProcessorFunc.
+func NewSetLabels() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processSetLabels)
 }
 
-// NewSetAnnotations returns an in-process set-annotations ResourceListProcessor.
-func NewSetAnnotations() framework.ResourceListProcessor {
+// NewSetAnnotations returns an in-process set-annotations ResourceListProcessorFunc.
+func NewSetAnnotations() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processSetAnnotations)
 }
 
-// NewSearchReplace returns an in-process search-replace ResourceListProcessor.
-func NewSearchReplace() framework.ResourceListProcessor {
+// NewSearchReplace returns an in-process search-replace ResourceListProcessorFunc.
+func NewSearchReplace() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processSearchReplace)
 }
 
@@ -84,16 +84,24 @@ func processSetNamespace(rl *framework.ResourceList) error {
 		}
 
 		if kind == "RoleBinding" || kind == "ClusterRoleBinding" {
-			updateSubjectNamespaces(item, targetNS)
+			if err := updateSubjectNamespaces(item, targetNS); err != nil {
+				return err
+			}
 		}
 		if kind == "ValidatingWebhookConfiguration" || kind == "MutatingWebhookConfiguration" {
-			updateWebhookServiceNamespaces(item, targetNS)
+			if err := updateWebhookServiceNamespaces(item, targetNS); err != nil {
+				return err
+			}
 		}
 		if kind == "CustomResourceDefinition" {
-			updateCRDConversionNamespace(item, targetNS)
+			if err := updateCRDConversionNamespace(item, targetNS); err != nil {
+				return err
+			}
 		}
 		if kind == "APIService" {
-			updateAPIServiceNamespace(item, targetNS)
+			if err := updateAPIServiceNamespace(item, targetNS); err != nil {
+				return err
+			}
 		}
 
 		if clusterScopedKinds[kind] {
@@ -120,30 +128,33 @@ func extractTargetNamespace(cfg *yaml.RNode) string {
 	return ""
 }
 
-func updateSubjectNamespaces(item *yaml.RNode, targetNS string) {
+func updateSubjectNamespaces(item *yaml.RNode, targetNS string) error {
 	subjectsNode, err := item.Pipe(yaml.Lookup("subjects"))
 	if err != nil || subjectsNode == nil {
-		return
+		return nil
 	}
 	elems, err := subjectsNode.Elements()
 	if err != nil {
-		return
+		return nil
 	}
 	for _, elem := range elems {
 		if elem.Field("namespace") != nil {
-			_ = elem.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS)))
+			if err := elem.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS))); err != nil {
+				return fmt.Errorf("set-namespace: updating rbac subject namespace: %w", err)
+			}
 		}
 	}
+	return nil
 }
 
-func updateWebhookServiceNamespaces(item *yaml.RNode, targetNS string) {
+func updateWebhookServiceNamespaces(item *yaml.RNode, targetNS string) error {
 	webhooksNode, err := item.Pipe(yaml.Lookup("webhooks"))
 	if err != nil || webhooksNode == nil {
-		return
+		return nil
 	}
 	elems, err := webhooksNode.Elements()
 	if err != nil {
-		return
+		return nil
 	}
 	for _, elem := range elems {
 		svcNode, err := elem.Pipe(yaml.Lookup("clientConfig", "service"))
@@ -151,29 +162,38 @@ func updateWebhookServiceNamespaces(item *yaml.RNode, targetNS string) {
 			continue
 		}
 		if svcNode.Field("namespace") != nil {
-			_ = svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS)))
+			if err := svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS))); err != nil {
+				return fmt.Errorf("set-namespace: updating webhook service namespace: %w", err)
+			}
 		}
 	}
+	return nil
 }
 
-func updateCRDConversionNamespace(item *yaml.RNode, targetNS string) {
+func updateCRDConversionNamespace(item *yaml.RNode, targetNS string) error {
 	svcNode, err := item.Pipe(yaml.Lookup("spec", "conversion", "webhook", "clientConfig", "service"))
 	if err != nil || svcNode == nil {
-		return
+		return nil
 	}
 	if svcNode.Field("namespace") != nil {
-		_ = svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS)))
+		if err := svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS))); err != nil {
+			return fmt.Errorf("set-namespace: updating crd conversion webhook namespace: %w", err)
+		}
 	}
+	return nil
 }
 
-func updateAPIServiceNamespace(item *yaml.RNode, targetNS string) {
+func updateAPIServiceNamespace(item *yaml.RNode, targetNS string) error {
 	svcNode, err := item.Pipe(yaml.Lookup("spec", "service"))
 	if err != nil || svcNode == nil {
-		return
+		return nil
 	}
 	if svcNode.Field("namespace") != nil {
-		_ = svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS)))
+		if err := svcNode.PipeE(yaml.SetField("namespace", yaml.NewStringRNode(targetNS))); err != nil {
+			return fmt.Errorf("set-namespace: updating apiservice namespace: %w", err)
+		}
 	}
+	return nil
 }
 
 func processSetLabels(rl *framework.ResourceList) error {

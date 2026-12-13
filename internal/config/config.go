@@ -19,10 +19,10 @@ const EnvConfigPath = "KILN_CONFIG"
 
 // Config represents the optional local Kiln CLI configuration (~/.kiln/config.yaml).
 type Config struct {
-	SOPS SOPSConfig `json:"sops,omitempty"`
-	Git  GitConfig  `json:"git,omitempty"`
-	OCI  OCIConfig  `json:"oci,omitempty"`
-	WASM WASMConfig `json:"wasm,omitempty"`
+	SOPS SOPSConfig `json:"sops,omitzero"`
+	Git  GitConfig  `json:"git,omitzero"`
+	OCI  OCIConfig  `json:"oci,omitzero"`
+	WASM WASMConfig `json:"wasm,omitzero"`
 }
 
 // OCIConfig configures local OCI registry credential lookup for CLI commands.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,7 +203,7 @@ func summarizePod(pod *corev1.Pod) components.PodSummary {
 	// container, then remaining regular containers, then init containers.
 	containers := make([]string, 0, len(pod.Spec.Containers)+len(pod.Spec.InitContainers))
 	appendUnique := func(name string) {
-		if name == "" || containsString(containers, name) {
+		if name == "" || slices.Contains(containers, name) {
 			return
 		}
 		containers = append(containers, name)
@@ -257,13 +258,19 @@ func (s *Server) fetchResourceLogs(
 
 	pods, err := s.discoverPodsForObject(ctx, live)
 	if err != nil {
+		s.logger.ErrorContext(ctx, "ui failed discovering pods for object",
+			"kind", live.GetKind(),
+			"namespace", live.GetNamespace(),
+			"name", live.GetName(),
+			"error", err,
+		)
 		return components.ResourceLogsData{
 			LogsURL:    logsURL,
 			Pods:       []components.PodSummary{},
 			Containers: []string{},
 			TailLines:  params.tailLines,
 			IsPrevious: params.isPrevious,
-			Error:      fmt.Sprintf("discovering pods: %v", err),
+			Error:      "failed to discover pods for resource; check controller logs",
 		}
 	}
 
@@ -316,7 +323,7 @@ func (s *Server) buildResourceLogsData(
 	selectedContainer := params.container
 	if selectedContainer == "" && len(selectedPod.Containers) > 0 {
 		selectedContainer = selectedPod.Containers[0]
-	} else if selectedContainer != "" && len(selectedPod.Containers) > 0 && !containsString(selectedPod.Containers, selectedContainer) {
+	} else if selectedContainer != "" && len(selectedPod.Containers) > 0 && !slices.Contains(selectedPod.Containers, selectedContainer) {
 		selectedContainer = selectedPod.Containers[0]
 	}
 	out.SelectedContainer = selectedContainer
@@ -328,7 +335,13 @@ func (s *Server) buildResourceLogsData(
 
 	text, err := s.readPodLogs(ctx, ns, selectedPod.Name, selectedContainer, params.tailLines, params.isPrevious)
 	if err != nil {
-		out.Error = err.Error()
+		s.logger.ErrorContext(ctx, "ui failed reading pod logs",
+			"namespace", ns,
+			"pod", selectedPod.Name,
+			"container", selectedContainer,
+			"error", err,
+		)
+		out.Error = "failed to fetch pod logs; check controller logs"
 		return out
 	}
 	out.Logs = text
@@ -401,15 +414,11 @@ func (s *Server) fetchResourceAndPodEvents(
 
 	// For workloads, also surface ReplicaSet / Pod events so CrashLoopBackOff,
 	// FailedScheduling, and ImagePullBackOff show up right inside the drawer.
-	limit := len(pods)
-	if limit > maxEventPodLookups {
-		limit = maxEventPodLookups
-	}
-	for i := 0; i < limit; i++ {
-		if pods[i].Name == live.GetName() && live.GetKind() == "Pod" {
+	for _, pod := range pods[:min(len(pods), maxEventPodLookups)] {
+		if pod.Name == live.GetName() && live.GetKind() == "Pod" {
 			continue
 		}
-		appendEvents(s.listEventsForObject(ctx, ns, "Pod", pods[i].Name))
+		appendEvents(s.listEventsForObject(ctx, ns, "Pod", pod.Name))
 	}
 
 	now := s.now()
@@ -498,13 +507,4 @@ func filterEventsForObject(items []corev1.Event, kind, name string) []corev1.Eve
 		}
 	}
 	return matched
-}
-
-func containsString(items []string, target string) bool {
-	for _, item := range items {
-		if item == target {
-			return true
-		}
-	}
-	return false
 }

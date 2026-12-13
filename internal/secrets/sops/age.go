@@ -155,7 +155,7 @@ func (d *AgeDecrypter) unwrapDataKey(sopsBlock map[string]any) ([]byte, error) {
 		return nil, fmt.Errorf("%w: missing sops.age entries", ErrDecryptDataKey)
 	}
 
-	var lastErr error
+	var errs []error
 	for _, rawEntry := range ageEntries {
 		entry, okMap := rawEntry.(map[string]any)
 		if !okMap {
@@ -173,19 +173,19 @@ func (d *AgeDecrypter) unwrapDataKey(sopsBlock map[string]any) ([]byte, error) {
 
 		decReader, err := age.Decrypt(reader, d.identities...)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		key, err := io.ReadAll(decReader)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		return key, nil
 	}
 
-	if lastErr != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDecryptDataKey, lastErr)
+	if len(errs) > 0 {
+		return nil, fmt.Errorf("%w: %w", ErrDecryptDataKey, errors.Join(errs...))
 	}
 	return nil, ErrDecryptDataKey
 }

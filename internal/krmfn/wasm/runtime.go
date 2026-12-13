@@ -1,12 +1,13 @@
 package wasm
 
 import (
-	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
@@ -20,17 +21,20 @@ type Runtime struct {
 	compCache wazero.CompilationCache
 
 	mu       sync.Mutex
-	closed   bool
-	entries  map[string]*list.Element
-	lru      *list.List
+	isClosed bool
+	entries  map[string]*cachedModule
+	lruHead  *cachedModule
+	lruTail  *cachedModule
 	inflight map[string]*compileCall
 }
 
 type cachedModule struct {
-	digest  string
-	mod     wazero.CompiledModule
-	refs    int
-	evicted bool
+	digest    string
+	mod       wazero.CompiledModule
+	refs      int
+	isEvicted bool
+	prev      *cachedModule
+	next      *cachedModule
 }
 
 type compileCall struct {
@@ -75,8 +79,7 @@ func NewRuntime(ctx context.Context, policy Policy, cacheDir string) (*Runtime, 
 		policy:    policy,
 		rt:        rt,
 		compCache: compCache,
-		entries:   map[string]*list.Element{},
-		lru:       list.New(),
+		entries:   map[string]*cachedModule{},
 		inflight:  map[string]*compileCall{},
 	}, nil
 }
@@ -89,14 +92,24 @@ func (r *Runtime) Policy() Policy {
 // Acquire returns a compiled module for digest (compiling once via singleflight on cache miss)
 // along with a release function that must be called when instantiation/execution completes.
 func (r *Runtime) Acquire(ctx context.Context, digest string, wasmBytes []byte) (wazero.CompiledModule, func(), error) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil, nil, fmt.Errorf("wasm: runtime is closed")
+	if r == nil || r.rt == nil {
+		return nil, nil, errors.New("wasm: runtime is not initialized")
 	}
-	if elem, ok := r.entries[digest]; ok {
-		r.lru.MoveToFront(elem)
-		cm := elem.Value.(*cachedModule)
+
+	r.mu.Lock()
+	if r.isClosed {
+		r.mu.Unlock()
+		return nil, nil, errors.New("wasm: runtime is closed")
+	}
+	if r.entries == nil {
+		r.entries = map[string]*cachedModule{}
+	}
+	if r.inflight == nil {
+		r.inflight = map[string]*compileCall{}
+	}
+
+	if cm, ok := r.entries[digest]; ok {
+		r.moveToFrontLocked(cm)
 		cm.refs++
 		r.mu.Unlock()
 		observeCache("memory", "hit")
@@ -134,11 +147,13 @@ func (r *Runtime) Acquire(ctx context.Context, digest string, wasmBytes []byte) 
 		r.mu.Unlock()
 		return nil, nil, call.err
 	}
-	if r.closed {
-		call.err = fmt.Errorf("wasm: runtime closed during compilation")
+	if r.isClosed {
+		call.err = errors.New("wasm: runtime closed during compilation")
 		close(call.done)
 		r.mu.Unlock()
-		_ = compiled.Close(context.WithoutCancel(ctx))
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = compiled.Close(closeCtx)
 		return nil, nil, call.err
 	}
 
@@ -147,60 +162,104 @@ func (r *Runtime) Acquire(ctx context.Context, digest string, wasmBytes []byte) 
 		mod:    compiled,
 		refs:   1,
 	}
-	elem := r.lru.PushFront(cm)
-	r.entries[digest] = elem
+	r.pushFrontLocked(cm)
+	r.entries[digest] = cm
 	call.cm = cm
 	close(call.done)
 
 	var toClose []wazero.CompiledModule
-	for r.lru.Len() > r.policy.MaxCachedModules {
-		back := r.lru.Back()
-		if back == nil {
+	for len(r.entries) > r.policy.MaxCachedModules {
+		victim := r.lruTail
+		if victim == nil {
 			break
 		}
-		victim := back.Value.(*cachedModule)
-		r.lru.Remove(back)
+		r.unlinkLocked(victim)
 		delete(r.entries, victim.digest)
-		victim.evicted = true
+		victim.isEvicted = true
 		if victim.refs == 0 {
 			toClose = append(toClose, victim.mod)
 		}
 	}
 	r.mu.Unlock()
 
-	for _, m := range toClose {
-		_ = m.Close(context.WithoutCancel(ctx))
+	if len(toClose) > 0 {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for _, m := range toClose {
+			_ = m.Close(closeCtx)
+		}
 	}
 	return cm.mod, func() { r.release(cm) }, nil
+}
+
+func (r *Runtime) pushFrontLocked(cm *cachedModule) {
+	cm.prev = nil
+	cm.next = r.lruHead
+	if r.lruHead != nil {
+		r.lruHead.prev = cm
+	} else {
+		r.lruTail = cm
+	}
+	r.lruHead = cm
+}
+
+func (r *Runtime) unlinkLocked(cm *cachedModule) {
+	if cm.prev != nil {
+		cm.prev.next = cm.next
+	} else if r.lruHead == cm {
+		r.lruHead = cm.next
+	}
+	if cm.next != nil {
+		cm.next.prev = cm.prev
+	} else if r.lruTail == cm {
+		r.lruTail = cm.prev
+	}
+	cm.prev = nil
+	cm.next = nil
+}
+
+func (r *Runtime) moveToFrontLocked(cm *cachedModule) {
+	if r.lruHead == cm {
+		return
+	}
+	r.unlinkLocked(cm)
+	r.pushFrontLocked(cm)
 }
 
 func (r *Runtime) release(cm *cachedModule) {
 	r.mu.Lock()
 	cm.refs--
-	shouldClose := cm.evicted && cm.refs == 0
+	shouldClose := cm.isEvicted && cm.refs == 0
 	r.mu.Unlock()
 	if shouldClose {
-		_ = cm.mod.Close(context.Background())
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cm.mod.Close(closeCtx)
 	}
 }
 
 // Close shuts down the wazero Runtime and its compilation cache.
 func (r *Runtime) Close(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
-	if r.closed {
+	if r.isClosed {
 		r.mu.Unlock()
 		return nil
 	}
-	r.closed = true
-	r.entries = map[string]*list.Element{}
-	r.lru.Init()
+	r.isClosed = true
+	r.entries = map[string]*cachedModule{}
+	r.lruHead = nil
+	r.lruTail = nil
 	r.mu.Unlock()
 
-	err := r.rt.Close(ctx)
+	var err error
+	if r.rt != nil {
+		err = r.rt.Close(ctx)
+	}
 	if r.compCache != nil {
-		if cErr := r.compCache.Close(ctx); cErr != nil && err == nil {
-			err = cErr
-		}
+		err = errors.Join(err, r.compCache.Close(ctx))
 	}
 	return err
 }

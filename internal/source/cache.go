@@ -87,8 +87,19 @@ func (s *ArtifactStore) Put(digest string, data []byte) error {
 		return fmt.Errorf("source: artifact size %d exceeds cache capacity %d", len(data), s.maxBytes)
 	}
 
+	if s == nil || s.dir == "" {
+		return errors.New("source: artifact store is not initialized")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.entries == nil {
+		s.entries = make(map[string]*cacheEntry)
+	}
+	if s.maxBytes <= 0 {
+		s.maxBytes = DefaultCacheMaxBytes
+	}
 
 	if existing, ok := s.entries[digest]; ok {
 		existing.lastAccess = time.Now()

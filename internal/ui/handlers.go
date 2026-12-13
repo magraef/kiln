@@ -77,7 +77,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	subCh, unsubscribe := s.broker.Subscribe()
 	defer unsubscribe()
 
-	_, _ = fmt.Fprint(w, ": connected\n\n")
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	heartbeat := time.NewTicker(sseHeartbeatInterval)
@@ -88,13 +90,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case ev, open := <-subCh:
 			if !open {
 				return
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Name, ev.Data)
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Name, ev.Data); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -247,15 +253,21 @@ func (s *Server) handleResourceLogsPartial(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	live, err := s.getLiveObject(r.Context(), req.gvk, req.namespace, req.name)
+	live, err := s.fetchLiveObject(r.Context(), req.gvk, req.namespace, req.name)
 	if err != nil {
+		s.logger.ErrorContext(r.Context(), "ui failed fetching live object for logs",
+			"kind", req.gvk.Kind,
+			"namespace", req.namespace,
+			"name", req.name,
+			"error", err,
+		)
 		s.renderComponent(w, r, components.ResourceInspectorLogsBody(components.ResourceLogsData{
-			Error: fmt.Sprintf("fetching live object: %v", err),
+			Error: "failed to fetch live resource from cluster; check controller logs",
 		}))
 		return
 	}
 
-	logsURL := buildInspectorURL(req.depNS, req.depName, "/logs", req.gvk, req.namespace, req.name, "")
+	logsURL := req.url("/logs", "")
 	data := s.fetchResourceLogs(r.Context(), live, logsURL, req.logParams)
 	s.renderComponent(w, r, components.ResourceInspectorLogsBody(data))
 }
@@ -573,7 +585,10 @@ func (s *Server) patchReconcileAnnotation(
 	if err := s.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, obj); err != nil {
 		return fmt.Errorf("fetching object %s/%s: %w", namespace, name, err)
 	}
-	orig := obj.DeepCopyObject().(client.Object)
+	orig, ok := obj.DeepCopyObject().(client.Object)
+	if !ok {
+		return fmt.Errorf("unexpected deep-copy type %T for %s/%s", obj, namespace, name)
+	}
 	annotations := obj.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
@@ -672,7 +687,7 @@ func (s *Server) newNavState(activeTab string, deploymentCount, sourceCount int)
 func (s *Server) renderComponent(w http.ResponseWriter, r *http.Request, c templ.Component) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := c.Render(r.Context(), w); err != nil {
-		s.logger.Error("rendering ui template failed", "path", r.URL.Path, "error", err)
+		s.logger.ErrorContext(r.Context(), "rendering ui template failed", "path", r.URL.Path, "error", err)
 	}
 }
 
@@ -682,7 +697,7 @@ func (s *Server) renderServerError(w http.ResponseWriter, action string, err err
 }
 
 func (s *Server) renderToastError(w http.ResponseWriter, r *http.Request, message string, err error) {
-	s.logger.Error("ui action failed", "message", message, "error", err)
+	s.logger.ErrorContext(r.Context(), "ui action failed", "path", r.URL.Path, "error", err)
 	w.WriteHeader(http.StatusInternalServerError)
 	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
 		Variant: "error",

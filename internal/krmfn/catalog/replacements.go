@@ -53,7 +53,7 @@ type replacementOptions struct {
 
 // NewApplyReplacements returns an in-process apply-replacements ResourceListProcessor
 // implementing the Kpt fn.kpt.dev/v1alpha1 ApplyReplacements contract.
-func NewApplyReplacements() framework.ResourceListProcessor {
+func NewApplyReplacements() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processApplyReplacements)
 }
 
@@ -377,7 +377,8 @@ func formatSelector(sel *resourceSelector) string {
 type pathTokenKind int
 
 const (
-	tokenKey pathTokenKind = iota
+	pathTokenKindUnknown pathTokenKind = iota
+	tokenKey
 	tokenIndex
 	tokenWildcard
 	tokenBracketExpr

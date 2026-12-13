@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -109,7 +110,7 @@ func (c *Client) ResolveCommit(ctx context.Context, opts FetchOptions) (string, 
 		PeelingOption: gogit.AppendPeeled,
 	})
 	if err != nil {
-		return "", fmt.Errorf("git: listing remote refs for %q: %w", opts.URL, err)
+		return "", fmt.Errorf("git: listing remote refs for %q: %w", redactGitURL(opts.URL), err)
 	}
 
 	var targetRef plumbing.ReferenceName
@@ -240,7 +241,7 @@ func (c *Client) fetchCommit(
 				Auth: authMethod,
 			})
 			if err != nil && !errors.Is(err, gogit.NoErrAlreadyUpToDate) {
-				return nil, nil, fmt.Errorf("git: fetching commit %q from %q: %w", commitSHA, opts.URL, err)
+				return nil, nil, fmt.Errorf("git: fetching commit %q from %q: %w", commitSHA, redactGitURL(opts.URL), err)
 			}
 		}
 
@@ -271,18 +272,26 @@ func (c *Client) fetchCommit(
 
 	repo, err := gogit.CloneContext(ctx, storer, nil, cloneOpts)
 	if err != nil {
-		return nil, nil, fmt.Errorf("git: shallow clone %q: %w", opts.URL, err)
+		return nil, nil, fmt.Errorf("git: shallow clone %q: %w", redactGitURL(opts.URL), err)
 	}
 
 	headRef, err := repo.Head()
 	if err != nil {
-		return nil, nil, fmt.Errorf("git: reading cloned HEAD: %w", err)
+		return nil, nil, fmt.Errorf("git: reading cloned head: %w", err)
 	}
 	commitObj, err := resolveCommitObject(repo, headRef.Hash())
 	if err != nil {
-		return nil, nil, fmt.Errorf("git: resolving commit for HEAD %s: %w", headRef.Hash(), err)
+		return nil, nil, fmt.Errorf("git: resolving commit for head %s: %w", headRef.Hash(), err)
 	}
 	return repo, commitObj, nil
+}
+
+func redactGitURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return u.Redacted()
 }
 
 func resolveCommitObject(repo *gogit.Repository, hash plumbing.Hash) (*object.Commit, error) {

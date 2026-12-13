@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
@@ -131,7 +130,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 	kf.Metadata.Name = pkgName
 
 	managedMutators := mutatorNames(kf)
-	managedPaths := sortedKeys(managedFiles)
+	managedPaths := importer.SortedKeys(managedFiles)
 	treeHash := computeBytesTreeHash(managedFiles)
 
 	lock := &kilnv1alpha1.ImportLock{
@@ -163,7 +162,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 			return nil, err
 		}
 	}
-	for _, rel := range sortedKeys(configFiles) {
+	for _, rel := range importer.SortedKeys(configFiles) {
 		if err := writeRelFile(outDir, rel, configFiles[rel]); err != nil {
 			return nil, err
 		}
@@ -261,7 +260,7 @@ func (a *Adapter) Update(ctx context.Context, spec UpdateSpec) (*importer.Result
 
 	mergedKptfile := mergeKptfiles(existingPkg.Kptfile, upPkg.Kptfile, lock.Integrity.ManagedMutators, pkgName)
 	newManagedMutators := mutatorNames(upPkg.Kptfile)
-	newManagedPaths := sortedKeys(managedFiles)
+	newManagedPaths := importer.SortedKeys(managedFiles)
 	newTreeHash := computeBytesTreeHash(managedFiles)
 
 	newLock := &kilnv1alpha1.ImportLock{
@@ -495,13 +494,13 @@ func applyStagedUpdate(
 		}
 	}
 	// 2. Write all updated managed files.
-	for _, rel := range sortedKeys(newManaged) {
+	for _, rel := range importer.SortedKeys(newManaged) {
 		if err := writeRelFile(targetDir, rel, newManaged[rel]); err != nil {
 			return err
 		}
 	}
 	// 3. Preserve existing user config/*.yaml; add new ones; additively merge config/params.yaml.
-	for _, rel := range sortedKeys(newConfigs) {
+	for _, rel := range importer.SortedKeys(newConfigs) {
 		dest := filepath.Join(targetDir, filepath.FromSlash(rel))
 		existing, err := os.ReadFile(dest)
 		if err != nil {
@@ -683,28 +682,24 @@ func writeKptfile(rootDir string, kf *pkgmodel.Kptfile) error {
 }
 
 func writeImportLock(rootDir string, lock *kilnv1alpha1.ImportLock) error {
-	raw, err := sigsyaml.Marshal(lock)
+	raw, err := importer.MarshalImportLock(lock)
 	if err != nil {
 		return fmt.Errorf("kpt: marshaling import-lock.yaml: %w", err)
 	}
-	return os.WriteFile(filepath.Join(rootDir, "import-lock.yaml"), raw, 0o644)
+	return os.WriteFile(filepath.Join(rootDir, importer.LockFileName), raw, 0o644)
 }
 
 func loadImportLock(pkgDir string) (*kilnv1alpha1.ImportLock, error) {
-	raw, err := os.ReadFile(filepath.Join(pkgDir, "import-lock.yaml"))
+	lock, err := importer.LoadImportLock(pkgDir)
 	if err != nil {
-		return nil, fmt.Errorf("kpt: reading import-lock.yaml: %w", err)
+		return nil, fmt.Errorf("kpt: %w", err)
 	}
-	var lock kilnv1alpha1.ImportLock
-	if err := sigsyaml.Unmarshal(raw, &lock); err != nil {
-		return nil, fmt.Errorf("kpt: parsing import-lock.yaml: %w", err)
-	}
-	return &lock, nil
+	return lock, nil
 }
 
 func computeBytesTreeHash(files map[string][]byte) string {
 	h := sha256.New()
-	for _, k := range sortedKeys(files) {
+	for _, k := range importer.SortedKeys(files) {
 		_, _ = h.Write([]byte(k))
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write(files[k])
@@ -752,22 +747,8 @@ func copyDirAll(srcDir, dstDir string) error {
 	})
 }
 
-func sortedKeys(m map[string][]byte) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 func isGitURL(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "ssh://") ||
-		strings.HasPrefix(lower, "git@") ||
-		strings.HasSuffix(lower, ".git")
+	return importer.IsGitURL(raw)
 }
 
 func replaceOCITag(ociRef, newTag string) string {

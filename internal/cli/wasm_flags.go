@@ -126,7 +126,9 @@ func (f *wasmFlags) buildResolver(ctx context.Context) (registry.Resolver, func(
 
 	chain := registry.NewChainResolver(registry.Default(), wasmRes)
 	cleanup := func() {
-		_ = wasmRes.Close(context.Background())
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = wasmRes.Close(closeCtx)
 	}
 	return chain, cleanup, nil
 }

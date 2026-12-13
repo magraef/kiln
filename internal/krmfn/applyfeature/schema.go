@@ -30,7 +30,7 @@ var (
 func MergeDefaults(schema fnv1alpha1.JSONSchemaProps, params map[string]any) map[string]any {
 	merged := map[string]any{}
 	if params != nil {
-		merged = pkgmodel.DeepCopyValue(params).(map[string]any)
+		merged = pkgmodel.DeepCopyMap(params)
 	}
 	mergeObjectDefaults(schema, merged)
 	return merged

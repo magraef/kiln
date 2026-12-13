@@ -17,8 +17,7 @@ func main() {
 	defer cancel()
 
 	if err := cli.NewRootCommand().ExecuteContext(ctx); err != nil {
-		var exitErr *cli.ExitCodeError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*cli.ExitCodeError](err); ok {
 			if exitErr.Message != "" {
 				_, _ = fmt.Fprintf(os.Stderr, "error: %s\n", exitErr.Message)
 			}

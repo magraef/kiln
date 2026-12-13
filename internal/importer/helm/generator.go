@@ -430,7 +430,7 @@ func generateSingleFeature(
 			mapB, _ = NodeToMap(nodeB)
 		}
 
-		paramMap := ParameterizeValue(mapA, mapB, primaryBindings).(map[string]any)
+		paramMap := ParameterizeMap(mapA, mapB, primaryBindings)
 		nonDetPaths := map[string]bool{}
 		collectNonDeterministicPaths(mapA, mapB, paramMap, "", nonDetPaths)
 
@@ -451,7 +451,7 @@ func generateSingleFeature(
 			if optNodeB, okOptB := lookupProbeBNode(ov.setB.Resources, optKeyA, ov.bindings); okOptB {
 				optMapB, _ = NodeToMap(optNodeB)
 			}
-			optParamMap := ParameterizeValue(optMapA, optMapB, ov.bindings).(map[string]any)
+			optParamMap := ParameterizeMap(optMapA, optMapB, ov.bindings)
 			collectNonDeterministicPaths(optMapA, optMapB, optParamMap, "", nonDetPaths)
 			reconcileOptionalMapDiffs(paramMap, optParamMap, "", optSpecs, ov.singleParam, nonDetPaths, &patches)
 		}
@@ -475,7 +475,7 @@ func generateSingleFeature(
 			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, subKeyA, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
-			subParamMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
+			subParamMap := ParameterizeMap(subMapA, subMapB, tr.bindings)
 			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
 
 			whenExpr := fmt.Sprintf("params.%s", tr.paramName)
@@ -517,7 +517,7 @@ func generateSingleFeature(
 			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, k, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
-			paramMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
+			paramMap := ParameterizeMap(subMapA, subMapB, tr.bindings)
 			attachFeatureAnnotation(paramMap, featureName)
 			emittedKeys[k] = true
 			resourceTemplates = append(resourceTemplates, fnv1alpha1.ResourceTemplate{
@@ -553,7 +553,7 @@ func generateSingleFeature(
 			Name:       k.Name,
 		}
 
-		primaryParamMap := ParameterizeValue(mapA, mapB, primaryBindings).(map[string]any)
+		primaryParamMap := ParameterizeMap(mapA, mapB, primaryBindings)
 		nonDetPaths := map[string]bool{}
 		collectNonDeterministicPaths(mapA, mapB, primaryParamMap, "", nonDetPaths)
 		baseParamForToggles := CloneMap(primaryParamMap)
@@ -572,7 +572,7 @@ func generateSingleFeature(
 			if optNodeB, okOptB := lookupProbeBNode(ov.setB.Resources, optKeyA, ov.bindings); okOptB {
 				optMapB, _ = NodeToMap(optNodeB)
 			}
-			optParamMap := ParameterizeValue(optMapA, optMapB, ov.bindings).(map[string]any)
+			optParamMap := ParameterizeMap(optMapA, optMapB, ov.bindings)
 			collectNonDeterministicPaths(optMapA, optMapB, optParamMap, "", nonDetPaths)
 			reconcileOptionalMapDiffs(primaryParamMap, optParamMap, "", optSpecs, ov.singleParam, nonDetPaths, &optMutationPatches)
 		}
@@ -613,7 +613,7 @@ func generateSingleFeature(
 			if subNodeB, okB := lookupProbeBNode(tr.setB.Resources, subKeyA, tr.bindings); okB {
 				subMapB, _ = NodeToMap(subNodeB)
 			}
-			subParamMap := ParameterizeValue(subMapA, subMapB, tr.bindings).(map[string]any)
+			subParamMap := ParameterizeMap(subMapA, subMapB, tr.bindings)
 			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
 
 			whenExpr := fmt.Sprintf("params.%s", tr.paramName)

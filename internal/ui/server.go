@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -21,6 +22,12 @@ import (
 	"github.com/magraef/kiln/internal/ui/static"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+)
+
+var (
+	_ manager.Runnable               = (*Server)(nil)
+	_ manager.LeaderElectionRunnable = (*Server)(nil)
 )
 
 // DefaultBindAddress is the default HTTP listen address for the controller UI.
@@ -28,41 +35,43 @@ const DefaultBindAddress = ":8082"
 
 // Options configures the Kiln controller UI HTTP server.
 type Options struct {
-	BindAddress  string
-	Version      string
-	IsReadOnly   bool
-	Client       client.Client
-	APIReader    client.Reader
-	ApplyClient  *apply.Client
-	KubeClient   kubernetes.Interface
-	LogFetcher   LogFetcher
-	Artifacts    *source.ArtifactStore
-	Runner       *pipeline.Runner
-	Broker       *Broker
-	Logger       *slog.Logger
-	DevStaticDir string
-	Now          func() time.Time
+	BindAddress           string
+	Version               string
+	IsReadOnly            bool
+	Client                client.Client
+	APIReader             client.Reader
+	ApplyClient           *apply.Client
+	KubeClient            kubernetes.Interface
+	LogFetcher            LogFetcher
+	Artifacts             *source.ArtifactStore
+	Runner                *pipeline.Runner
+	Broker                *Broker
+	Logger                *slog.Logger
+	DevStaticDir          string
+	GlobalSecretNamespace string
+	Now                   func() time.Time
 }
 
 // Server serves the embedded HTMX dashboard and SSE event stream as a controller-runtime Runnable.
 type Server struct {
-	bindAddr    string
-	version     string
-	isReadOnly  bool
-	client      client.Client
-	apiReader   client.Reader
-	applyClient *apply.Client
-	kubeClient  kubernetes.Interface
-	logFetcher  LogFetcher
-	artifacts   *source.ArtifactStore
-	runner      *pipeline.Runner
-	broker      *Broker
-	logger      *slog.Logger
-	staticFS    fs.FS
-	isDevStatic bool
-	cssVersion  string
-	nowFn       func() time.Time
-	handler     http.Handler
+	bindAddr              string
+	version               string
+	isReadOnly            bool
+	client                client.Client
+	apiReader             client.Reader
+	applyClient           *apply.Client
+	kubeClient            kubernetes.Interface
+	logFetcher            LogFetcher
+	artifacts             *source.ArtifactStore
+	runner                *pipeline.Runner
+	broker                *Broker
+	logger                *slog.Logger
+	staticFS              fs.FS
+	isDevStatic           bool
+	cssVersion            string
+	globalSecretNamespace string
+	nowFn                 func() time.Time
+	handler               http.Handler
 }
 
 // New constructs a configured UI Server ready to be registered with a controller-runtime Manager.
@@ -99,22 +108,23 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s := &Server{
-		bindAddr:    bindAddr,
-		version:     opts.Version,
-		isReadOnly:  opts.IsReadOnly,
-		client:      opts.Client,
-		apiReader:   apiReader,
-		applyClient: opts.ApplyClient,
-		kubeClient:  opts.KubeClient,
-		logFetcher:  opts.LogFetcher,
-		artifacts:   opts.Artifacts,
-		runner:      opts.Runner,
-		broker:      broker,
-		logger:      logger,
-		staticFS:    staticFS,
-		isDevStatic: isDevStatic,
-		cssVersion:  computeAssetHash(staticFS, "kiln.css"),
-		nowFn:       opts.Now,
+		bindAddr:              bindAddr,
+		version:               opts.Version,
+		isReadOnly:            opts.IsReadOnly,
+		client:                opts.Client,
+		apiReader:             apiReader,
+		applyClient:           opts.ApplyClient,
+		kubeClient:            opts.KubeClient,
+		logFetcher:            opts.LogFetcher,
+		artifacts:             opts.Artifacts,
+		runner:                opts.Runner,
+		broker:                broker,
+		logger:                logger,
+		staticFS:              staticFS,
+		isDevStatic:           isDevStatic,
+		cssVersion:            computeAssetHash(staticFS, "kiln.css"),
+		globalSecretNamespace: opts.GlobalSecretNamespace,
+		nowFn:                 opts.Now,
 	}
 	s.handler = s.buildHandler()
 	return s, nil
@@ -162,18 +172,29 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		s.logger.Info("starting kilnd ui server",
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.ErrorContext(ctx, "panic in kilnd ui server",
+					"panic", rec,
+					"stack", string(debug.Stack()),
+				)
+				errCh <- fmt.Errorf("ui server panic: %v", rec)
+			}
+			close(errCh)
+		}()
+		s.logger.InfoContext(ctx, "starting kilnd ui server",
 			"address", ln.Addr().String(),
-			"readOnly", s.isReadOnly,
+			"read_only", s.isReadOnly,
 		)
 		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
-		close(errCh)
 	}()
 
 	select {
@@ -183,6 +204,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		return nil
 	case <-ctx.Done():
+		s.broker.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
@@ -205,24 +227,122 @@ func (s *Server) buildHandler() http.Handler {
 	return s.withMiddleware(mux)
 }
 
+type statusResponseWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	if w.statusCode == 0 {
+		w.statusCode = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func statusClass(code int) string {
+	switch {
+	case code >= 500:
+		return "5xx"
+	case code >= 400:
+		return "4xx"
+	case code >= 300:
+		return "3xx"
+	default:
+		return "2xx"
+	}
+}
+
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "same-origin")
+		start := time.Now()
+		sw := &statusResponseWriter{ResponseWriter: w}
+
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.ErrorContext(r.Context(), "panic serving ui http request",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"panic", rec,
+					"stack", string(debug.Stack()),
+				)
+				if sw.statusCode == 0 {
+					http.Error(sw, "internal server error", http.StatusInternalServerError)
+				}
+			}
+
+			code := sw.statusCode
+			if code == 0 {
+				code = http.StatusOK
+			}
+			route := r.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			isSSE := r.URL.Path == "/events"
+			uiHTTPRequestsTotal.WithLabelValues(r.Method, route, statusClass(code)).Inc()
+			if !isSSE {
+				uiHTTPRequestDurationSeconds.WithLabelValues(r.Method, route).Observe(time.Since(start).Seconds())
+			}
+
+			durationMS := time.Since(start).Milliseconds()
+			switch {
+			case code >= 500:
+				s.logger.ErrorContext(r.Context(), "ui http request failed",
+					"method", r.Method,
+					"route", route,
+					"status", code,
+					"duration_ms", durationMS,
+				)
+			case code >= 400:
+				s.logger.WarnContext(r.Context(), "ui http request rejected",
+					"method", r.Method,
+					"route", route,
+					"status", code,
+					"duration_ms", durationMS,
+				)
+			case strings.HasPrefix(r.URL.Path, "/static/"):
+				s.logger.DebugContext(r.Context(), "ui static asset served",
+					"method", r.Method,
+					"route", route,
+					"status", code,
+					"duration_ms", durationMS,
+				)
+			default:
+				s.logger.InfoContext(r.Context(), "ui http request",
+					"method", r.Method,
+					"route", route,
+					"status", code,
+					"duration_ms", durationMS,
+				)
+			}
+		}()
+
+		sw.Header().Set("X-Content-Type-Options", "nosniff")
+		sw.Header().Set("X-Frame-Options", "DENY")
+		sw.Header().Set("Referrer-Policy", "same-origin")
 
 		if r.Method == http.MethodPost {
 			if s.isReadOnly {
-				http.Error(w, "ui is running in read-only mode", http.StatusForbidden)
+				http.Error(sw, "ui is running in read-only mode", http.StatusForbidden)
 				return
 			}
 			if !isTrustedActionRequest(r) {
-				http.Error(w, "forbidden cross-origin action request", http.StatusForbidden)
+				http.Error(sw, "forbidden cross-origin action request", http.StatusForbidden)
 				return
 			}
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(sw, r)
 	})
 }
 

@@ -127,7 +127,7 @@ func TestNewAgeDecrypterFromEnv(t *testing.T) {
 		t.Fatalf("generating identity: %v", err)
 	}
 
-	t.Run("SOPS_AGE_KEY", func(t *testing.T) {
+	t.Run("from sops_age_key env", func(t *testing.T) {
 		t.Setenv("SOPS_AGE_KEY", id.String())
 		t.Setenv("SOPS_AGE_KEY_FILE", "")
 		dec, err := sops.NewAgeDecrypterFromEnv()
@@ -139,7 +139,7 @@ func TestNewAgeDecrypterFromEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("SOPS_AGE_KEY_FILE", func(t *testing.T) {
+	t.Run("from sops_age_key_file env", func(t *testing.T) {
 		keyPath := filepath.Join(t.TempDir(), "keys.txt")
 		if err := os.WriteFile(keyPath, []byte(id.String()+"\n"), 0o600); err != nil {
 			t.Fatalf("writing key file: %v", err)

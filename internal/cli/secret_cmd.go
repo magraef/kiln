@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,19 +24,17 @@ import (
 )
 
 type secretCommonFlags struct {
-	namespace  string
-	export     bool
-	dryRun     bool
-	kubeconfig string
-	kubeCtx    string
+	namespace string
+	export    bool
+	dryRun    bool
+	kube      kubeFlags
 }
 
 func (f *secretCommonFlags) bind(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.namespace, "namespace", "n", "kiln-system", "Target Kubernetes namespace for the Secret")
 	cmd.Flags().BoolVar(&f.export, "export", false, "Print the Secret manifest YAML to stdout without applying to a cluster")
 	cmd.Flags().BoolVar(&f.dryRun, "dry-run", false, "Run server-side dry-run without persisting changes")
-	cmd.Flags().StringVar(&f.kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
-	cmd.Flags().StringVar(&f.kubeCtx, "context", "", "Kubeconfig context name")
+	f.kube.bind(cmd.Flags())
 }
 
 func newSecretCommand(clientFactory ApplyClientFactory) *cobra.Command {
@@ -104,7 +103,7 @@ func newSecretCreateGitSSHCommand(clientFactory ApplyClientFactory) *cobra.Comma
 					return fmt.Errorf("reading known_hosts: %w", err)
 				}
 			} else {
-				khBytes, err = scanSSHHosts(sshHosts)
+				khBytes, err = scanSSHHosts(cmd.Context(), sshHosts)
 				if err != nil {
 					return err
 				}
@@ -469,7 +468,7 @@ func emitOrApplySecret(
 		return err
 	}
 
-	client, err := clientFactory(common.kubeconfig, common.kubeCtx)
+	client, err := common.kube.client(clientFactory)
 	if err != nil {
 		return err
 	}
@@ -493,10 +492,11 @@ func emitOrApplySecret(
 	return err
 }
 
-var errHostKeyCaptured = errors.New("ssh host key captured")
+var errHostKeyCaptured = errors.New("cli: ssh host key captured")
 
-func scanSSHHosts(hosts []string) ([]byte, error) {
+func scanSSHHosts(ctx context.Context, hosts []string) ([]byte, error) {
 	var lines []string
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	for _, rawHost := range hosts {
 		host := strings.TrimSpace(rawHost)
 		if host == "" {
@@ -515,12 +515,17 @@ func scanSSHHosts(hosts []string) ([]byte, error) {
 			},
 			Timeout: 10 * time.Second,
 		}
-		conn, err := ssh.Dial("tcp", addr, cfg)
-		if conn != nil {
-			_ = conn.Close()
+		rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("scanning ssh host key for %q: %w", addr, err)
 		}
+		sshConn, _, _, hsErr := ssh.NewClientConn(rawConn, addr, cfg)
+		if sshConn != nil {
+			_ = sshConn.Close()
+		}
+		_ = rawConn.Close()
 		if captured == nil {
-			return nil, fmt.Errorf("scanning SSH host key for %q: %w", addr, err)
+			return nil, fmt.Errorf("scanning ssh host key for %q: %w", addr, hsErr)
 		}
 		lines = append(lines, knownhosts.Line([]string{knownhosts.Normalize(addr)}, captured))
 	}

@@ -195,7 +195,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		existingKptfile = kf
 	}
 
-	return a.executePipeline(pipelineRunInput{
+	return a.executePipeline(ctx, pipelineRunInput{
 		loaded:               loaded,
 		outputDir:            spec.OutputDir,
 		pkgName:              pkgName,
@@ -325,7 +325,7 @@ func (a *Adapter) Update(ctx context.Context, spec UpdateSpec) (*importer.Result
 		)
 	}
 
-	return a.executePipeline(pipelineRunInput{
+	return a.executePipeline(ctx, pipelineRunInput{
 		loaded:            loaded,
 		outputDir:         pkgDir,
 		pkgName:           pkgName,
@@ -357,7 +357,7 @@ type pipelineRunInput struct {
 	isDryRun             bool
 }
 
-func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error) {
+func (a *Adapter) executePipeline(ctx context.Context, in pipelineRunInput) (*importer.Result, error) {
 	var diagnostics []importer.Diagnostic
 
 	hazards := ScanTemplates(in.loaded.Chart)
@@ -449,7 +449,7 @@ func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error)
 	diagnostics = append(diagnostics, plan.Diagnostics...)
 
 	if in.isUpdate {
-		pipeDiags := validateUpdatedPackageInMemory(in.outputDir, plan, in.previousIntegrity)
+		pipeDiags := validateUpdatedPackageInMemory(ctx, in.outputDir, plan, in.previousIntegrity)
 		diagnostics = append(diagnostics, pipeDiags...)
 	}
 
@@ -489,6 +489,7 @@ func (a *Adapter) executePipeline(in pipelineRunInput) (*importer.Result, error)
 // managed files + preserved on-disk user files) and runs the full Kpt pipeline to catch broken
 // ApplyFeature configs, invalid CEL constraints, or mismatched ApplyReplacements selectors.
 func validateUpdatedPackageInMemory(
+	ctx context.Context,
 	pkgDir string,
 	plan *PackagePlan,
 	prevIntegrity kilnv1alpha1.LockIntegrity,
@@ -501,9 +502,9 @@ func validateUpdatedPackageInMemory(
 	}
 
 	// Copy preserved user-owned files from disk.
-	_ = filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		if d.IsDir() {
 			if d.Name() == ".git" {
@@ -513,7 +514,7 @@ func validateUpdatedPackageInMemory(
 		}
 		rel, relErr := filepath.Rel(pkgDir, path)
 		if relErr != nil {
-			return nil
+			return relErr
 		}
 		relSlash := filepath.ToSlash(rel)
 		if relSlash == pkgmodel.KptfileName || relSlash == LockFileName {
@@ -528,11 +529,18 @@ func validateUpdatedPackageInMemory(
 		}
 		raw, readErr := os.ReadFile(path)
 		if readErr != nil {
-			return nil
+			return readErr
 		}
 		memFS[relSlash] = &fstest.MapFile{Data: raw, Mode: 0o644}
 		return nil
 	})
+	if walkErr != nil {
+		return []importer.Diagnostic{{
+			Severity: importer.SeverityWarning,
+			Resource: pkgDir,
+			Message:  fmt.Sprintf("post-update package walk warning: %v", walkErr),
+		}}
+	}
 
 	// Overlay regenerated managed files, Kptfile, and ImportLock.
 	for rel, data := range plan.ManagedFiles {
@@ -563,9 +571,8 @@ func validateUpdatedPackageInMemory(
 	}
 
 	runner := pipeline.New()
-	if _, err := runner.Run(context.Background(), pkg, pipeline.RunOptions{}); err != nil {
-		var valErr *pipeline.ValidationError
-		if errors.As(err, &valErr) {
+	if _, err := runner.Run(ctx, pkg, pipeline.RunOptions{}); err != nil {
+		if valErr, ok := errors.AsType[*pipeline.ValidationError](err); ok {
 			diags := make([]importer.Diagnostic, 0, len(valErr.Results))
 			for _, res := range valErr.Results {
 				if res == nil {

@@ -73,7 +73,7 @@ type PackageDeploymentSpec struct {
 	SourceRef            SourceReference      `json:"sourceRef"`
 	Path                 string               `json:"path,omitempty"`
 	TargetNamespace      string               `json:"targetNamespace,omitempty"`
-	Interval             metav1.Duration      `json:"interval,omitempty"`
+	Interval             metav1.Duration      `json:"interval,omitzero"`
 	RetryInterval        *metav1.Duration     `json:"retryInterval,omitempty"`
 	Timeout              *metav1.Duration     `json:"timeout,omitempty"`
 	Suspend              bool                 `json:"suspend,omitempty"`

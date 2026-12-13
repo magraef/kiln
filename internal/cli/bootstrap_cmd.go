@@ -33,8 +33,7 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 		wait         bool
 		timeout      time.Duration
 		dryRun       bool
-		kubeconfig   string
-		kubeCtx      string
+		kube         kubeFlags
 	)
 
 	cmd := &cobra.Command{
@@ -66,26 +65,26 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 			}
 
 			if sourceURL != "" {
-				seedNodes, err := buildBootstrapSeedNodes(
-					namespace,
-					sourceName,
-					sourceURL,
-					sourceType,
-					sourceRef,
-					sourceSemver,
-					sourceSecret,
-					insecure,
-					rootName,
-					rootPath,
-					sopsSecret,
-				)
+				seedNodes, err := buildBootstrapSeedNodes(bootstrapSeedOptions{
+					namespace:    namespace,
+					sourceName:   sourceName,
+					sourceURL:    sourceURL,
+					sourceType:   sourceType,
+					sourceRef:    sourceRef,
+					sourceSemver: sourceSemver,
+					sourceSecret: sourceSecret,
+					isInsecure:   insecure,
+					rootName:     rootName,
+					rootPath:     rootPath,
+					sopsSecret:   sopsSecret,
+				})
 				if err != nil {
 					return err
 				}
 				nodes = append(nodes, seedNodes...)
 			}
 
-			client, err := clientFactory(kubeconfig, kubeCtx)
+			client, err := kube.client(clientFactory)
 			if err != nil {
 				return err
 			}
@@ -133,8 +132,7 @@ func newBootstrapCommand(runner *pipeline.Runner, clientFactory ApplyClientFacto
 	cmd.Flags().BoolVar(&wait, "wait", true, "Wait for CRDs and kilnd Deployment to report Ready")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum time to wait for bootstrap readiness")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Run server-side dry-run without persisting changes")
-	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
-	cmd.Flags().StringVar(&kubeCtx, "context", "", "Kubeconfig context name")
+	kube.bind(cmd.Flags())
 	return cmd
 }
 
@@ -146,8 +144,8 @@ func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error
 		switch n.GetKind() {
 		case "Namespace":
 			if namespace != "" && n.GetName() == "kiln-system" {
-				if err := n.PipeE(yaml.SetField("metadata", yaml.MustParse("name: "+namespace))); err != nil {
-					return err
+				if err := n.SetName(namespace); err != nil {
+					return fmt.Errorf("setting bootstrap namespace name %q: %w", namespace, err)
 				}
 			}
 		case "ServiceAccount":
@@ -186,17 +184,7 @@ func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error
 				if err != nil {
 					return err
 				}
-				if spec, ok := doc["spec"].(map[string]any); ok {
-					if tmpl, ok := spec["template"].(map[string]any); ok {
-						if podSpec, ok := tmpl["spec"].(map[string]any); ok {
-							if containers, ok := podSpec["containers"].([]any); ok && len(containers) > 0 {
-								if c0, ok := containers[0].(map[string]any); ok {
-									c0["image"] = image
-								}
-							}
-						}
-					}
-				}
+				setDeploymentContainerImage(doc, image)
 				rebuilt, err := pkgmodel.MapToNode(doc)
 				if err != nil {
 					return err
@@ -208,14 +196,46 @@ func customizeBootstrapNodes(nodes []*yaml.RNode, namespace, image string) error
 	return nil
 }
 
-func buildBootstrapSeedNodes(
-	namespace, sourceName, sourceURL, sourceType, sourceRef, sourceSemver, sourceSecret string,
-	insecure bool,
-	rootName, rootPath, sopsSecret string,
-) ([]*yaml.RNode, error) {
-	resolvedType := strings.ToLower(strings.TrimSpace(sourceType))
+func setDeploymentContainerImage(doc map[string]any, image string) {
+	spec, ok := doc["spec"].(map[string]any)
+	if !ok {
+		return
+	}
+	tmpl, ok := spec["template"].(map[string]any)
+	if !ok {
+		return
+	}
+	podSpec, ok := tmpl["spec"].(map[string]any)
+	if !ok {
+		return
+	}
+	containers, ok := podSpec["containers"].([]any)
+	if !ok || len(containers) == 0 {
+		return
+	}
+	if c0, ok := containers[0].(map[string]any); ok {
+		c0["image"] = image
+	}
+}
+
+type bootstrapSeedOptions struct {
+	namespace    string
+	sourceName   string
+	sourceURL    string
+	sourceType   string
+	sourceRef    string
+	sourceSemver string
+	sourceSecret string
+	isInsecure   bool
+	rootName     string
+	rootPath     string
+	sopsSecret   string
+}
+
+func buildBootstrapSeedNodes(opts bootstrapSeedOptions) ([]*yaml.RNode, error) {
+	resolvedType := strings.ToLower(strings.TrimSpace(opts.sourceType))
 	if resolvedType == "" {
-		if strings.HasPrefix(sourceURL, "oci://") {
+		if strings.HasPrefix(opts.sourceURL, "oci://") {
 			resolvedType = "oci"
 		} else {
 			resolvedType = "git"
@@ -228,11 +248,11 @@ func buildBootstrapSeedNodes(
 	switch resolvedType {
 	case "oci":
 		ociMap := map[string]any{
-			"url":      sourceURL,
-			"insecure": insecure,
+			"url":      opts.sourceURL,
+			"insecure": opts.isInsecure,
 		}
-		ref := strings.TrimSpace(sourceRef)
-		semverExpr := strings.TrimSpace(sourceSemver)
+		ref := strings.TrimSpace(opts.sourceRef)
+		semverExpr := strings.TrimSpace(opts.sourceSemver)
 		switch {
 		case strings.HasPrefix(ref, "sha256:"):
 			ociMap["ref"] = map[string]any{"digest": ref}
@@ -241,33 +261,33 @@ func buildBootstrapSeedNodes(
 		case ref != "":
 			ociMap["ref"] = map[string]any{"tag": ref}
 		}
-		if sec := strings.TrimSpace(sourceSecret); sec != "" {
+		if sec := strings.TrimSpace(opts.sourceSecret); sec != "" {
 			ociMap["secretRef"] = map[string]any{"name": sec}
 		}
 		srcSpec["oci"] = ociMap
 	case "git":
-		branch := strings.TrimSpace(sourceRef)
+		branch := strings.TrimSpace(opts.sourceRef)
 		if branch == "" {
 			branch = "main"
 		}
 		gitMap := map[string]any{
-			"url": sourceURL,
+			"url": opts.sourceURL,
 			"ref": map[string]any{"branch": branch},
 		}
-		if sec := strings.TrimSpace(sourceSecret); sec != "" {
+		if sec := strings.TrimSpace(opts.sourceSecret); sec != "" {
 			gitMap["secretRef"] = map[string]any{"name": sec}
 		}
 		srcSpec["git"] = gitMap
 	default:
-		return nil, fmt.Errorf("unsupported --source-type %q (expected oci or git)", sourceType)
+		return nil, fmt.Errorf("unsupported --source-type %q (expected oci or git)", opts.sourceType)
 	}
 
 	srcObj := map[string]any{
 		"apiVersion": kilnv1alpha1.APIVersion,
 		"kind":       "PackageSource",
 		"metadata": map[string]any{
-			"name":      sourceName,
-			"namespace": namespace,
+			"name":      opts.sourceName,
+			"namespace": opts.namespace,
 			"annotations": map[string]any{
 				kilnv1alpha1.AnnotationApplyWave: "5",
 			},
@@ -280,18 +300,18 @@ func buildBootstrapSeedNodes(
 	}
 	out := []*yaml.RNode{srcNode}
 
-	if strings.TrimSpace(rootPath) != "" {
+	if strings.TrimSpace(opts.rootPath) != "" {
 		depSpec := map[string]any{
 			"sourceRef": map[string]any{
-				"name":      sourceName,
-				"namespace": namespace,
+				"name":      opts.sourceName,
+				"namespace": opts.namespace,
 			},
-			"path":     rootPath,
+			"path":     opts.rootPath,
 			"interval": "10m",
 			"prune":    true,
 			"wait":     true,
 		}
-		if sec := strings.TrimSpace(sopsSecret); sec != "" {
+		if sec := strings.TrimSpace(opts.sopsSecret); sec != "" {
 			depSpec["decryption"] = map[string]any{
 				"provider": "sops",
 				"secretRef": map[string]any{
@@ -303,8 +323,8 @@ func buildBootstrapSeedNodes(
 			"apiVersion": kilnv1alpha1.APIVersion,
 			"kind":       "PackageDeployment",
 			"metadata": map[string]any{
-				"name":      rootName,
-				"namespace": namespace,
+				"name":      opts.rootName,
+				"namespace": opts.namespace,
 				"annotations": map[string]any{
 					kilnv1alpha1.AnnotationApplyWave: "6",
 				},

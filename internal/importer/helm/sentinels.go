@@ -3,6 +3,7 @@ package helm
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
@@ -189,8 +190,8 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 			Spec:      p,
 			ProbeA:    a,
 			ProbeB:    b,
-			TokenA:    fmt.Sprintf("%d", a),
-			TokenB:    fmt.Sprintf("%d", b),
+			TokenA:    strconv.Itoa(a),
+			TokenB:    strconv.Itoa(b),
 		}
 
 	case p.Type == "number":
@@ -279,21 +280,26 @@ func sanitizeSentinelSlug(raw string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// ParameterizeMap replaces sentinel values inside a decoded YAML mapping with `${params.<name>}` expressions.
+func ParameterizeMap(a, b map[string]any, bindings []SentinelBinding) map[string]any {
+	out := make(map[string]any, len(a))
+	for k, va := range a {
+		var vb any
+		if b != nil {
+			vb = b[k]
+		}
+		out[k] = ParameterizeValue(va, vb, bindings)
+	}
+	return out
+}
+
 // ParameterizeValue replaces sentinel values inside an arbitrary decoded YAML structure (`valA` compared
 // against `valB` from the second probe) with `${params.<name>}` expressions.
 func ParameterizeValue(valA, valB any, bindings []SentinelBinding) any {
 	switch a := valA.(type) {
 	case map[string]any:
 		bMap, _ := valB.(map[string]any)
-		out := make(map[string]any, len(a))
-		for k, va := range a {
-			var vb any
-			if bMap != nil {
-				vb = bMap[k]
-			}
-			out[k] = ParameterizeValue(va, vb, bindings)
-		}
-		return out
+		return ParameterizeMap(a, bMap, bindings)
 
 	case []any:
 		bSlice, _ := valB.([]any)

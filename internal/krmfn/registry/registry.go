@@ -33,8 +33,14 @@ func (f ContextProcessorFunc) ProcessContext(ctx context.Context, rl *framework.
 	return f(ctx, rl)
 }
 
-// AdaptProcessor wraps a synchronous framework.ResourceListProcessor as a ContextProcessor.
-func AdaptProcessor(p framework.ResourceListProcessor) ContextProcessor {
+var (
+	_ ContextProcessor = ContextProcessorFunc(nil)
+	_ Resolver         = (*ChainResolver)(nil)
+	_ Resolver         = (*Registry)(nil)
+)
+
+// AdaptProcessor wraps a synchronous framework.ResourceListProcessor as a ContextProcessorFunc.
+func AdaptProcessor(p framework.ResourceListProcessor) ContextProcessorFunc {
 	return ContextProcessorFunc(func(ctx context.Context, rl *framework.ResourceList) error {
 		if err := ctx.Err(); err != nil {
 			return err

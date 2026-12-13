@@ -80,7 +80,7 @@ func NewFunctionSourceAuthorizer(
 				if strings.TrimSpace(fs.Spec.SecretPolicy) != "" {
 					parsed, err := wasm.ParseSecretPolicy(fs.Spec.SecretPolicy)
 					if err != nil {
-						return nil, fmt.Errorf("FunctionSource %s/%s: %w", fs.Namespace, fs.Name, err)
+						return nil, fmt.Errorf("function source %s/%s: %w", fs.Namespace, fs.Name, err)
 					}
 					secPolicy = parsed
 				}
@@ -91,7 +91,7 @@ func NewFunctionSourceAuthorizer(
 				if fs.Spec.SecretRef != nil && strings.TrimSpace(fs.Spec.SecretRef.Name) != "" {
 					secretNS, err := ResolveSecretNamespace(fs.Namespace, fs.Spec.SecretRef.Namespace, globalNS)
 					if err != nil {
-						return nil, fmt.Errorf("FunctionSource %s/%s: %w", fs.Namespace, fs.Name, err)
+						return nil, fmt.Errorf("function source %s/%s: %w", fs.Namespace, fs.Name, err)
 					}
 					var targetRegistry string
 					if ref, err := oci.ParseReference(image); err == nil {

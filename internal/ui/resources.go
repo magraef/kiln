@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -40,6 +41,20 @@ func (s *Server) fetchLiveWaveColumns(
 		wg.Add(1)
 		go func(idx int, inv kilnv1alpha1.InventoryEntry) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					if s.logger != nil {
+						s.logger.ErrorContext(ctx, "panic evaluating inventory health",
+							"kind", inv.Kind,
+							"namespace", inv.Namespace,
+							"name", inv.Name,
+							"panic", r,
+							"stack", string(debug.Stack()),
+						)
+					}
+					results[idx] = buildResourceCard(pd, inv, "Unknown", "internal evaluation error")
+				}
+			}()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -124,7 +139,7 @@ func (s *Server) evaluateInventoryHealth(
 		return "Unknown", "dynamic client unavailable"
 	}
 
-	live, err := s.getLiveObject(
+	live, err := s.fetchLiveObject(
 		ctx,
 		schema.GroupVersionKind{Group: inv.Group, Version: inv.Version, Kind: inv.Kind},
 		inv.Namespace,
@@ -134,7 +149,13 @@ func (s *Server) evaluateInventoryHealth(
 		if apierrors.IsNotFound(err) {
 			return "Missing", "not found in cluster"
 		}
-		return "Unknown", err.Error()
+		s.logger.ErrorContext(ctx, "ui failed evaluating inventory health",
+			"kind", inv.Kind,
+			"namespace", inv.Namespace,
+			"name", inv.Name,
+			"error", err,
+		)
+		return "Unknown", "failed to fetch live resource"
 	}
 
 	res := health.Evaluate(live)
@@ -149,6 +170,10 @@ type inspectRequest struct {
 	name      string
 	tab       string
 	logParams logRequestParams
+}
+
+func (r inspectRequest) url(suffix, tab string) string {
+	return buildInspectorURL(r.depNS, r.depName, suffix, r.gvk, r.namespace, r.name, tab)
 }
 
 func buildInspectorURL(
@@ -198,9 +223,9 @@ func (s *Server) inspectLiveResource(
 		IsSecret:     req.gvk.Kind == "Secret",
 		ActiveTab:    activeTab,
 		SupportsLogs: canLog,
-		YAMLTabURL:   buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "yaml"),
-		EventsTabURL: buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "events"),
-		LogsTabURL:   buildInspectorURL(req.depNS, req.depName, "", req.gvk, req.namespace, req.name, "logs"),
+		YAMLTabURL:   req.url("", "yaml"),
+		EventsTabURL: req.url("", "events"),
+		LogsTabURL:   req.url("", "logs"),
 		Conditions:   []components.ConditionRow{},
 		Events:       []components.EventRow{},
 		Pods:         []components.PodSummary{},
@@ -211,14 +236,20 @@ func (s *Server) inspectLiveResource(
 		return out
 	}
 
-	live, err := s.getLiveObject(ctx, req.gvk, req.namespace, req.name)
+	live, err := s.fetchLiveObject(ctx, req.gvk, req.namespace, req.name)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			out.Health = "Missing"
 			out.Error = fmt.Sprintf("%s/%s was not found in the cluster", req.gvk.Kind, req.name)
 			return out
 		}
-		out.Error = fmt.Sprintf("fetching live object: %v", err)
+		s.logger.ErrorContext(ctx, "ui failed fetching live resource for inspector",
+			"kind", req.gvk.Kind,
+			"namespace", req.namespace,
+			"name", req.name,
+			"error", err,
+		)
+		out.Error = "failed to fetch live resource from cluster; check controller logs"
 		return out
 	}
 
@@ -240,16 +271,22 @@ func (s *Server) inspectLiveResource(
 	case "events":
 		out.Events = s.fetchResourceAndPodEvents(ctx, live, out.Pods)
 	case "logs":
-		logsURL := buildInspectorURL(req.depNS, req.depName, "/logs", req.gvk, req.namespace, req.name, "")
+		logsURL := req.url("/logs", "")
 		var logsData components.ResourceLogsData
 		if podDiscoverErr != nil {
+			s.logger.ErrorContext(ctx, "ui failed discovering pods for inspector",
+				"kind", req.gvk.Kind,
+				"namespace", req.namespace,
+				"name", req.name,
+				"error", podDiscoverErr,
+			)
 			logsData = components.ResourceLogsData{
 				LogsURL:    logsURL,
 				Pods:       []components.PodSummary{},
 				Containers: []string{},
 				TailLines:  req.logParams.tailLines,
 				IsPrevious: req.logParams.isPrevious,
-				Error:      fmt.Sprintf("discovering pods: %v", podDiscoverErr),
+				Error:      "failed to discover pods for resource; check controller logs",
 			}
 		} else {
 			logsData = s.buildResourceLogsData(ctx, live, out.Pods, logsURL, req.logParams)
@@ -259,7 +296,13 @@ func (s *Server) inspectLiveResource(
 		out.Conditions = extractUnstructuredConditions(live)
 		renderedYAML, renderErr := apply.RenderSafeYAML(live)
 		if renderErr != nil {
-			out.Error = fmt.Sprintf("rendering manifest yaml: %v", renderErr)
+			s.logger.ErrorContext(ctx, "ui failed rendering live manifest yaml",
+				"kind", req.gvk.Kind,
+				"namespace", req.namespace,
+				"name", req.name,
+				"error", renderErr,
+			)
+			out.Error = "failed to render resource YAML; check controller logs"
 			return out
 		}
 		out.YAML = renderedYAML
@@ -268,7 +311,7 @@ func (s *Server) inspectLiveResource(
 	return out
 }
 
-func (s *Server) getLiveObject(
+func (s *Server) fetchLiveObject(
 	ctx context.Context,
 	gvk schema.GroupVersionKind,
 	namespace, name string,

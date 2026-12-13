@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -50,10 +51,12 @@ func Prune(
 	}
 
 	bgPolicy := metav1.DeletePropagationBackground
+	var errs []error
 
 	for _, entry := range sorted {
 		if err := ctx.Err(); err != nil {
-			return res, err
+			errs = append(errs, err)
+			break
 		}
 
 		if entry.Kind == "CustomResourceDefinition" && !opts.PruneCRDs {
@@ -80,7 +83,8 @@ func Prune(
 				})
 				continue
 			}
-			return res, fmt.Errorf("resolving rest mapping for orphan %s: %w", entry.IdentityKey(), err)
+			errs = append(errs, fmt.Errorf("resolving rest mapping for orphan %s: %w", entry.IdentityKey(), err))
+			continue
 		}
 
 		var ri dynamic.ResourceInterface
@@ -99,7 +103,8 @@ func Prune(
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return res, fmt.Errorf("verifying ownership of orphan %s: %w", entry.IdentityKey(), err)
+			errs = append(errs, fmt.Errorf("verifying ownership of orphan %s: %w", entry.IdentityKey(), err))
+			continue
 		}
 
 		annos := live.GetAnnotations()
@@ -125,12 +130,13 @@ func Prune(
 				PropagationPolicy: &bgPolicy,
 			}
 			if err := ri.Delete(ctx, entry.Name, delOpts); err != nil && !apierrors.IsNotFound(err) {
-				return res, fmt.Errorf("deleting orphan %s: %w", entry.IdentityKey(), err)
+				errs = append(errs, fmt.Errorf("deleting orphan %s: %w", entry.IdentityKey(), err))
+				continue
 			}
 		}
 
 		res.Pruned = append(res.Pruned, entry)
 	}
 
-	return res, nil
+	return res, errors.Join(errs...)
 }

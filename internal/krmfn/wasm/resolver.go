@@ -41,6 +41,8 @@ type ResolverOptions struct {
 
 // Resolver implements registry.Resolver by resolving Kptfile function images to
 // sandboxed wazero Processors backed by local --wasm-map files or OCI WASM artifacts.
+var _ registry.Resolver = (*Resolver)(nil)
+
 type Resolver struct {
 	policy           Policy
 	runtime          *Runtime
@@ -133,8 +135,7 @@ func (r *Resolver) ResolveContext(ctx context.Context, image string) (registry.C
 	if r.sourceAuthorizer != nil {
 		resolved, err := r.sourceAuthorizer(ctx, image)
 		if err != nil {
-			r.logger.Warn("wasm function denied by source authorizer", "image", image, "reason", err.Error())
-			observeExecution(image, "policy_denied", 0)
+			observePolicyDenied()
 			return nil, err
 		}
 		if resolved != nil {
@@ -143,8 +144,7 @@ func (r *Resolver) ResolveContext(ctx context.Context, image string) (registry.C
 		}
 	} else {
 		if err := r.policy.CheckImage(image); err != nil {
-			r.logger.Warn("wasm function denied by policy", "image", image, "reason", err.Error())
-			observeExecution(image, "policy_denied", 0)
+			observePolicyDenied()
 			return nil, err
 		}
 	}
@@ -252,7 +252,12 @@ func (r *Resolver) writeDiskBlob(digest string, data []byte) {
 		_ = os.Remove(tmpPath)
 		return
 	}
-	_ = os.Rename(tmpPath, filepath.Join(dir, hexDigest))
+	if err := os.Rename(tmpPath, filepath.Join(dir, hexDigest)); err != nil {
+		_ = os.Remove(tmpPath)
+		if r.logger != nil {
+			r.logger.Warn("failed caching wasm blob to disk", "digest", digest, "error", err)
+		}
+	}
 }
 
 func extractPinnedDigestHex(image string) string {

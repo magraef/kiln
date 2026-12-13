@@ -171,7 +171,7 @@ func PackFiles(files map[string][]byte) ([]byte, string, error) {
 
 // UnpackToFS decompresses a tar.gz package archive strictly in memory into an fs.FS,
 // enforcing bounded decompression size and path-traversal safety.
-func UnpackToFS(tarGz []byte, maxBytes int64) (fs.FS, error) {
+func UnpackToFS(tarGz []byte, maxBytes int64) (resFS fs.FS, retErr error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxArchiveBytes
 	}
@@ -180,7 +180,11 @@ func UnpackToFS(tarGz []byte, maxBytes int64) (fs.FS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("oci: opening gzip archive: %w", err)
 	}
-	defer gr.Close()
+	defer func() {
+		if closeErr := gr.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("oci: closing gzip archive: %w", closeErr))
+		}
+	}()
 
 	// Allow tar header/padding overhead on the outer stream while strictly capping extracted payload bytes.
 	limited := &io.LimitedReader{R: gr, N: maxBytes*2 + 64*1024}

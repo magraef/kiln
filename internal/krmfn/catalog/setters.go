@@ -18,7 +18,7 @@ var (
 
 // NewApplySetters returns an in-process apply-setters ResourceListProcessor
 // implementing the Kpt apply-setters (`# kpt-set: ...`) contract.
-func NewApplySetters() framework.ResourceListProcessor {
+func NewApplySetters() framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(processApplySetters)
 }
 

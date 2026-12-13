@@ -3,23 +3,16 @@ package ui
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io/fs"
-	"path"
 	"strings"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
 	"github.com/magraef/kiln/internal/apply"
+	"github.com/magraef/kiln/internal/controller"
 	"github.com/magraef/kiln/internal/inventory"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/pkgmodel"
-	"github.com/magraef/kiln/internal/secrets"
-	"github.com/magraef/kiln/internal/secrets/sops"
 	"github.com/magraef/kiln/internal/source"
 	"github.com/magraef/kiln/internal/ui/components"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
-	sigsyaml "sigs.k8s.io/yaml"
 )
 
 func (s *Server) computeDeploymentDiff(
@@ -45,44 +38,76 @@ func (s *Server) computeDeploymentDiff(
 		if errors.Is(err, source.ErrArtifactNotFound) {
 			return components.DiffView{Error: "target artifact is not currently cached; trigger sync and retry"}
 		}
-		return components.DiffView{Error: fmt.Sprintf("loading source artifact: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed loading source artifact",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "failed to load cached source artifact; check controller logs"}
 	}
 
-	pkgFS, err := openSubPackageFS(artifactFS, pd.Spec.Path)
+	pkgFS, err := controller.SubPackageFS(artifactFS, pd.Spec.Path)
 	if err != nil {
-		return components.DiffView{Error: err.Error()}
+		s.logger.ErrorContext(ctx, "ui live diff failed opening package path",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"path", pd.Spec.Path,
+			"error", err,
+		)
+		return components.DiffView{Error: "invalid package path configured on deployment; check controller logs"}
 	}
 
 	pkg, err := pkgmodel.LoadPackageFromFS(pkgFS)
 	if err != nil {
-		return components.DiffView{Error: fmt.Sprintf("loading Kpt package: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed loading kpt package",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "failed to load Kpt package; check controller logs"}
 	}
 
-	decrypter, cleanupDec, err := s.loadDeploymentDecrypter(ctx, pd)
+	decrypter, cleanupDec, err := controller.LoadDeploymentDecrypter(ctx, s.apiReader, pd, s.globalSecretNamespace)
 	if err != nil {
-		return components.DiffView{Error: fmt.Sprintf("loading decryption key: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed loading decryption key",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "failed to load decryption credentials; check controller logs"}
 	}
 	defer cleanupDec()
 
-	overrides, err := decodeConfigOverrides(pd.Spec.ConfigOverrides)
+	overrides, err := controller.ParseConfigOverrides(pd.Spec.ConfigOverrides)
 	if err != nil {
-		return components.DiffView{Error: fmt.Sprintf("parsing configOverrides: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed parsing config overrides",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "invalid configOverrides on deployment; check controller logs"}
 	}
 
 	runner := s.runner
 	if runner == nil {
 		runner = pipeline.New()
 	}
-	runRes, err := runner.Run(ctx, pkg, pipeline.RunOptions{
+	runCtx := controller.WithDeploymentNamespace(ctx, pd.Namespace)
+	runRes, err := runner.Run(runCtx, pkg, pipeline.RunOptions{
 		Overrides: overrides,
 		Decrypter: decrypter,
 	})
 	if err != nil {
-		return components.DiffView{Error: fmt.Sprintf("running Kpt pipeline: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed executing kpt pipeline",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "Kpt pipeline execution failed; check controller logs"}
 	}
 
 	rendered := pkgmodel.StripLocalConfig(runRes.Items)
-	statusStore := inventory.NewStatusStore(toApplyInventory(pd.Status.Inventory), nil)
+	statusStore := inventory.NewStatusStore(controller.ToInventoryEntries(pd.Status.Inventory), nil)
 	engine := apply.NewEngine(s.applyClient)
 
 	report, err := engine.Diff(ctx, rendered, apply.Options{
@@ -95,7 +120,12 @@ func (s *Server) computeDeploymentDiff(
 		Decrypter:        decrypter,
 	})
 	if err != nil {
-		return components.DiffView{Error: fmt.Sprintf("running live SSA dry-run diff: %v", err)}
+		s.logger.ErrorContext(ctx, "ui live diff failed executing ssa dry-run",
+			"namespace", pd.Namespace,
+			"name", pd.Name,
+			"error", err,
+		)
+		return components.DiffView{Error: "live Server-Side Apply dry-run failed; check controller logs"}
 	}
 
 	entries := make([]components.DiffEntryView, 0, len(report.Created)+len(report.Updated)+len(report.Pruned))
@@ -119,136 +149,36 @@ func (s *Server) computeDeploymentDiff(
 }
 
 func toDiffEntryView(e apply.DiffEntry) components.DiffEntryView {
-	rawLines := strings.Split(strings.TrimSuffix(e.UnifiedDiff, "\n"), "\n")
-	lines := make([]components.DiffLine, 0, len(rawLines))
-	for _, line := range rawLines {
-		if line == "" && len(rawLines) == 1 {
-			continue
-		}
-		class := ""
-		switch {
-		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ "):
-			class = "kiln-diff-hdr"
-		case strings.HasPrefix(line, "+"):
-			class = "kiln-diff-add"
-		case strings.HasPrefix(line, "-"):
-			class = "kiln-diff-del"
-		}
-		lines = append(lines, components.DiffLine{Class: class, Text: line})
-	}
 	return components.DiffEntryView{
 		Kind:      e.Kind,
 		Namespace: e.Namespace,
 		Name:      e.Name,
 		Action:    e.Action.String(),
-		Lines:     lines,
+		Lines:     parseUnifiedDiffLines(e.UnifiedDiff),
 	}
 }
 
-func (s *Server) loadDeploymentDecrypter(
-	ctx context.Context,
-	pd *kilnv1alpha1.PackageDeployment,
-) (secrets.Decrypter, func(), error) {
-	if pd.Spec.Decryption == nil {
-		return nil, func() {}, nil
+func parseUnifiedDiffLines(raw string) []components.DiffLine {
+	trimmed := strings.TrimRight(raw, "\n")
+	if trimmed == "" {
+		return nil
 	}
-	if !strings.EqualFold(pd.Spec.Decryption.Provider, "sops") {
-		return nil, func() {}, fmt.Errorf("unsupported decryption provider %q", pd.Spec.Decryption.Provider)
-	}
-	if pd.Spec.Decryption.SecretRef == nil || pd.Spec.Decryption.SecretRef.Name == "" {
-		return nil, func() {}, fmt.Errorf("decryption.secretRef.name is required")
-	}
-
-	reader := s.apiReader
-	if reader == nil {
-		reader = s.client
-	}
-	var sec corev1.Secret
-	if err := reader.Get(ctx, types.NamespacedName{
-		Namespace: pd.Namespace,
-		Name:      pd.Spec.Decryption.SecretRef.Name,
-	}, &sec); err != nil {
-		return nil, func() {}, fmt.Errorf("reading decryption secret: %w", err)
-	}
-
-	var keyBuf []byte
-	for k, v := range sec.Data {
-		if strings.HasSuffix(k, ".agekey") || k == "keys.txt" || strings.Contains(string(v), "AGE-SECRET-KEY-") {
-			keyBuf = append(keyBuf, v...)
-			keyBuf = append(keyBuf, '\n')
+	rawLines := strings.Split(trimmed, "\n")
+	lines := make([]components.DiffLine, 0, len(rawLines))
+	for _, line := range rawLines {
+		cls := "diff-ctx"
+		switch {
+		case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"), strings.HasPrefix(line, "@@"):
+			cls = "diff-meta"
+		case strings.HasPrefix(line, "+"):
+			cls = "diff-add"
+		case strings.HasPrefix(line, "-"):
+			cls = "diff-del"
 		}
-	}
-	for _, v := range sec.Data {
-		secrets.ZeroBytes(v)
-	}
-
-	cleanup := func() {
-		secrets.ZeroBytes(keyBuf)
-	}
-	if len(keyBuf) == 0 {
-		cleanup()
-		return nil, func() {}, fmt.Errorf("secret %s/%s has no age private keys", pd.Namespace, pd.Spec.Decryption.SecretRef.Name)
-	}
-
-	dec, err := sops.NewAgeDecrypterFromKeyBytes(keyBuf)
-	if err != nil {
-		cleanup()
-		return nil, func() {}, err
-	}
-	return dec, cleanup, nil
-}
-
-func openSubPackageFS(root fs.FS, rawPath string) (fs.FS, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "." || trimmed == "./" || trimmed == "/" {
-		return root, nil
-	}
-	cleaned := strings.TrimPrefix(path.Clean(strings.TrimPrefix(trimmed, "./")), "/")
-	if cleaned == "" || cleaned == "." {
-		return root, nil
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, fmt.Errorf("invalid spec.path %q", rawPath)
-	}
-	sub, err := fs.Sub(root, cleaned)
-	if err != nil {
-		return nil, fmt.Errorf("opening package path %q: %w", cleaned, err)
-	}
-	return sub, nil
-}
-
-func decodeConfigOverrides(specs []kilnv1alpha1.ConfigOverrideSpec) ([]pkgmodel.ConfigOverride, error) {
-	out := make([]pkgmodel.ConfigOverride, 0, len(specs))
-	for _, spec := range specs {
-		patchMap := map[string]any{}
-		if len(spec.Patch.Raw) > 0 {
-			if err := sigsyaml.Unmarshal(spec.Patch.Raw, &patchMap); err != nil {
-				return nil, fmt.Errorf("unmarshaling override for %s/%s: %w", spec.Kind, spec.Name, err)
-			}
-		}
-		out = append(out, pkgmodel.ConfigOverride{
-			APIVersion: spec.APIVersion,
-			Kind:       spec.Kind,
-			Name:       spec.Name,
-			Namespace:  spec.Namespace,
-			Patch:      patchMap,
+		lines = append(lines, components.DiffLine{
+			Class: cls,
+			Text:  line,
 		})
 	}
-	return out, nil
-}
-
-func toApplyInventory(in []kilnv1alpha1.InventoryEntry) []inventory.Entry {
-	out := make([]inventory.Entry, 0, len(in))
-	for _, e := range in {
-		out = append(out, inventory.Entry{
-			Group:     e.Group,
-			Version:   e.Version,
-			Kind:      e.Kind,
-			Namespace: e.Namespace,
-			Name:      e.Name,
-			Wave:      e.Wave,
-			SpecHash:  e.SpecHash,
-		})
-	}
-	return out
+	return lines
 }

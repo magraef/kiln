@@ -18,7 +18,7 @@ import (
 // (including rl.Results) to stdout before returning the processor error. Returning
 // rl.Results when any Error-severity result is present ensures structured results are
 // emitted on stdout AND the container exits non-zero per the KRM Functions Specification.
-func Wrap(p framework.ResourceListProcessor) framework.ResourceListProcessor {
+func Wrap(p framework.ResourceListProcessor) framework.ResourceListProcessorFunc {
 	return framework.ResourceListProcessorFunc(func(rl *framework.ResourceList) error {
 		if p == nil {
 			return fmt.Errorf("standalone: nil resource list processor")

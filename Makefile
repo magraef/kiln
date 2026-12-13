@@ -6,7 +6,7 @@ LDFLAGS := -s -w \
 	-X github.com/magraef/kiln/internal/version.Commit=$(COMMIT) \
 	-X github.com/magraef/kiln/internal/version.Date=$(DATE)
 
-.PHONY: build build-fn templ ui-dev ui-preview test test-integration vet fmt check
+.PHONY: build build-fn clean templ ui-dev ui-preview test test-integration vet fmt fmt-check tidy-check lint check
 
 templ:
 	templ generate -path ./internal/ui/components
@@ -26,6 +26,9 @@ build-fn:
 	go build -trimpath -ldflags "-s -w" -o bin/kiln-fn-pod-checksum ./cmd/kiln-fn/pod-checksum
 	go build -trimpath -ldflags "-s -w" -o bin/kiln-fn-validate-features ./cmd/kiln-fn/validate-features
 
+clean:
+	rm -rf bin/ dist/
+
 test:
 	go test -race ./...
 
@@ -38,4 +41,13 @@ vet:
 fmt:
 	gofmt -s -w .
 
-check: fmt vet test build
+fmt-check:
+	@test -z "$$(gofmt -s -l api cmd deploy internal test)" || (echo "Unformatted files:"; gofmt -s -l api cmd deploy internal test; exit 1)
+
+tidy-check:
+	go mod tidy -diff
+
+lint:
+	golangci-lint run ./...
+
+check: fmt-check tidy-check vet test build

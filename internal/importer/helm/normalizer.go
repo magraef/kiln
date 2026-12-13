@@ -419,7 +419,7 @@ func detectAndMarkPodChecksum(node *yaml.RNode) bool {
 
 func shouldSynthesizeNamespace(ns string, resources map[ResourceKey]*yaml.RNode) bool {
 	trimmed := strings.TrimSpace(ns)
-	if trimmed == "" || trimmed == "default" || trimmed == "kube-system" || trimmed == "kube-public" {
+	if trimmed == "" || trimmed == "default" || trimmed == "kube-system" || trimmed == "kube-public" || trimmed == "kube-node-lease" {
 		return false
 	}
 	nsKey := ResourceKey{Kind: "Namespace", Name: trimmed}
@@ -428,69 +428,15 @@ func shouldSynthesizeNamespace(ns string, resources map[ResourceKey]*yaml.RNode)
 }
 
 func buildNamespaceNode(ns string) (*yaml.RNode, ResourceKey, error) {
-	manifest := fmt.Sprintf("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n", ns)
-	node, err := yaml.Parse(manifest)
+	node, key, err := importer.BuildNamespaceNode(ns)
 	if err != nil {
-		return nil, ResourceKey{}, fmt.Errorf("synthesizing namespace %q: %w", ns, err)
+		return nil, ResourceKey{}, err
 	}
-	return node, ResourceKey{Kind: "Namespace", Name: ns}, nil
+	return node, ResourceKey{Group: key.Group, Kind: key.Kind, Namespace: key.Namespace, Name: key.Name}, nil
 }
 
 func canonicalizeTopLevelOrder(node *yaml.RNode) {
-	if node == nil || node.YNode() == nil || node.YNode().Kind != yaml.MappingNode {
-		return
-	}
-
-	priority := map[string]int{
-		"apiVersion": 1,
-		"kind":       2,
-		"metadata":   3,
-		"type":       4,
-		"spec":       5,
-		"data":       6,
-		"stringData": 7,
-		"binaryData": 8,
-		"rules":      9,
-		"roleRef":    10,
-		"subjects":   11,
-	}
-
-	content := node.YNode().Content
-	type kvPair struct {
-		kNode *yaml.Node
-		vNode *yaml.Node
-		key   string
-		rank  int
-		orig  int
-	}
-	pairs := make([]kvPair, 0, len(content)/2)
-	for i := 0; i+1 < len(content); i += 2 {
-		k := content[i].Value
-		r, ok := priority[k]
-		if !ok {
-			r = 100
-		}
-		pairs = append(pairs, kvPair{
-			kNode: content[i],
-			vNode: content[i+1],
-			key:   k,
-			rank:  r,
-			orig:  i,
-		})
-	}
-
-	sort.SliceStable(pairs, func(i, j int) bool {
-		if pairs[i].rank != pairs[j].rank {
-			return pairs[i].rank < pairs[j].rank
-		}
-		return pairs[i].key < pairs[j].key
-	})
-
-	rebuilt := make([]*yaml.Node, 0, len(content))
-	for _, p := range pairs {
-		rebuilt = append(rebuilt, p.kNode, p.vNode)
-	}
-	node.YNode().Content = rebuilt
+	importer.CanonicalizeTopLevelOrder(node)
 }
 
 // NodeToMap decodes an RNode into a plain map[string]any for structural diffing and templating.
@@ -532,10 +478,5 @@ func splitCSVLower(raw string) []string {
 }
 
 func sortedStringKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return importer.SortedKeys(m)
 }

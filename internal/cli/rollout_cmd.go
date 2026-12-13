@@ -70,19 +70,22 @@ func newRolloutHistoryCommand(
 				return err
 			}
 
-			pd, err := getPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
+			pd, err := fetchPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
 			if err != nil {
 				return err
 			}
 
 			if strings.EqualFold(strings.TrimSpace(outputFormat), "json") {
+				history := pd.Status.History
+				if history == nil {
+					history = []kilnv1alpha1.RolloutHistoryEntry{}
+				}
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
-				return enc.Encode(pd.Status.History)
+				return enc.Encode(history)
 			}
 
-			printRolloutHistory(cmd.OutOrStdout(), pd)
-			return nil
+			return printRolloutHistory(cmd.OutOrStdout(), pd)
 		},
 	}
 
@@ -113,7 +116,7 @@ func newRolloutUndoCommand(
 				return err
 			}
 
-			pd, err := getPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
+			pd, err := fetchPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
 			if err != nil {
 				return err
 			}
@@ -199,7 +202,7 @@ func newRolloutResumeCommand(
 				return err
 			}
 
-			pd, err := getPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
+			pd, err := fetchPackageDeployment(cmd.Context(), applyClient.Dynamic, ns, name)
 			if err != nil {
 				return err
 			}
@@ -252,18 +255,18 @@ func newRolloutResumeCommand(
 	return cmd
 }
 
-func getPackageDeployment(
+func fetchPackageDeployment(
 	ctx context.Context,
 	dyn dynamic.Interface,
 	namespace, name string,
 ) (*kilnv1alpha1.PackageDeployment, error) {
 	u, err := dyn.Resource(packageDeploymentGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("getting PackageDeployment %s/%s: %w", namespace, name, err)
+		return nil, fmt.Errorf("fetching package deployment %s/%s: %w", namespace, name, err)
 	}
 	var pd kilnv1alpha1.PackageDeployment
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &pd); err != nil {
-		return nil, fmt.Errorf("decoding PackageDeployment %s/%s: %w", namespace, name, err)
+		return nil, fmt.Errorf("decoding package deployment %s/%s: %w", namespace, name, err)
 	}
 	return &pd, nil
 }
@@ -271,7 +274,7 @@ func getPackageDeployment(
 func selectRollbackTarget(pd *kilnv1alpha1.PackageDeployment, rawTarget string) (kilnv1alpha1.RolloutHistoryEntry, error) {
 	history := pd.Status.History
 	if len(history) == 0 {
-		return kilnv1alpha1.RolloutHistoryEntry{}, fmt.Errorf("PackageDeployment %s/%s has no successful rollouts in status.history", pd.Namespace, pd.Name)
+		return kilnv1alpha1.RolloutHistoryEntry{}, fmt.Errorf("package deployment %s/%s has no successful rollouts in status.history", pd.Namespace, pd.Name)
 	}
 
 	target := strings.TrimSpace(rawTarget)
@@ -292,7 +295,7 @@ func selectRollbackTarget(pd *kilnv1alpha1.PackageDeployment, rawTarget string) 
 				return entry, nil
 			}
 		}
-		return kilnv1alpha1.RolloutHistoryEntry{}, fmt.Errorf("PackageDeployment %s/%s has no earlier rollout in status.history to rollback to", pd.Namespace, pd.Name)
+		return kilnv1alpha1.RolloutHistoryEntry{}, fmt.Errorf("package deployment %s/%s has no earlier rollout in status.history to rollback to", pd.Namespace, pd.Name)
 	}
 
 	// Support 1-based history index (e.g. "2" or "#2").
@@ -342,7 +345,7 @@ func waitForRolloutReconcile(
 	defer ticker.Stop()
 
 	for {
-		pd, err := getPackageDeployment(waitCtx, dyn, namespace, name)
+		pd, err := fetchPackageDeployment(waitCtx, dyn, namespace, name)
 		if err != nil {
 			return err
 		}
@@ -366,14 +369,14 @@ func waitForRolloutReconcile(
 	}
 }
 
-func printRolloutHistory(w io.Writer, pd *kilnv1alpha1.PackageDeployment) {
+func printRolloutHistory(w io.Writer, pd *kilnv1alpha1.PackageDeployment) error {
 	_, _ = fmt.Fprintf(w, "PackageDeployment: %s/%s\n", pd.Namespace, pd.Name)
 	if pd.Spec.PinnedRevision != nil && pd.Spec.PinnedRevision.Revision != "" {
 		_, _ = fmt.Fprintf(w, "Pinned Revision:   %s\n", pd.Spec.PinnedRevision.Revision)
 	}
 	if len(pd.Status.History) == 0 {
-		_, _ = fmt.Fprintln(w, "No successful rollouts recorded in status.history yet.")
-		return
+		_, err := fmt.Fprintln(w, "No successful rollouts recorded in status.history yet.")
+		return err
 	}
 
 	isPinned := pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != ""
@@ -407,7 +410,7 @@ func printRolloutHistory(w io.Writer, pd *kilnv1alpha1.PackageDeployment) {
 			msg,
 		)
 	}
-	_ = tw.Flush()
+	return tw.Flush()
 }
 
 func effectiveRolloutNamespace(ns string) string {

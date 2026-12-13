@@ -26,6 +26,7 @@ type Event struct {
 // Broker fans out bounded, non-blocking SSE notifications without persistent storage.
 type Broker struct {
 	mu          sync.RWMutex
+	isClosed    bool
 	subscribers map[chan Event]struct{}
 }
 
@@ -40,19 +41,49 @@ func NewBroker() *Broker {
 func (b *Broker) Subscribe() (<-chan Event, func()) {
 	ch := make(chan Event, defaultSubscriberBuffer)
 	b.mu.Lock()
+	if b.isClosed {
+		b.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
+	if b.subscribers == nil {
+		b.subscribers = make(map[chan Event]struct{})
+	}
 	b.subscribers[ch] = struct{}{}
+	uiSSESubscribers.Set(float64(len(b.subscribers)))
 	b.mu.Unlock()
 
 	var once sync.Once
 	unsubscribe := func() {
 		once.Do(func() {
 			b.mu.Lock()
-			delete(b.subscribers, ch)
-			close(ch)
+			if _, exists := b.subscribers[ch]; exists {
+				delete(b.subscribers, ch)
+				close(ch)
+				uiSSESubscribers.Set(float64(len(b.subscribers)))
+			}
 			b.mu.Unlock()
 		})
 	}
 	return ch, unsubscribe
+}
+
+// Close closes all active subscriber channels so SSE handlers exit cleanly on server shutdown.
+func (b *Broker) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.isClosed {
+		return
+	}
+	b.isClosed = true
+	for ch := range b.subscribers {
+		delete(b.subscribers, ch)
+		close(ch)
+	}
+	uiSSESubscribers.Set(0)
 }
 
 // Publish broadcasts an event to all subscribers without blocking slow clients.
@@ -68,6 +99,7 @@ func (b *Broker) Publish(ev Event) {
 		case ch <- ev:
 		default:
 			// Drop if subscriber buffer is full so slow browsers cannot grow memory.
+			uiSSEDroppedEventsTotal.Inc()
 		}
 	}
 }

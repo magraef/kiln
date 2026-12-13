@@ -38,6 +38,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify go.mod tidiness
+        run: go mod tidy -diff
+
       - name: Run go vet
         run: go vet ./...
 

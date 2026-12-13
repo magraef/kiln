@@ -1,15 +1,25 @@
-# Binaries
+# Binaries & release artifacts
 /bin/
+/dist/
 /kiln
 /kilnd
+*.exe
+*.test
+
+# Dependencies & workspace
+/vendor/
+go.work.sum
 
 # Test & coverage artifacts
 *.out
 coverage.html
 
-# OS & IDE files
+# OS, IDE & local environment files
 .DS_Store
-/vendor/
+.idea/
+.vscode/
+.env*
 
+# Agent tooling
 .agents
 skills

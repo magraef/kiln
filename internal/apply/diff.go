@@ -184,7 +184,10 @@ func (e *Engine) diffSingle(
 			if normErr != nil {
 				return DiffEntry{}, inventory.Entry{}, normErr
 			}
-			invEntry, _ := inventory.EntryFromUnstructured(prepared)
+			invEntry, invErr := inventory.EntryFromUnstructured(prepared)
+			if invErr != nil {
+				return DiffEntry{}, inventory.Entry{}, fmt.Errorf("building inventory entry for %s/%s: %w", prepared.GetKind(), prepared.GetName(), invErr)
+			}
 			return DiffEntry{
 				Group:       gvk.Group,
 				Version:     gvk.Version,
@@ -292,7 +295,9 @@ func RenderSafeYAML(obj *unstructured.Unstructured) (string, error) {
 	cp := obj.DeepCopy()
 	stripServerNoise(cp)
 	if cp.GetKind() == "Secret" {
-		redactSecretData(cp)
+		if err := redactSecretData(cp); err != nil {
+			return "", fmt.Errorf("redacting secret data: %w", err)
+		}
 	}
 	raw, err := sigsyaml.Marshal(cp.Object)
 	if err != nil {
@@ -318,10 +323,13 @@ func stripServerNoise(obj *unstructured.Unstructured) {
 
 // redactSecretData replaces all Secret data/stringData values with deterministic SHA-256 hash markers
 // so plaintext secret values never appear in diff output or CI logs.
-func redactSecretData(obj *unstructured.Unstructured) {
+func redactSecretData(obj *unstructured.Unstructured) error {
 	for _, field := range []string{"data", "stringData"} {
 		rawMap, found, err := unstructured.NestedMap(obj.Object, field)
-		if err != nil || !found || len(rawMap) == 0 {
+		if err != nil {
+			return fmt.Errorf("reading secret %s: %w", field, err)
+		}
+		if !found || len(rawMap) == 0 {
 			continue
 		}
 		redacted := make(map[string]any, len(rawMap))
@@ -335,8 +343,11 @@ func redactSecretData(obj *unstructured.Unstructured) {
 			sum := sha256.Sum256([]byte(val))
 			redacted[k] = "<redacted:sha256:" + hex.EncodeToString(sum[:6]) + ">"
 		}
-		_ = unstructured.SetNestedMap(obj.Object, redacted, field)
+		if err := unstructured.SetNestedMap(obj.Object, redacted, field); err != nil {
+			return fmt.Errorf("writing redacted secret %s: %w", field, err)
+		}
 	}
+	return nil
 }
 
 func diffHeader(obj *unstructured.Unstructured) string {

@@ -110,7 +110,7 @@ func (f *ChartFetcher) fetchLocal(src ChartSource) (*LoadedChart, error) {
 		return loadFromArchiveBytes(archiveBytes, SourceArchive, "", src.Chart, "")
 	}
 
-	if err := ensureDirDependencies(src.Chart, src.BuildDependencies); err != nil {
+	if err := ensureDirDependencies(src.Chart, src.BuildDependencies, f.httpClient); err != nil {
 		return nil, err
 	}
 
@@ -190,7 +190,7 @@ func (f *ChartFetcher) fetchOCI(ctx context.Context, src ChartSource) (*LoadedCh
 		return nil, fmt.Errorf("checking context before oci pull: %w", err)
 	}
 
-	regClient, err := registry.NewClient()
+	regClient, err := registry.NewClient(registry.ClientOptHTTPClient(f.httpClient))
 	if err != nil {
 		return nil, fmt.Errorf("creating helm oci registry client: %w", err)
 	}
@@ -384,9 +384,13 @@ func (f *ChartFetcher) httpGet(ctx context.Context, targetURL string) ([]byte, e
 		return nil, fmt.Errorf("unexpected http status %d from %q", resp.StatusCode, targetURL)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	const maxChartHTTPBytes = 100 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChartHTTPBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading response body from %q: %w", targetURL, err)
+	}
+	if int64(len(body)) > maxChartHTTPBytes {
+		return nil, fmt.Errorf("response body from %q exceeds %d bytes limit", targetURL, maxChartHTTPBytes)
 	}
 	return body, nil
 }
@@ -442,7 +446,7 @@ func resolveArchiveURL(baseRepoURL, chartEntryURL string) (string, error) {
 	return base.ResolveReference(parsedEntry).String(), nil
 }
 
-func ensureDirDependencies(chartDir string, canBuild bool) error {
+func ensureDirDependencies(chartDir string, canBuild bool, httpClient *http.Client) error {
 	chrt, err := loader.LoadDir(chartDir)
 	if err != nil {
 		return fmt.Errorf("loading chart directory %q: %w", chartDir, err)
@@ -456,7 +460,7 @@ func ensureDirDependencies(chartDir string, canBuild bool) error {
 	}
 
 	settings := cli.New()
-	regClient, err := registry.NewClient()
+	regClient, err := registry.NewClient(registry.ClientOptHTTPClient(httpClient))
 	if err != nil {
 		return fmt.Errorf("initializing registry client for dependency build: %w", err)
 	}

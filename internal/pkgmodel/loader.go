@@ -403,15 +403,23 @@ func deepMergeMaps(dst, src map[string]any) map[string]any {
 	return out
 }
 
+// DeepCopyMap returns an independent deep copy of a map[string]any without requiring type assertions.
+func DeepCopyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	cp := make(map[string]any, len(m))
+	for k, val := range m {
+		cp[k] = DeepCopyValue(val)
+	}
+	return cp
+}
+
 // DeepCopyValue returns an independent deep copy of a JSON/YAML-compatible value tree.
 func DeepCopyValue(v any) any {
 	switch typed := v.(type) {
 	case map[string]any:
-		cp := make(map[string]any, len(typed))
-		for k, val := range typed {
-			cp[k] = DeepCopyValue(val)
-		}
-		return cp
+		return DeepCopyMap(typed)
 	case []any:
 		cp := make([]any, len(typed))
 		for i, val := range typed {

@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,7 +21,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlpkg "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+var _ reconcile.Reconciler = (*PackageSourceReconciler)(nil)
 
 // PackageSourceReconciler polls OCI and Git PackageSources and caches verified tar.gz artifacts by digest.
 type PackageSourceReconciler struct {
@@ -39,26 +40,34 @@ type PackageSourceReconciler struct {
 	GlobalSecretNamespace   string
 }
 
+const defaultSourceReconcileTimeout = 2 * time.Minute
+
 // Reconcile synchronizes a PackageSource with its remote OCI or Git upstream.
 func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res ctrl.Result, retErr error) {
 	start := time.Now()
+	resultLabel := "success"
 	defer func() {
-		resultLabel := "success"
 		if retErr != nil {
 			resultLabel = "error"
 		}
 		reconcileDurationSeconds.WithLabelValues("packagesource", resultLabel).Observe(time.Since(start).Seconds())
 	}()
 
+	ctx, cancel := context.WithTimeout(ctx, defaultSourceReconcileTimeout)
+	defer cancel()
+
 	var src kilnv1alpha1.PackageSource
 	if err := r.Client.Get(ctx, req.NamespacedName, &src); err != nil {
 		if apierrors.IsNotFound(err) {
+			sourceReadyGauge.DeleteLabelValues(req.Namespace, req.Name)
+			resultLabel = "noop"
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("fetching package source %s: %w", req.NamespacedName, err)
 	}
 
 	if src.Spec.Suspend {
+		resultLabel = "suspended"
 		return ctrl.Result{}, nil
 	}
 
@@ -70,6 +79,7 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	hasOCI := src.Spec.OCI != nil
 	hasGit := src.Spec.Git != nil
 	if hasOCI == hasGit {
+		resultLabel = "error"
 		err := fmt.Errorf("spec must configure exactly one of oci or git")
 		r.setCondition(&src, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "InvalidSpec", err.Error())
 		r.setCondition(&src, kilnv1alpha1.ConditionStalled, metav1.ConditionTrue, "InvalidSpec", err.Error())
@@ -77,14 +87,30 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if requestedAt != "" {
 			src.Status.LastHandledReconcileAt = requestedAt
 		}
-		_ = r.Client.Status().Update(ctx, &src)
+		sourceReadyGauge.WithLabelValues(src.Namespace, src.Name).Set(0)
+		if r.Logger != nil {
+			r.Logger.ErrorContext(ctx, "package source spec invalid",
+				"namespace", src.Namespace,
+				"name", src.Name,
+				"error", err,
+			)
+		}
+		if statusErr := r.Client.Status().Update(ctx, &src); statusErr != nil {
+			return ctrl.Result{}, fmt.Errorf("updating invalid spec status on %s: %w", req.NamespacedName, statusErr)
+		}
 		r.emitEvent(&src, corev1.EventTypeWarning, "InvalidSpec", err.Error())
 		return ctrl.Result{}, nil
 	}
 
 	if requestedAt != "" && requestedAt != src.Status.LastHandledReconcileAt {
 		r.setCondition(&src, kilnv1alpha1.ConditionReconciling, metav1.ConditionTrue, "Reconciling", "refreshing package source")
-		_ = r.Client.Status().Update(ctx, &src)
+		if statusErr := r.Client.Status().Update(ctx, &src); statusErr != nil && r.Logger != nil {
+			r.Logger.WarnContext(ctx, "failed updating reconciling status on package source",
+				"namespace", src.Namespace,
+				"name", src.Name,
+				"error", statusErr,
+			)
+		}
 	}
 
 	var (
@@ -100,13 +126,29 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if err != nil {
+		resultLabel = "error"
 		r.setCondition(&src, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "FetchFailed", err.Error())
 		r.setCondition(&src, kilnv1alpha1.ConditionReconciling, metav1.ConditionFalse, "FetchFailed", err.Error())
 		src.Status.ObservedGeneration = src.Generation
 		if requestedAt != "" {
 			src.Status.LastHandledReconcileAt = requestedAt
 		}
-		_ = r.Client.Status().Update(ctx, &src)
+		sourceReadyGauge.WithLabelValues(src.Namespace, src.Name).Set(0)
+		if r.Logger != nil {
+			r.Logger.ErrorContext(ctx, "package source reconciliation failed",
+				"namespace", src.Namespace,
+				"name", src.Name,
+				"reason", "FetchFailed",
+				"error", err,
+			)
+		}
+		if statusErr := r.Client.Status().Update(ctx, &src); statusErr != nil && r.Logger != nil {
+			r.Logger.WarnContext(ctx, "failed updating error status on package source",
+				"namespace", src.Namespace,
+				"name", src.Name,
+				"error", statusErr,
+			)
+		}
 		r.emitEvent(&src, corev1.EventTypeWarning, "FetchFailed", err.Error())
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
@@ -124,12 +166,13 @@ func (r *PackageSourceReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	r.setCondition(&src, kilnv1alpha1.ConditionReconciling, metav1.ConditionFalse, "ArtifactReady", "")
 
 	if err := r.Client.Status().Update(ctx, &src); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("updating ready status on package source %s: %w", req.NamespacedName, err)
 	}
+	sourceReadyGauge.WithLabelValues(src.Namespace, src.Name).Set(1)
 	if changed {
 		r.emitEvent(&src, corev1.EventTypeNormal, "ArtifactUpdated", msg)
 		if r.Logger != nil {
-			r.Logger.Info("updated package source artifact",
+			r.Logger.InfoContext(ctx, "updated package source artifact",
 				"source", req.NamespacedName.String(),
 				"revision", src.Status.Artifact.Revision,
 				"digest", src.Status.Artifact.Digest,
@@ -339,7 +382,7 @@ func loadSourceCredentials(
 	// Support standard Kubernetes dockerconfigjson Secrets for OCI registries.
 	if creds.username == "" && creds.password == "" && creds.token == "" {
 		if rawDockerCfg, ok := sec.Data[corev1.DockerConfigJsonKey]; ok && len(rawDockerCfg) > 0 {
-			creds.username, creds.password = parseDockerConfigAuth(rawDockerCfg, targetRegistry)
+			creds.username, creds.password = oci.ParseDockerConfigAuth(rawDockerCfg, targetRegistry)
 		}
 	}
 
@@ -385,59 +428,6 @@ func truncateSummary(raw string, maxRunes int) string {
 		return trimmed
 	}
 	return ""
-}
-
-func parseDockerConfigAuth(raw []byte, targetRegistry string) (string, string) {
-	var parsed struct {
-		Auths map[string]struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-			Auth     string `json:"auth"`
-		} `json:"auths"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", ""
-	}
-
-	extract := func(entry struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		Auth     string `json:"auth"`
-	}) (string, string) {
-		if entry.Username != "" || entry.Password != "" {
-			return entry.Username, entry.Password
-		}
-		if entry.Auth != "" {
-			decoded, err := base64.StdEncoding.DecodeString(entry.Auth)
-			if err == nil {
-				defer secrets.ZeroBytes(decoded)
-				if u, p, ok := strings.Cut(string(decoded), ":"); ok {
-					return u, p
-				}
-			}
-		}
-		return "", ""
-	}
-
-	// Prefer exact or host-matching registry entry first.
-	if targetRegistry != "" {
-		for host, entry := range parsed.Auths {
-			normHost := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
-			normHost = strings.TrimSuffix(strings.SplitN(normHost, "/", 2)[0], "/")
-			if strings.EqualFold(normHost, targetRegistry) {
-				if u, p := extract(entry); u != "" || p != "" {
-					return u, p
-				}
-			}
-		}
-	}
-
-	for _, entry := range parsed.Auths {
-		if u, p := extract(entry); u != "" || p != "" {
-			return u, p
-		}
-	}
-	return "", ""
 }
 
 func resolveOCIReference(

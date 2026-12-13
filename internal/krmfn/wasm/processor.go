@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -16,6 +17,11 @@ import (
 )
 
 // Processor executes a compiled WASI KRM function against a framework.ResourceList.
+var (
+	_ io.Writer    = (*boundedBuffer)(nil)
+	_ fmt.Stringer = (*boundedBuffer)(nil)
+)
+
 type Processor struct {
 	image        string
 	digest       string
@@ -106,8 +112,7 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 
 	var exitCode uint32
 	if instErr != nil {
-		var exitErr *sys.ExitError
-		if errors.As(instErr, &exitErr) {
+		if exitErr, ok := errors.AsType[*sys.ExitError](instErr); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
 			outcome := "error"
@@ -124,7 +129,7 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 	if len(outBytes) == 0 {
 		if exitCode != 0 {
 			observeExecution(p.image, "error", time.Since(start))
-			return fmt.Errorf("wasm: function %q exited with code %d: %s", p.image, exitCode, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("wasm: function %q exited with code %d: %s", p.image, exitCode, truncateStderr(stderr.String()))
 		}
 		observeExecution(p.image, "success", time.Since(start))
 		return nil
@@ -134,7 +139,7 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 	if parseErr != nil {
 		observeExecution(p.image, "error", time.Since(start))
 		if exitCode != 0 {
-			return fmt.Errorf("wasm: function %q exited with code %d (%v): %s", p.image, exitCode, parseErr, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("wasm: function %q exited with code %d (%w): %s", p.image, exitCode, parseErr, truncateStderr(stderr.String()))
 		}
 		return fmt.Errorf("wasm: parsing output ResourceList from %q: %w", p.image, parseErr)
 	}
@@ -158,7 +163,7 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 			return nil
 		}
 		observeExecution(p.image, "error", time.Since(start))
-		return fmt.Errorf("wasm: function %q exited with code %d: %s", p.image, exitCode, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("wasm: function %q exited with code %d: %s", p.image, exitCode, truncateStderr(stderr.String()))
 	}
 
 	if hasErrorResult {
@@ -167,6 +172,16 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 		observeExecution(p.image, "success", time.Since(start))
 	}
 	return nil
+}
+
+const maxStderrInErrorBytes = 2048
+
+func truncateStderr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= maxStderrInErrorBytes {
+		return trimmed
+	}
+	return trimmed[:maxStderrInErrorBytes] + "... (truncated)"
 }
 
 type redactedSecret struct {
