@@ -18,24 +18,37 @@ import (
 // ClientProvider constructs an OCI client for pulling a remote WASM artifact.
 type ClientProvider func(ctx context.Context, image string) (*oci.Client, error)
 
+// ResolvedSource carries per-image trust settings and an authenticated OCI client
+// resolved dynamically (for example from a Kubernetes FunctionSource CRD).
+type ResolvedSource struct {
+	Client       *oci.Client
+	SecretPolicy SecretPolicy
+}
+
+// SourceAuthorizer dynamically authorizes a remote WASM image URI and returns
+// its configured OCI client and optional SecretPolicy override.
+type SourceAuthorizer func(ctx context.Context, image string) (*ResolvedSource, error)
+
 // ResolverOptions configures a WASM KRM function Resolver.
 type ResolverOptions struct {
-	Policy         Policy
-	CacheDir       string
-	LocalMap       map[string]string // image (or normalized base) -> local .wasm file path
-	ClientProvider ClientProvider
-	Logger         *slog.Logger
+	Policy           Policy
+	CacheDir         string
+	LocalMap         map[string]string // image (or normalized base) -> local .wasm file path
+	ClientProvider   ClientProvider
+	SourceAuthorizer SourceAuthorizer
+	Logger           *slog.Logger
 }
 
 // Resolver implements registry.Resolver by resolving Kptfile function images to
 // sandboxed wazero Processors backed by local --wasm-map files or OCI WASM artifacts.
 type Resolver struct {
-	policy         Policy
-	runtime        *Runtime
-	cacheDir       string
-	localMap       map[string]string
-	clientProvider ClientProvider
-	logger         *slog.Logger
+	policy           Policy
+	runtime          *Runtime
+	cacheDir         string
+	localMap         map[string]string
+	clientProvider   ClientProvider
+	sourceAuthorizer SourceAuthorizer
+	logger           *slog.Logger
 
 	mu       sync.Mutex
 	inflight map[string]*pullCall
@@ -76,13 +89,14 @@ func NewResolver(ctx context.Context, opts ResolverOptions) (*Resolver, error) {
 	}
 
 	return &Resolver{
-		policy:         policy,
-		runtime:        rt,
-		cacheDir:       opts.CacheDir,
-		localMap:       localMap,
-		clientProvider: cp,
-		logger:         logger,
-		inflight:       map[string]*pullCall{},
+		policy:           policy,
+		runtime:          rt,
+		cacheDir:         opts.CacheDir,
+		localMap:         localMap,
+		clientProvider:   cp,
+		sourceAuthorizer: opts.SourceAuthorizer,
+		logger:           logger,
+		inflight:         map[string]*pullCall{},
 	}, nil
 }
 
@@ -112,17 +126,34 @@ func (r *Resolver) ResolveContext(ctx context.Context, image string) (registry.C
 		return NewProcessor(r.runtime, image, digest, raw), nil
 	}
 
-	if err := r.policy.CheckImage(image); err != nil {
-		r.logger.Warn("wasm function denied by policy", "image", image, "reason", err.Error())
-		observeExecution(image, "policy_denied", 0)
-		return nil, err
+	var (
+		clientOverride *oci.Client
+		secretPolicy   SecretPolicy
+	)
+	if r.sourceAuthorizer != nil {
+		resolved, err := r.sourceAuthorizer(ctx, image)
+		if err != nil {
+			r.logger.Warn("wasm function denied by source authorizer", "image", image, "reason", err.Error())
+			observeExecution(image, "policy_denied", 0)
+			return nil, err
+		}
+		if resolved != nil {
+			clientOverride = resolved.Client
+			secretPolicy = resolved.SecretPolicy
+		}
+	} else {
+		if err := r.policy.CheckImage(image); err != nil {
+			r.logger.Warn("wasm function denied by policy", "image", image, "reason", err.Error())
+			observeExecution(image, "policy_denied", 0)
+			return nil, err
+		}
 	}
 
-	digest, wasmBytes, err := r.pullWithCache(ctx, image)
+	digest, wasmBytes, err := r.pullWithCache(ctx, image, clientOverride)
 	if err != nil {
 		return nil, err
 	}
-	return NewProcessor(r.runtime, image, digest, wasmBytes), nil
+	return NewProcessor(r.runtime, image, digest, wasmBytes).WithSecretPolicy(secretPolicy), nil
 }
 
 func (r *Resolver) lookupLocal(image string) (string, bool) {
@@ -139,7 +170,7 @@ func (r *Resolver) lookupLocal(image string) (string, bool) {
 	return "", false
 }
 
-func (r *Resolver) pullWithCache(ctx context.Context, image string) (string, []byte, error) {
+func (r *Resolver) pullWithCache(ctx context.Context, image string, clientOverride *oci.Client) (string, []byte, error) {
 	// If pinned by @sha256:<hex>, check L2 disk blob cache before making any network request.
 	if pinnedHex := extractPinnedDigestHex(image); pinnedHex != "" && r.cacheDir != "" {
 		blobPath := filepath.Join(r.cacheDir, "wasm-blobs", pinnedHex)
@@ -166,7 +197,15 @@ func (r *Resolver) pullWithCache(ctx context.Context, image string) (string, []b
 	r.inflight[image] = call
 	r.mu.Unlock()
 
-	client, err := r.clientProvider(ctx, image)
+	var (
+		client *oci.Client
+		err    error
+	)
+	if clientOverride != nil {
+		client = clientOverride
+	} else {
+		client, err = r.clientProvider(ctx, image)
+	}
 	if err == nil {
 		var pulled *oci.PullWasmResult
 		pulled, err = client.PullWasm(ctx, image, r.policy.MaxWasmBytes)

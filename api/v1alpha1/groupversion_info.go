@@ -46,6 +46,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&PackageSourceList{},
 		&PackageDeployment{},
 		&PackageDeploymentList{},
+		&FunctionSource{},
+		&FunctionSourceList{},
 	)
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil

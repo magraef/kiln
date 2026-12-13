@@ -121,6 +121,17 @@ func (p Policy) Normalize() Policy {
 
 var pinnedDigestRe = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
 
+// HasPinnedDigest reports whether image ends with an immutable @sha256:<64-hex> digest.
+func HasPinnedDigest(image string) bool {
+	return pinnedDigestRe.MatchString(strings.TrimPrefix(strings.TrimSpace(image), "oci://"))
+}
+
+// MatchImageGlob reports whether image matches a registry/repository glob pattern
+// (such as "ghcr.io/acme/kiln-fn/*" or "*").
+func MatchImageGlob(pattern, image string) bool {
+	return matchImageGlob(strings.TrimSpace(pattern), strings.TrimPrefix(strings.TrimSpace(image), "oci://"))
+}
+
 // CheckImage verifies whether a remote WASM OCI image reference satisfies trust policy.
 func (p Policy) CheckImage(image string) error {
 	if !p.Enabled {

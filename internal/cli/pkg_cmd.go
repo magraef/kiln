@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/magraef/kiln/internal/config"
 	"github.com/magraef/kiln/internal/pkgmodel"
 	"github.com/magraef/kiln/internal/source/oci"
 	"github.com/spf13/cobra"
@@ -47,6 +48,14 @@ func newPkgPushCommand() *cobra.Command {
 			pkgName := pkg.Kptfile.Metadata.Name
 			if pkgName == "" {
 				pkgName = filepath.Base(pkgDir)
+			}
+
+			if username == "" && password == "" && token == "" {
+				if cfg, cfgErr := config.Load(); cfgErr == nil {
+					if parsedRef, refErr := oci.ParseReference(rawRef); refErr == nil {
+						username, password, token = oci.ResolveLocalCredentials(cmd.Context(), parsedRef.Registry, cfg.ResolveDockerConfigPath())
+					}
+				}
 			}
 
 			client := oci.NewClient(oci.ClientOptions{
@@ -101,6 +110,14 @@ func newPkgPullCommand() *cobra.Command {
 			rawRef := args[0]
 			if outDir == "" {
 				return fmt.Errorf("--output (-o) directory is required")
+			}
+
+			if username == "" && password == "" && token == "" {
+				if cfg, cfgErr := config.Load(); cfgErr == nil {
+					if parsedRef, refErr := oci.ParseReference(rawRef); refErr == nil {
+						username, password, token = oci.ResolveLocalCredentials(cmd.Context(), parsedRef.Registry, cfg.ResolveDockerConfigPath())
+					}
+				}
 			}
 
 			client := oci.NewClient(oci.ClientOptions{

@@ -17,10 +17,11 @@ import (
 
 // Processor executes a compiled WASI KRM function against a framework.ResourceList.
 type Processor struct {
-	image     string
-	digest    string
-	wasmBytes []byte
-	runtime   *Runtime
+	image        string
+	digest       string
+	wasmBytes    []byte
+	runtime      *Runtime
+	secretPolicy SecretPolicy
 }
 
 // NewProcessor constructs a ContextProcessor backed by runtime for the given WASM bytes.
@@ -33,6 +34,14 @@ func NewProcessor(rt *Runtime, image, digest string, wasmBytes []byte) *Processo
 	}
 }
 
+// WithSecretPolicy overrides the runtime's default SecretPolicy for this Processor.
+func (p *Processor) WithSecretPolicy(sp SecretPolicy) *Processor {
+	if sp != "" {
+		p.secretPolicy = sp
+	}
+	return p
+}
+
 // ProcessContext implements registry.ContextProcessor.
 func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceList) error {
 	if rl == nil {
@@ -40,9 +49,13 @@ func (p *Processor) ProcessContext(ctx context.Context, rl *framework.ResourceLi
 	}
 	start := time.Now()
 	policy := p.runtime.Policy()
+	effectiveSecretPolicy := policy.SecretPolicy
+	if p.secretPolicy != "" {
+		effectiveSecretPolicy = p.secretPolicy
+	}
 
 	// Enforce SOPS / Kubernetes Secret boundary protection before serializing ResourceList.
-	filteredItems, redactedSecrets, err := applySecretPolicy(rl.Items, policy.SecretPolicy)
+	filteredItems, redactedSecrets, err := applySecretPolicy(rl.Items, effectiveSecretPolicy)
 	if err != nil {
 		observeExecution(p.image, "policy_denied", time.Since(start))
 		return err

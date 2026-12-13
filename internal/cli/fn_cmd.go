@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/magraef/kiln/internal/config"
 	"github.com/magraef/kiln/internal/source/oci"
 	"github.com/spf13/cobra"
 )
@@ -167,6 +168,7 @@ func newFnPushCommand() *cobra.Command {
 				return fmt.Errorf("reading wasm file %q: %w", wasmPath, err)
 			}
 
+			user := strings.TrimSpace(username)
 			var password, token string
 			if strings.TrimSpace(passwordEnv) != "" {
 				password = strings.TrimSpace(os.Getenv(strings.TrimSpace(passwordEnv)))
@@ -174,10 +176,17 @@ func newFnPushCommand() *cobra.Command {
 			if strings.TrimSpace(tokenEnv) != "" {
 				token = strings.TrimSpace(os.Getenv(strings.TrimSpace(tokenEnv)))
 			}
+			if user == "" && password == "" && token == "" {
+				if cfg, cfgErr := config.Load(); cfgErr == nil {
+					if parsedRef, refErr := oci.ParseReference(ociRef); refErr == nil {
+						user, password, token = oci.ResolveLocalCredentials(cmd.Context(), parsedRef.Registry, cfg.ResolveDockerConfigPath())
+					}
+				}
+			}
 
 			client := oci.NewClient(oci.ClientOptions{
 				PlainHTTP: insecure,
-				Username:  strings.TrimSpace(username),
+				Username:  user,
 				Password:  password,
 				Token:     token,
 			})

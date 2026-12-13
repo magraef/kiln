@@ -1,0 +1,70 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: functionsources.kiln.dev
+  annotations:
+    kiln.dev/prune: disabled
+spec:
+  group: kiln.dev
+  names:
+    kind: FunctionSource
+    listKind: FunctionSourceList
+    plural: functionsources
+    singular: functionsource
+    shortNames:
+      - fnsrc
+      - fs
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Registry
+          type: string
+          jsonPath: .spec.registry
+        - name: RequireDigest
+          type: boolean
+          jsonPath: .spec.requireDigest
+        - name: Secret
+          type: string
+          jsonPath: .spec.secretRef.name
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - registry
+              properties:
+                registry:
+                  type: string
+                  minLength: 1
+                  description: Glob pattern matching allowed Kptfile WASM function image URIs (e.g. ghcr.io/acme/kiln-fn/*).
+                requireDigest:
+                  type: boolean
+                  default: true
+                  description: Require @sha256:<digest> pinning on matching WASM function images.
+                insecure:
+                  type: boolean
+                  default: false
+                  description: Allow plain HTTP connections for self-hosted dev/homelab registries.
+                secretPolicy:
+                  type: string
+                  enum: ["redact", "deny", "allow"]
+                  default: redact
+                  description: Secret handling policy across the WASM trust boundary.
+                secretRef:
+                  type: object
+                  required:
+                    - name
+                  properties:
+                    name:
+                      type: string
+                suspend:
+                  type: boolean
+                  default: false

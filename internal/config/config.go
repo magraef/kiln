@@ -21,6 +21,21 @@ const EnvConfigPath = "KILN_CONFIG"
 type Config struct {
 	SOPS SOPSConfig `json:"sops,omitempty"`
 	Git  GitConfig  `json:"git,omitempty"`
+	OCI  OCIConfig  `json:"oci,omitempty"`
+	WASM WASMConfig `json:"wasm,omitempty"`
+}
+
+// OCIConfig configures local OCI registry credential lookup for CLI commands.
+type OCIConfig struct {
+	DockerConfig string `json:"dockerConfig,omitempty"`
+}
+
+// WASMConfig configures default local CLI WASM execution settings.
+type WASMConfig struct {
+	Enabled           *bool    `json:"enabled,omitempty"`
+	AllowedRegistries []string `json:"allowedRegistries,omitempty"`
+	RequireDigest     *bool    `json:"requireDigest,omitempty"`
+	SecretPolicy      string   `json:"secretPolicy,omitempty"`
 }
 
 // SOPSConfig configures local SOPS age key resolution for CLI commands.
@@ -156,6 +171,30 @@ func (c *Config) ResolveSOPSAgeKeyFile(flagValue string) string {
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".config", "sops", "age", "keys.txt")
+	}
+	return ""
+}
+
+// ResolveDockerConfigPath returns the Docker config.json path for local OCI auth.
+// Precedence: KILN_DOCKER_CONFIG -> config.oci.dockerConfig -> $DOCKER_CONFIG/config.json -> ~/.docker/config.json.
+func (c *Config) ResolveDockerConfigPath() string {
+	if env := strings.TrimSpace(os.Getenv("KILN_DOCKER_CONFIG")); env != "" {
+		if expanded, err := ExpandHome(env); err == nil {
+			return expanded
+		}
+		return env
+	}
+	if c != nil && strings.TrimSpace(c.OCI.DockerConfig) != "" {
+		if expanded, err := ExpandHome(c.OCI.DockerConfig); err == nil {
+			return expanded
+		}
+		return c.OCI.DockerConfig
+	}
+	if dc := strings.TrimSpace(os.Getenv("DOCKER_CONFIG")); dc != "" {
+		return filepath.Join(dc, "config.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".docker", "config.json")
 	}
 	return ""
 }

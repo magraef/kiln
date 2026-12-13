@@ -57,25 +57,26 @@ func TestCLI_BootstrapDeploysKilndCRDsAndRootGitOpsResources(t *testing.T) {
 		t.Fatalf("kiln bootstrap failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
 
-	if !strings.Contains(stdout.String(), "bootstrapped kilnd in namespace kiln-system (10 resources applied)") {
+	if !strings.Contains(stdout.String(), "bootstrapped kilnd in namespace kiln-system (11 resources applied)") {
 		t.Fatalf("unexpected bootstrap output:\n%s", stdout.String())
 	}
 
 	// Verify CRDs were applied first (wave -10), Namespace before workloads, PackageSource/PackageDeployment after, and inventory ConfigMap last.
-	if len(*appliedOrder) != 11 {
-		t.Fatalf("expected 11 SSA patches (10 resources + inventory ConfigMap), got %d: %v", len(*appliedOrder), *appliedOrder)
+	if len(*appliedOrder) != 12 {
+		t.Fatalf("expected 12 SSA patches (11 resources + inventory ConfigMap), got %d: %v", len(*appliedOrder), *appliedOrder)
 	}
-	if (*appliedOrder)[0] != "CustomResourceDefinition/packagedeployments.kiln.dev" ||
-		(*appliedOrder)[1] != "CustomResourceDefinition/packagesources.kiln.dev" {
+	if (*appliedOrder)[0] != "CustomResourceDefinition/functionsources.kiln.dev" ||
+		(*appliedOrder)[1] != "CustomResourceDefinition/packagedeployments.kiln.dev" ||
+		(*appliedOrder)[2] != "CustomResourceDefinition/packagesources.kiln.dev" {
 		t.Errorf("expected CRDs applied first, got order: %v", *appliedOrder)
 	}
-	if (*appliedOrder)[2] != "Namespace/kiln-system" {
+	if (*appliedOrder)[3] != "Namespace/kiln-system" {
 		t.Errorf("expected Namespace applied right after CRDs, got order: %v", *appliedOrder)
 	}
-	if (*appliedOrder)[8] != "PackageSource/platform" || (*appliedOrder)[9] != "PackageDeployment/root" {
+	if (*appliedOrder)[9] != "PackageSource/platform" || (*appliedOrder)[10] != "PackageDeployment/root" {
 		t.Errorf("expected PackageSource and PackageDeployment applied after workloads, got order: %v", *appliedOrder)
 	}
-	if (*appliedOrder)[10] != "ConfigMap/kiln-inventory-kilnd" {
+	if (*appliedOrder)[11] != "ConfigMap/kiln-inventory-kilnd" {
 		t.Errorf("expected inventory ConfigMap saved last, got order: %v", *appliedOrder)
 	}
 

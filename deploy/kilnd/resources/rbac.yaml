@@ -16,7 +16,7 @@ metadata:
     app.kubernetes.io/part-of: kiln
 rules:
   - apiGroups: ["kiln.dev"]
-    resources: ["packagesources", "packagedeployments"]
+    resources: ["packagesources", "packagedeployments", "functionsources"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["kiln.dev"]
     resources: ["packagesources/status", "packagedeployments/status"]

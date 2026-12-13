@@ -268,17 +268,40 @@ kiln render ./packages/my-app \
   --wasm-require-digest
 ```
 
+### Local OCI Registry Authentication & `~/.kiln/config.yaml`
+
+For private or self-hosted OCI registries, `kiln render|validate|diff|apply`, `kiln fn push`, and `kiln pkg push|pull` resolve local OCI credentials automatically in this order:
+
+1. Explicit CLI flags (`--username` + `--password-env` / `--token-env` on `kiln fn push`)
+2. `KILN_OCI_TOKEN` environment variable
+3. Docker credential helpers (`credHelpers` / `credsStore` via `docker-credential-<helper> get`) and `auths` in `~/.docker/config.json` (or `KILN_DOCKER_CONFIG` / `oci.dockerConfig` in `~/.kiln/config.yaml`)
+
+You can also store default local WASM and OCI paths in `~/.kiln/config.yaml`:
+
+```yaml
+oci:
+  dockerConfig: ~/.docker/config.json
+wasm:
+  enabled: true
+  allowedRegistries:
+    - ghcr.io/my-org/kiln-fn/*
+    - zot.homelab.lan/kiln-fn/*
+  requireDigest: false
+  secretPolicy: redact
+```
+
 ---
 
 ## 7. Running in `kilnd` (GitOps Controller)
 
-In `kilnd`, WASM execution is **disabled by default** (`--wasm-enable=false`) with zero runtime memory overhead. To enable it in production, pass explicit trust-policy flags to `kilnd`:
+In `kilnd`, WASM execution is **disabled by default** (`--wasm-enable=false`) with zero runtime memory overhead. Enable the sandbox on `kilnd` and authorize registries declaratively using **`FunctionSource`** resources in `kiln-system` (no controller restarts when adding registries or rotating credentials):
+
+### 7.1 Enable WASM in `kilnd`
 
 ```yaml
 args:
   - --wasm-enable=true
-  - --wasm-allowed-registries=ghcr.io/my-org/kiln-fn/*
-  - --wasm-require-digest=true
+  - --wasm-function-namespace=kiln-system
   - --wasm-timeout=5s
   - --wasm-max-memory-mb=64
   - --wasm-max-cached-modules=32
@@ -287,13 +310,43 @@ args:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--wasm-enable` | `false` | Opt in to sandboxed WASM execution |
-| `--wasm-allowed-registries` | *(empty)* | **Required** when `--wasm-enable=true`; comma-separated globs |
-| `--wasm-require-digest` | `true` | Require immutable `@sha256:...` digest pinning |
+| `--wasm-enable` | `false` | Master kill-switch opting into sandboxed WASM execution |
+| `--wasm-function-namespace` | `--namespace`, `POD_NAMESPACE`, or `kiln-system` | Admin-controlled namespace searched for `FunctionSource` CRs |
 | `--wasm-timeout` | `5s` | Hard CPU/wall-clock deadline per invocation |
 | `--wasm-max-memory-mb` | `64` | Hard WASM linear memory cap per instance |
 | `--wasm-max-cached-modules` | `32` | Bounded L1 LRU cache of compiled modules |
-| `--wasm-secret-policy` | `redact` | `redact` \| `deny` \| `allow` |
+| `--wasm-secret-policy` | `redact` | Default `redact` \| `deny` \| `allow` (can be overridden per `FunctionSource`) |
+
+### 7.2 Authorize Private / Self-Hosted Registries with `FunctionSource`
+
+Create the registry pull Secret in `kiln-system` with `kiln secret create oci`:
+
+```bash
+kiln secret create oci zot-creds \
+  --namespace kiln-system \
+  --server zot.homelab.lan \
+  --username kilnd \
+  --password-env ZOT_TOKEN
+```
+
+Then declare a `FunctionSource` in `kiln-system` (e.g. inside your root `clusters/homelab/` App-of-Apps package):
+
+```yaml
+apiVersion: kiln.dev/v1alpha1
+kind: FunctionSource
+metadata:
+  name: homelab-zot
+  namespace: kiln-system
+spec:
+  registry: zot.homelab.lan/kiln-fn/*
+  requireDigest: true          # Default: true (enforces @sha256:... pinning)
+  insecure: false              # Set true only for plain-HTTP homelab registries
+  secretPolicy: redact         # redact | deny | allow
+  secretRef:
+    name: zot-creds            # Read cachelessly via APIReader (never cached in informer RAM)
+```
+
+`FunctionSource` supports both `kubernetes.io/dockerconfigjson` Secrets and Opaque Secrets with `username`/`password` or `token` keys. Raw Secret bytes are zeroed immediately after constructing the OCI client, and pulled `.wasm` blobs are cached by immutable digest so warm reconciles do not re-read the Secret.
 
 ---
 

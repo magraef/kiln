@@ -73,13 +73,21 @@ git:
   useLocalAuth: true              # Default: true (SSH agent / ~/.ssh keys for SSH; KILN_GIT_TOKEN / git credential fill for HTTPS)
   sshKeyFile: ~/.ssh/id_ed25519   # Optional explicit SSH key override (also via KILN_GIT_SSH_KEY_FILE)
   knownHostsFile: ~/.ssh/known_hosts
+oci:
+  dockerConfig: ~/.docker/config.json
+wasm:
+  enabled: false                  # Set true to allow remote WASM KRM functions without passing --wasm-enable
+  allowedRegistries:
+    - ghcr.io/my-org/kiln-fn/*
+  requireDigest: false
+  secretPolicy: redact
 ```
 
 **Precedence (highest → lowest):**
-1. **CLI flags** (`--sops-age-key-file`)
-2. **Environment variables** (`SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, `KILN_GIT_SSH_KEY_FILE`, `KILN_GIT_KNOWN_HOSTS_FILE`, `KILN_GIT_TOKEN`, `KILN_GIT_USE_LOCAL_AUTH`)
+1. **CLI flags** (`--sops-age-key-file`, `--wasm-*`)
+2. **Environment variables** (`SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, `KILN_GIT_SSH_KEY_FILE`, `KILN_GIT_KNOWN_HOSTS_FILE`, `KILN_GIT_TOKEN`, `KILN_GIT_USE_LOCAL_AUTH`, `KILN_OCI_TOKEN`, `KILN_DOCKER_CONFIG`)
 3. **`~/.kiln/config.yaml`**
-4. **Ambient tool defaults** (`~/.config/sops/age/keys.txt`, `SSH_AUTH_SOCK`, `~/.ssh/id_ed25519` / `id_rsa`, `git credential fill`)
+4. **Ambient tool defaults** (`~/.config/sops/age/keys.txt`, `SSH_AUTH_SOCK`, `~/.ssh/id_ed25519` / `id_rsa`, `git credential fill`, `~/.docker/config.json`)
 
 > [!NOTE]
 > Local CLI credentials and `~/.kiln/config.yaml` apply strictly to the `kiln` CLI. The in-cluster `kilnd` controller never probes ambient SSH/Git/SOPS credentials and reads only explicitly referenced Kubernetes `Secret`s.

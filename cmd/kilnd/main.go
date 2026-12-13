@@ -21,7 +21,6 @@ import (
 	"github.com/magraef/kiln/internal/krmfn/wasm"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/source"
-	"github.com/magraef/kiln/internal/source/oci"
 	"github.com/magraef/kiln/internal/ui"
 	"github.com/magraef/kiln/internal/version"
 	corev1 "k8s.io/api/core/v1"
@@ -50,8 +49,7 @@ func main() {
 		leaderElectionID      string
 		showVersion           bool
 		wasmEnable            bool
-		wasmAllowedRegistries string
-		wasmRequireDigest     bool
+		wasmFunctionNamespace string
 		wasmTimeout           time.Duration
 		wasmMaxMemoryMB       uint
 		wasmMaxCachedModules  int
@@ -72,8 +70,7 @@ func main() {
 	flag.StringVar(&leaderElectionID, "leader-election-id", "kilnd.kiln.dev", "Leader election lease name")
 	flag.BoolVar(&showVersion, "version", false, "Print kilnd version and exit")
 	flag.BoolVar(&wasmEnable, "wasm-enable", defWasm.Enabled, "Enable sandboxed wazero execution of custom WASI KRM functions")
-	flag.StringVar(&wasmAllowedRegistries, "wasm-allowed-registries", "", "Comma-separated glob patterns of allowed WASM OCI registries (required when --wasm-enable=true)")
-	flag.BoolVar(&wasmRequireDigest, "wasm-require-digest", defWasm.RequireDigest, "Require @sha256:<digest> pinning on WASM KRM function images")
+	flag.StringVar(&wasmFunctionNamespace, "wasm-function-namespace", "", "Namespace searched for admin-managed FunctionSource CRs (defaults to --namespace, POD_NAMESPACE, or kiln-system)")
 	flag.DurationVar(&wasmTimeout, "wasm-timeout", defWasm.Timeout, "Maximum execution duration per WASM KRM function invocation")
 	flag.UintVar(&wasmMaxMemoryMB, "wasm-max-memory-mb", uint((defWasm.MaxMemoryPages*64)/1024), "Maximum linear memory in MiB per WASM KRM function instance")
 	flag.IntVar(&wasmMaxCachedModules, "wasm-max-cached-modules", defWasm.MaxCachedModules, "Maximum compiled WASM modules kept in L1 LRU memory cache")
@@ -169,20 +166,18 @@ func main() {
 			logger.Error("invalid --wasm-secret-policy", "error", err)
 			os.Exit(1)
 		}
-		var allowed []string
-		for _, part := range strings.Split(wasmAllowedRegistries, ",") {
-			if trimmed := strings.TrimSpace(part); trimmed != "" {
-				allowed = append(allowed, trimmed)
-			}
+		fnNS := strings.TrimSpace(wasmFunctionNamespace)
+		if fnNS == "" {
+			fnNS = strings.TrimSpace(watchNamespace)
 		}
-		if len(allowed) == 0 {
-			logger.Error("--wasm-allowed-registries must be configured when --wasm-enable=true")
-			os.Exit(1)
+		if fnNS == "" {
+			fnNS = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+		}
+		if fnNS == "" {
+			fnNS = "kiln-system"
 		}
 		wasmPolicy := wasm.DefaultControllerPolicy()
 		wasmPolicy.Enabled = true
-		wasmPolicy.AllowedRegistries = allowed
-		wasmPolicy.RequireDigest = wasmRequireDigest
 		if wasmTimeout > 0 {
 			wasmPolicy.Timeout = wasmTimeout
 		}
@@ -196,12 +191,10 @@ func main() {
 
 		wasm.RegisterMetrics(ctrlmetrics.Registry)
 		wasmRes, err := wasm.NewResolver(context.Background(), wasm.ResolverOptions{
-			Policy:   wasmPolicy,
-			CacheDir: cacheDir,
-			Logger:   logger,
-			ClientProvider: func(_ context.Context, _ string) (*oci.Client, error) {
-				return oci.NewClient(oci.ClientOptions{}), nil
-			},
+			Policy:           wasmPolicy,
+			CacheDir:         cacheDir,
+			Logger:           logger,
+			SourceAuthorizer: controller.NewFunctionSourceAuthorizer(mgr.GetAPIReader(), fnNS, wasmPolicy),
 		})
 		if err != nil {
 			logger.Error("failed to initialize wazero WASM resolver", "error", err)
@@ -211,7 +204,7 @@ func main() {
 			_ = wasmRes.Close(context.Background())
 		}()
 		runnerOpts = append(runnerOpts, pipeline.WithResolver(registry.NewChainResolver(registry.Default(), wasmRes)))
-		logger.Info("enabled sandboxed wazero WASM KRM functions", "allowed_registries", allowed, "require_digest", wasmRequireDigest, "secret_policy", secPolicy)
+		logger.Info("enabled sandboxed wazero WASM KRM functions", "function_source_namespace", fnNS, "secret_policy", secPolicy)
 	}
 
 	runner := pipeline.New(runnerOpts...)
