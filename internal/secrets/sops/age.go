@@ -61,6 +61,23 @@ func NewAgeDecrypterFromKeyBytes(raw []byte) (*AgeDecrypter, error) {
 	return NewAgeDecrypter(ids...)
 }
 
+// NewAgeDecrypterFromFile loads age identities from a specific key file path.
+func NewAgeDecrypterFromFile(keyFile string) (*AgeDecrypter, error) {
+	trimmed := strings.TrimSpace(keyFile)
+	if trimmed == "" {
+		return nil, ErrNoAgeIdentities
+	}
+	raw, err := os.ReadFile(trimmed)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("sops: age key file %q not found: %w", trimmed, ErrNoAgeIdentities)
+		}
+		return nil, fmt.Errorf("sops: reading age key file %q: %w", trimmed, err)
+	}
+	defer secrets.ZeroBytes(raw)
+	return NewAgeDecrypterFromKeyBytes(raw)
+}
+
 // NewAgeDecrypterFromEnv loads age identities from SOPS_AGE_KEY, SOPS_AGE_KEY_FILE,
 // or the default XDG sops age keys path ($XDG_CONFIG_HOME/sops/age/keys.txt).
 func NewAgeDecrypterFromEnv() (*AgeDecrypter, error) {

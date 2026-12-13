@@ -15,6 +15,7 @@ import (
 	"testing/fstest"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
+	"github.com/magraef/kiln/internal/config"
 	"github.com/magraef/kiln/internal/krmfn/catalog"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/pkgmodel"
@@ -497,17 +498,30 @@ func FetchGitToTempDir(ctx context.Context, client *git.Client, spec GitFetchSpe
 		client = git.NewClient()
 	}
 
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	applyLocalGitConfig := func(opts *git.FetchOptions) {
+		opts.UseLocalAuth = cfg.UseLocalGitAuth()
+		opts.SSHKeyFile = cfg.ResolveGitSSHKeyFile()
+		opts.KnownHostsFile = cfg.ResolveGitKnownHostsFile()
+	}
+
 	fetchOpts := BuildGitFetchOptions(spec.URL, spec.Ref)
+	applyLocalGitConfig(&fetchOpts)
 	res, err := client.Fetch(ctx, fetchOpts)
 	if err != nil {
 		// If ref was specified and branch fetch failed, retry as tag (and finally commit SHA).
 		ref := strings.TrimSpace(spec.Ref)
 		if ref != "" && !strings.HasPrefix(ref, "refs/") {
 			tagOpts := git.FetchOptions{URL: spec.URL, Tag: ref}
+			applyLocalGitConfig(&tagOpts)
 			if tagRes, tagErr := client.Fetch(ctx, tagOpts); tagErr == nil {
 				res, err = tagRes, nil
 			} else if isHexCommit(ref) {
 				commitOpts := git.FetchOptions{URL: spec.URL, Commit: ref}
+				applyLocalGitConfig(&commitOpts)
 				if cRes, cErr := client.Fetch(ctx, commitOpts); cErr == nil {
 					res, err = cRes, nil
 				}

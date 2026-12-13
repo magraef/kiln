@@ -3,10 +3,12 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/magraef/kiln/internal/apply"
+	"github.com/magraef/kiln/internal/config"
 	"github.com/magraef/kiln/internal/inventory"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/pkgmodel"
@@ -37,7 +39,28 @@ func defaultApplyClientFactory(kubeconfig, kubeContext string) (*apply.Client, e
 }
 
 func defaultDecrypterFactory() (secrets.Decrypter, error) {
+	if strings.TrimSpace(os.Getenv("SOPS_AGE_KEY")) != "" || strings.TrimSpace(os.Getenv("SOPS_AGE_KEY_FILE")) != "" {
+		return sops.NewAgeDecrypterFromEnv()
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	if keyFile := cfg.ResolveSOPSAgeKeyFile(""); keyFile != "" {
+		return sops.NewAgeDecrypterFromFile(keyFile)
+	}
 	return sops.NewAgeDecrypterFromEnv()
+}
+
+func resolveDecrypter(decrypterFactory DecrypterFactory, ageKeyFileFlag string) (secrets.Decrypter, error) {
+	if trimmed := strings.TrimSpace(ageKeyFileFlag); trimmed != "" {
+		expanded, err := config.ExpandHome(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		return sops.NewAgeDecrypterFromFile(expanded)
+	}
+	return decrypterFactory()
 }
 
 func newDiffCommand(
@@ -46,13 +69,14 @@ func newDiffCommand(
 	decrypterFactory DecrypterFactory,
 ) *cobra.Command {
 	var (
-		namespace   string
-		kubeContext string
-		kubeconfig  string
-		isPrune     bool
-		isForce     bool
-		isExitCode  bool
-		ovFlags     overrideFlags
+		namespace      string
+		kubeContext    string
+		kubeconfig     string
+		sopsAgeKeyFile string
+		isPrune        bool
+		isForce        bool
+		isExitCode     bool
+		ovFlags        overrideFlags
 	)
 
 	cmd := &cobra.Command{
@@ -72,7 +96,7 @@ func newDiffCommand(
 
 			var dec secrets.Decrypter
 			if packageHasEncryptedLocalConfig(pkg) {
-				dec, err = decrypterFactory()
+				dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 				if err != nil {
 					return err
 				}
@@ -87,7 +111,7 @@ func newDiffCommand(
 			}
 
 			if dec == nil && secrets.HasEncryptedNodes(runRes.Items) {
-				dec, err = decrypterFactory()
+				dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 				if err != nil {
 					return err
 				}
@@ -128,6 +152,7 @@ func newDiffCommand(
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	f.StringVar(&sopsAgeKeyFile, "sops-age-key-file", "", "Path to local SOPS age private key file (overrides SOPS_AGE_KEY_FILE and ~/.kiln/config.yaml)")
 	f.BoolVar(&isPrune, "prune", true, "Include orphaned inventory resources that would be pruned")
 	f.BoolVar(&isForce, "force", true, "Force ownership conflicts during SSA dry-run")
 	f.BoolVar(&isExitCode, "exit-code", false, "Exit with code 2 when drift or changes are detected (0 when clean)")
@@ -143,6 +168,7 @@ func newApplyCommand(
 		namespace        string
 		kubeContext      string
 		kubeconfig       string
+		sopsAgeKeyFile   string
 		isPrune          bool
 		isPruneCRDs      bool
 		isPruneNamespace bool
@@ -170,7 +196,7 @@ func newApplyCommand(
 
 			var dec secrets.Decrypter
 			if packageHasEncryptedLocalConfig(pkg) {
-				dec, err = decrypterFactory()
+				dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 				if err != nil {
 					return err
 				}
@@ -185,7 +211,7 @@ func newApplyCommand(
 			}
 
 			if dec == nil && secrets.HasEncryptedNodes(runRes.Items) {
-				dec, err = decrypterFactory()
+				dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 				if err != nil {
 					return err
 				}
@@ -227,6 +253,7 @@ func newApplyCommand(
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	f.StringVar(&sopsAgeKeyFile, "sops-age-key-file", "", "Path to local SOPS age private key file (overrides SOPS_AGE_KEY_FILE and ~/.kiln/config.yaml)")
 	f.BoolVar(&isPrune, "prune", true, "Prune orphaned resources removed from the package")
 	f.BoolVar(&isPruneCRDs, "prune-crds", false, "Allow pruning orphaned CustomResourceDefinitions")
 	f.BoolVar(&isPruneNamespace, "prune-namespaces", false, "Allow pruning orphaned Namespaces")

@@ -14,6 +14,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/magraef/kiln/internal/apply"
+	"github.com/magraef/kiln/internal/config"
 	"github.com/magraef/kiln/internal/pkgmodel"
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
@@ -275,11 +276,12 @@ func newSecretCreateOCICommand(clientFactory ApplyClientFactory) *cobra.Command 
 
 func newSecretCreateSOPSAgeCommand(clientFactory ApplyClientFactory) *cobra.Command {
 	var (
-		common   secretCommonFlags
-		keyFile  string
-		keyEnv   string
-		generate bool
-		keyName  string
+		common    secretCommonFlags
+		keyFile   string
+		keyEnv    string
+		generate  bool
+		fromLocal bool
+		keyName   string
 	)
 
 	cmd := &cobra.Command{
@@ -299,9 +301,10 @@ func newSecretCreateSOPSAgeCommand(clientFactory ApplyClientFactory) *cobra.Comm
 				ageKeyContent string
 				publicKey     string
 			)
-			if generate {
-				if keyFile != "" || keyEnv != "" {
-					return fmt.Errorf("--generate cannot be combined with --key-file or --key-env")
+			switch {
+			case generate:
+				if keyFile != "" || keyEnv != "" || fromLocal {
+					return fmt.Errorf("--generate cannot be combined with --key-file, --key-env, or --from-local")
 				}
 				id, err := age.GenerateX25519Identity()
 				if err != nil {
@@ -309,7 +312,26 @@ func newSecretCreateSOPSAgeCommand(clientFactory ApplyClientFactory) *cobra.Comm
 				}
 				publicKey = id.Recipient().String()
 				ageKeyContent = fmt.Sprintf("# public key: %s\n%s\n", publicKey, id.String())
-			} else {
+			case fromLocal:
+				if keyFile != "" || keyEnv != "" {
+					return fmt.Errorf("--from-local cannot be combined with --key-file or --key-env")
+				}
+				val, err := readLocalSOPSAgeKey()
+				if err != nil {
+					return err
+				}
+				ids, err := age.ParseIdentities(strings.NewReader(val))
+				if err != nil || len(ids) == 0 {
+					return fmt.Errorf("invalid local age private key: expected at least one AGE-SECRET-KEY- identity")
+				}
+				if x, ok := ids[0].(*age.X25519Identity); ok {
+					publicKey = x.Recipient().String()
+				}
+				ageKeyContent = val
+				if !strings.HasSuffix(ageKeyContent, "\n") {
+					ageKeyContent += "\n"
+				}
+			default:
 				val, err := readSecretValue(keyFile, keyEnv, "--key-file", "--key-env", cmd.InOrStdin())
 				if err != nil {
 					return err
@@ -352,8 +374,33 @@ func newSecretCreateSOPSAgeCommand(clientFactory ApplyClientFactory) *cobra.Comm
 	cmd.Flags().StringVar(&keyFile, "key-file", "", "Path to file containing an age private key (use '-' for stdin)")
 	cmd.Flags().StringVar(&keyEnv, "key-env", "", "Environment variable containing an age private key")
 	cmd.Flags().BoolVar(&generate, "generate", false, "Generate a new X25519 age keypair and print its public key")
+	cmd.Flags().BoolVar(&fromLocal, "from-local", false, "Load the local SOPS age key (SOPS_AGE_KEY, SOPS_AGE_KEY_FILE, ~/.kiln/config.yaml, or ~/.config/sops/age/keys.txt)")
 	cmd.Flags().StringVar(&keyName, "key-name", "age.agekey", "Secret data key name for the age private key")
 	return cmd
+}
+
+func readLocalSOPSAgeKey() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("SOPS_AGE_KEY")); raw != "" {
+		return raw, nil
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return "", err
+	}
+	keyPath := cfg.ResolveSOPSAgeKeyFile("")
+	if keyPath == "" {
+		return "", fmt.Errorf("no local SOPS age key found (set SOPS_AGE_KEY, SOPS_AGE_KEY_FILE, or sops.ageKeyFile in ~/.kiln/config.yaml)")
+	}
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		return "", fmt.Errorf("reading local SOPS age key %q: %w", keyPath, err)
+	}
+	defer clear(raw)
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return "", fmt.Errorf("local SOPS age key %q is empty", keyPath)
+	}
+	return val, nil
 }
 
 func readSecretFileOrStdin(path string, stdin io.Reader) ([]byte, error) {

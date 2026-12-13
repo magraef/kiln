@@ -214,6 +214,38 @@ func TestCLI_SecretCreateSOPSAgeGenerateAndValidate(t *testing.T) {
 	}
 }
 
+func TestCLI_SecretCreateSOPSAgeFromLocalConfig(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	keyPath := filepath.Join(tmp, "local-age.txt")
+	if err := os.WriteFile(keyPath, []byte(id.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("sops:\n  ageKeyFile: "+keyPath+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILN_CONFIG", cfgPath)
+	t.Setenv("SOPS_AGE_KEY", "")
+	t.Setenv("SOPS_AGE_KEY_FILE", "")
+
+	var stdout, stderr bytes.Buffer
+	cmd := cli.NewRootCommand(cli.WithOutput(&stdout, &stderr))
+	cmd.SetArgs([]string{"secret", "create", "sops-age", "sops-decryption", "--from-local", "--export"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("secret create sops-age --from-local failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), id.String()) {
+		t.Errorf("expected exported Secret to contain local age key")
+	}
+	if !strings.Contains(stderr.String(), "age public key: "+id.Recipient().String()) {
+		t.Errorf("expected public key on stderr with --export, got: %s", stderr.String())
+	}
+}
+
 func TestCLI_BootstrapWiresSourceAndSOPSSecrets(t *testing.T) {
 	t.Parallel()
 

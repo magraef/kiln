@@ -13,6 +13,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 	var (
 		isIncludeLocalConfig bool
 		isDecrypt            bool
+		sopsAgeKeyFile       string
 		ovFlags              overrideFlags
 	)
 
@@ -33,7 +34,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 
 			var dec secrets.Decrypter
 			if isDecrypt && packageHasEncryptedLocalConfig(pkg) {
-				dec, err = decrypterFactory()
+				dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 				if err != nil {
 					return err
 				}
@@ -54,7 +55,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 
 			if isDecrypt && secrets.HasEncryptedNodes(nodes) {
 				if dec == nil {
-					dec, err = decrypterFactory()
+					dec, err = resolveDecrypter(decrypterFactory, sopsAgeKeyFile)
 					if err != nil {
 						return err
 					}
@@ -88,6 +89,12 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 		"decrypt",
 		false,
 		"Decrypt SOPS-encrypted resources in memory when writing to stdout (off by default)",
+	)
+	cmd.Flags().StringVar(
+		&sopsAgeKeyFile,
+		"sops-age-key-file",
+		"",
+		"Path to local SOPS age private key file (overrides SOPS_AGE_KEY_FILE and ~/.kiln/config.yaml)",
 	)
 	return cmd
 }

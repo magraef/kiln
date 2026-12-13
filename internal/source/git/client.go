@@ -54,6 +54,14 @@ type FetchOptions struct {
 	KnownHosts            []byte
 	InsecureIgnoreHostKey bool
 
+	// Local CLI ambient credentials (opt-in; never enabled by kilnd).
+	// When UseLocalAuth is true and no explicit credentials are set, Client falls back
+	// to SSHKeyFile / ssh-agent / ~/.ssh keys for SSH URLs and KILN_GIT_TOKEN /
+	// `git credential fill` for HTTP(S) URLs.
+	UseLocalAuth   bool
+	SSHKeyFile     string
+	KnownHostsFile string
+
 	// WorkDir is the base directory for ephemeral on-disk Git object storage (e.g. bounded emptyDir).
 	WorkDir string
 	// MaxArchiveBytes caps total uncompressed file bytes extracted from the Git tree.
@@ -87,7 +95,7 @@ func (c *Client) ResolveCommit(ctx context.Context, opts FetchOptions) (string, 
 		return commit, nil
 	}
 
-	authMethod, err := buildAuth(opts)
+	authMethod, err := buildAuth(ctx, opts)
 	if err != nil {
 		return "", err
 	}
@@ -127,7 +135,7 @@ func (c *Client) Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, er
 		return nil, fmt.Errorf("git: repository url is required")
 	}
 
-	authMethod, err := buildAuth(opts)
+	authMethod, err := buildAuth(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +394,7 @@ func normalizeSparsePath(raw string) string {
 	return cleaned
 }
 
-func buildAuth(opts FetchOptions) (transport.AuthMethod, error) {
+func buildAuth(ctx context.Context, opts FetchOptions) (transport.AuthMethod, error) {
 	if len(opts.SSHPrivateKey) > 0 {
 		user := strings.TrimSpace(opts.SSHUser)
 		if user == "" {
@@ -419,6 +427,9 @@ func buildAuth(opts FetchOptions) (transport.AuthMethod, error) {
 			Username: opts.Username,
 			Password: opts.Password,
 		}, nil
+	}
+	if opts.UseLocalAuth {
+		return buildLocalAuth(ctx, opts)
 	}
 	return nil, nil
 }

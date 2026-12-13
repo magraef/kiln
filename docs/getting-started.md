@@ -12,6 +12,7 @@ This guide walks you step by step through installing Kiln, authoring or importin
 ## Table of Contents
 
 1. [Prerequisites & Installation](#1-prerequisites--installation)
+   - [Local CLI Configuration (`~/.kiln/config.yaml`)](#local-cli-configuration-kilnconfigyaml)
 2. [How Kiln Works (2-Minute Mental Model)](#2-how-kiln-works-2-minute-mental-model)
 3. [Create or Import Your First Package](#3-create-or-import-your-first-package)
    - [Option A: Import a Helm Chart](#option-a-import-a-helm-chart)
@@ -60,6 +61,28 @@ Add `./bin` to your `PATH` (or copy the binaries to `/usr/local/bin`):
 export PATH="$PWD/bin:$PATH"
 kiln --help
 ```
+
+### Local CLI Configuration (`~/.kiln/config.yaml`)
+
+For local CLI usage, Kiln optionally reads `~/.kiln/config.yaml` (override the file path with `KILN_CONFIG`). Only non-secret file paths and defaults belong here — raw tokens and private keys are never stored in the config file:
+
+```yaml
+sops:
+  ageKeyFile: ~/.config/sops/age/keys.txt
+git:
+  useLocalAuth: true              # Default: true (SSH agent / ~/.ssh keys for SSH; KILN_GIT_TOKEN / git credential fill for HTTPS)
+  sshKeyFile: ~/.ssh/id_ed25519   # Optional explicit SSH key override (also via KILN_GIT_SSH_KEY_FILE)
+  knownHostsFile: ~/.ssh/known_hosts
+```
+
+**Precedence (highest → lowest):**
+1. **CLI flags** (`--sops-age-key-file`)
+2. **Environment variables** (`SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, `KILN_GIT_SSH_KEY_FILE`, `KILN_GIT_KNOWN_HOSTS_FILE`, `KILN_GIT_TOKEN`, `KILN_GIT_USE_LOCAL_AUTH`)
+3. **`~/.kiln/config.yaml`**
+4. **Ambient tool defaults** (`~/.config/sops/age/keys.txt`, `SSH_AUTH_SOCK`, `~/.ssh/id_ed25519` / `id_rsa`, `git credential fill`)
+
+> [!NOTE]
+> Local CLI credentials and `~/.kiln/config.yaml` apply strictly to the `kiln` CLI. The in-cluster `kilnd` controller never probes ambient SSH/Git/SOPS credentials and reads only explicitly referenced Kubernetes `Secret`s.
 
 ---
 
@@ -173,6 +196,9 @@ kiln import yaml ./manifests/ https://example.com/install.yaml --namespace apps 
 kiln import update ./packages/web-app
 kiln import update ./packages/plain-app --dry-run
 ```
+
+> [!TIP]
+> **Private Git repositories:** When importing from or updating a private Git repo via `kiln import kustomize`, `kiln import yaml --repo`, or `kiln import update`, the CLI automatically uses your local Git credentials (`ssh-agent` / `~/.ssh` keys + `known_hosts` for SSH URLs; `KILN_GIT_TOKEN` or `git credential fill` for HTTPS URLs). You can customize or disable this in [`~/.kiln/config.yaml`](#local-cli-configuration-kilnconfigyaml).
 
 ---
 
@@ -386,9 +412,11 @@ You can safely commit `packages/demo/secrets/secret.enc.yaml` to Git.
 
 When a package contains a SOPS-encrypted manifest, `kiln diff`, `kiln apply`, and `kiln render --decrypt` resolve your `age` private key in this order:
 
-1. `SOPS_AGE_KEY` environment variable (raw private key text, ideal for CI secrets)
-2. `SOPS_AGE_KEY_FILE` environment variable (path to key file)
-3. `$XDG_CONFIG_HOME/sops/age/keys.txt` (defaults to `~/.config/sops/age/keys.txt`)
+1. `--sops-age-key-file <path>` CLI flag
+2. `SOPS_AGE_KEY` environment variable (raw private key text, ideal for CI secrets)
+3. `SOPS_AGE_KEY_FILE` environment variable (path to key file)
+4. `sops.ageKeyFile` in [`~/.kiln/config.yaml`](#local-cli-configuration-kilnconfigyaml)
+5. `$XDG_CONFIG_HOME/sops/age/keys.txt` (defaults to `~/.config/sops/age/keys.txt`)
 
 ### Security Safeguards
 
@@ -666,6 +694,11 @@ kiln secret create sops-age sops-age \
   --namespace kiln-system \
   --key-file "$HOME/.config/sops/age/keys.txt"
 
+# Or upload your resolved local SOPS age key (~/.kiln/config.yaml, SOPS_AGE_KEY_FILE, or ~/.config/sops/age/keys.txt)
+kiln secret create sops-age sops-age \
+  --namespace kiln-system \
+  --from-local
+
 # Or generate a fresh X25519 age keypair (prints the age1... public key for .sops.yaml)
 kiln secret create sops-age sops-age \
   --namespace kiln-system \
@@ -798,11 +831,11 @@ kiln feature list <pkg-dir> [-o text|yaml|json]
 kiln feature enable <pkg-dir> <feature> [--param key=val ...]
 kiln feature disable <pkg-dir> <feature>
 kiln validate <pkg-dir> [-o text|yaml|json] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
-kiln render <pkg-dir> [--include-local-config] [--decrypt] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
+kiln render <pkg-dir> [--include-local-config] [--decrypt] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 
 # Direct / CI cluster delivery
-kiln diff <pkg-dir> [-n <ns>] [--exit-code] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>] [--kubeconfig <path>] [--context <ctx>]
-kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
+kiln diff <pkg-dir> [-n <ns>] [--exit-code] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>] [--kubeconfig <path>] [--context <ctx>]
+kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run]
 
 # OCI package registry
@@ -813,7 +846,7 @@ kiln pkg pull oci://<registry>/<repo>[:<tag>] [--semver '<range>'] -o <out-dir>
 kiln secret create git-ssh <name> [-n kiln-system] --private-key-file <path> (--known-hosts-file <path> | --ssh-host <host>) [--passphrase-file <path> | --passphrase-env <VAR>] [--export] [--dry-run]
 kiln secret create git-token <name> [-n kiln-system] [--username <user>] (--token-file <path> | --token-env <VAR>) [--export] [--dry-run]
 kiln secret create oci <name> [-n kiln-system] (--from-docker-config <path> | --server <host> --username <user> (--password-file <path> | --password-env <VAR>)) [--export] [--dry-run]
-kiln secret create sops-age <name> [-n kiln-system] (--generate | --key-file <path> | --key-env <VAR>) [--key-name age.agekey] [--export] [--dry-run]
+kiln secret create sops-age <name> [-n kiln-system] (--generate | --from-local | --key-file <path> | --key-env <VAR>) [--key-name age.agekey] [--export] [--dry-run]
 kiln bootstrap [--namespace kiln-system] [--image <img:tag>] [--source-url <url>] [--source-semver '<range>' | --source-ref <ref>] [--source-secret <name>] [--root-path <path>] [--sops-secret <name>]
 kiln rollout history <deployment> [-n <ns>] [-o table|json]
 kiln rollout undo <deployment> [-n <ns>] [--to <index|sha>] [--wait] [--timeout 5m]
