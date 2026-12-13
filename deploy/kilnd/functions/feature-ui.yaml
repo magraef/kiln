@@ -1,0 +1,36 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: ui
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  description: Configure the embedded kilnd web UI (:8082) and optional read-only mode.
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        bindAddress:
+          type: string
+          default: ":8082"
+          description: Bind address for the embedded web UI (use "0" to disable).
+        readOnly:
+          type: boolean
+          default: false
+          description: Disable mutating sync/suspend actions in the web UI.
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--ui-bind-address=${params.bindAddress}"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      when: params.readOnly
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--ui-read-only=true"

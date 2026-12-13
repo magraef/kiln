@@ -1,0 +1,91 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: wasm
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  description: Enable sandboxed wazero execution of custom WASI KRM functions authorized by FunctionSource CRs.
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        functionNamespace:
+          type: string
+          default: kiln-system
+          description: Admin-controlled namespace searched for global FunctionSource CRs.
+        allowUserFunctionSources:
+          type: boolean
+          default: false
+          description: Allow PackageDeployments to also match FunctionSource CRs in their own namespace.
+        timeout:
+          type: string
+          default: 5s
+          description: Maximum execution duration per WASM KRM function invocation.
+        maxMemoryMB:
+          type: integer
+          default: 64
+          description: Maximum WASM linear memory per instance in MiB.
+        maxCachedModules:
+          type: integer
+          default: 32
+          description: Maximum compiled WASM modules kept in the L1 LRU cache.
+        secretPolicy:
+          type: string
+          default: redact
+          enum:
+            - redact
+            - deny
+            - allow
+          description: Secret handling policy across the WASM trust boundary.
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-enable=true"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-function-namespace=${params.functionNamespace}"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      when: params.allowUserFunctionSources
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-allow-user-function-sources=true"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-timeout=${params.timeout}"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-max-memory-mb=${params.maxMemoryMB}"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-max-cached-modules=${params.maxCachedModules}"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--wasm-secret-policy=${params.secretPolicy}"

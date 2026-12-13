@@ -314,3 +314,9 @@ pipeline:
 ```
 
 Skips all `local-config: "true"` resources.
+
+---
+
+## Custom User KRM Functions (WASI / `wazero`)
+
+Need custom mutation or validation logic beyond the built-in functions above? Kiln executes custom `wasm32-wasip1` KRM functions in-process via pure-Go `wazero` with full sandboxing and OCI distribution (`kiln fn init|build|push`, `--wasm-map`, and `FunctionSource` CRDs). See [Writing & Running Custom KRM Functions](custom-functions.md).

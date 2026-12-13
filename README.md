@@ -121,11 +121,11 @@ Import adapters convert external configuration formats into strictly valid Kpt p
 | Adapter | Input | Output |
 |---|---|---|
 | Helm | Helm chart, version, values & feature specs | Base KRM resources + generated `FeatureDefinition`s + typed `ApplyFeature` `functionConfig`s + `ImportLock` |
-| Kustomize | Kustomize directory | Built KRM resources + `Kptfile` + `ImportLock` |
-| YAML | Plain Kubernetes manifests | KRM resources + `Kptfile` |
-| Kpt | Existing Kpt package | Native Kpt package (pass-through) |
+| Kustomize | Kustomize directory or Git overlay | Built KRM resources + `Kptfile` + `ImportLock` |
+| YAML | Plain Kubernetes manifests (files, dirs, URLs, Git) | KRM resources + `Kptfile` + `ImportLock` |
+| Kpt | Upstream Kpt package (OCI, Git, or local dir — including `deploy/kilnd`) | Managed upstream `resources/` & `functions/` + user-owned `config/` + `ImportLock` |
 
-See the [Helm-to-Package & KRM Function Generator Design Document](docs/helm-importer.md) for the full specification of client-only Helm rendering, sentinel parameter tracing and reproducible `kiln import update` upgrades.
+See the [Helm-to-Package & KRM Function Generator Guide](docs/helm-importer.md) for the full specification of client-only Helm rendering, sentinel parameter tracing and reproducible `kiln import update` upgrades.
 
 ### Deployment CLI (`kiln`)
 
@@ -138,6 +138,9 @@ kiln render ./packages/grafana        # Non-destructive Kptfile pipeline evaluat
 kiln validate ./packages/grafana      # Runs Kptfile mutators + validators + OpenAPI checks
 kiln diff ./packages/grafana          # Live Server-Side Apply dry-run diff
 kiln apply ./packages/grafana         # Ordered SSA + health wait + inventory prune
+kiln secret create sops-age sops-age --generate   # Provision Git/OCI/SOPS secrets for kilnd
+kiln fn init ./fn && kiln fn build ./fn           # Author custom WASI KRM functions
+kiln bootstrap --source-url ... --root-path ...   # Install kilnd and seed App-of-Apps
 ```
 
 Because packages follow the Kpt v1 specification, users can also run upstream `kpt fn render ./packages/grafana` at any time.
@@ -374,13 +377,13 @@ SOPS + `age` decryption is built into the Go engine:
 
 - Supports SOPS-encrypted Kubernetes `Secret` manifests (`*.enc.yaml`) and encrypted `local-config` `functionConfig` files.
 - Pure-Go `age` decryption in memory with zero external binaries and zero plaintext files ever written to disk or Git.
-- Modular secret provider interface ready for future KMS, Vault or External Secrets integrations.
+- Modular secret provider interface (`internal/secrets`).
 
 ---
 
 ## GitOps CRDs, App-of-Apps and Bootstrapping
 
-In-cluster reconciliation uses two lightweight CRDs: `PackageSource` (Git or OCI) and `PackageDeployment`.
+In-cluster reconciliation uses three lightweight CRDs: `PackageSource` (Git or OCI), `PackageDeployment`, and `FunctionSource` (admin-managed registry allowlist & pull credentials for custom WASI KRM functions). All `secretRef` fields support referencing either a Secret in the resource's own namespace or a shared global Secret in `kiln-system` (cross-user-namespace Secret references are denied).
 
 Per-environment customization stays 100% Kpt-native by patching `functionConfig` objects (`spec.configOverrides`) in memory before executing `Kptfile`'s `pipeline`:
 
@@ -432,7 +435,7 @@ spec:
 
 The exact same `PackageDeployment` file (or a standalone list of `ConfigOverride` entries) can be passed directly to the CLI via `--override-file`, alongside ad-hoc `--set-feature` and `--set-param` flags on `render`, `validate`, `diff`, and `apply`.
 
-Packages also compose cleanly into **App-of-Apps** cluster repositories (`clusters/homelab/`), where a root `PackageDeployment` reconciles child `PackageDeployment` manifests with explicit `spec.dependsOn` ordering, independent health status and failure isolation. `kiln bootstrap` installs `kilnd` and applies the root package so the cluster reconciles itself from Git.
+Packages also compose cleanly into **App-of-Apps** cluster repositories (`clusters/homelab/`), where a root `PackageDeployment` reconciles child `PackageDeployment` manifests with explicit `spec.dependsOn` ordering, independent health status and failure isolation. `kiln bootstrap` installs `kilnd` and applies the root package so the cluster reconciles itself from Git — and because `deploy/kilnd` is itself a feature-driven Kpt package (`kiln import kpt`), `kilnd` can even manage and upgrade itself as part of your root App-of-Apps.
 
 ---
 
@@ -485,11 +488,11 @@ kiln import update ./packages/grafana --version 8.9.0
 
 ---
 
-## Proposed Go architecture
+## Repository layout
 
 ```text
 cmd/
-├── kiln/                      # CLI binary (importer + Kpt engine + feature CLI)
+├── kiln/                      # CLI binary (importers + Kpt engine + feature/fn/secret/bootstrap/rollout CLI)
 ├── kilnd/                     # Lightweight GitOps controller (engine only; never imports importer/)
 └── kiln-fn/                   # Standalone KRM function binaries (FROM scratch OCI images for `kpt fn render`)
     ├── apply-feature/
@@ -497,70 +500,37 @@ cmd/
     └── validate-features/
 
 api/
-├── v1alpha1/                  # PackageSource, PackageDeployment & ImportLock Go types
+├── v1alpha1/                  # PackageSource, PackageDeployment, FunctionSource & ImportLock Go types
 └── fn/v1alpha1/               # ApplyFeature & FeatureDefinition KRM functionConfig schemas
 
+deploy/
+└── kilnd/                     # Embedded feature-driven Kpt package for `kilnd` (ui, wasm, leader-election, single-namespace)
+
 internal/
+├── config/                    # Optional local CLI configuration (~/.kiln/config.yaml)
 ├── pkgmodel/                  # Kptfile & KRM ResourceList loader, local-config filter
 ├── importer/                  # CLI-only adapters (NEVER imported by cmd/kilnd)
 │   ├── helm/                  # Client-only Helm renderer + Sentinel KRM Function Generator
-│   ├── kustomize/
-│   └── yaml/
+│   ├── kpt/                   # Upstream Kpt package importer (OCI, Git, local) with ImportLock updates
+│   ├── kustomize/             # Kustomize overlay importer
+│   └── yaml/                  # Plain Kubernetes YAML importer
 ├── krmfn/                     # Shared kyaml/fn/framework processors (used in-memory AND in cmd/kiln-fn/*)
 │   ├── registry/              # Maps OCI function image URIs -> in-process Go / WASM processors
 │   ├── applyfeature/          # Evaluates FeatureDefinition schemas, templates & mutations
-│   ├── catalog/               # Native Go set-namespace, set-labels, apply-replacements, search-replace
+│   ├── catalog/               # Native Go set-namespace, set-labels, apply-replacements, search-replace, apply-setters
 │   ├── checksum/              # ConfigMap/Secret pod rollout annotation calculator
-│   └── wasm/                  # Optional pure-Go wazero sandboxed KRM function runner
+│   ├── validate/              # Feature schema & unresolved placeholder validator
+│   └── wasm/                  # Pure-Go wazero sandboxed WASI KRM function runtime & cache
 ├── pipeline/                  # Executes Kptfile mutators & validators on in-memory ResourceList
 ├── secrets/
 │   └── sops/                  # Pure-Go age + SOPS ephemeral in-memory decryption
-├── source/                    # Shallow sparse Git & OCI package fetchers
+├── source/                    # Shallow sparse Git & OCI package/WASM artifact fetchers
 ├── apply/                     # Ordered Server-Side Apply & live diff engine
 ├── inventory/                 # Compact .status.inventory & ownership-verified pruning
 ├── health/                    # On-demand kstatus health assessment
-└── controller/                # Thin controller-runtime reconcilers (cacheless target client)
+├── controller/                # Thin controller-runtime reconcilers (cacheless target client) & FunctionSource authorizer
+└── ui/                        # Embedded lightweight web dashboard (:8082)
 ```
-
----
-
-## Initial implementation roadmap
-
-### Phase 1 — Kpt-native package & KRM function engine
-
-- Implement `Kptfile` and `ResourceList` loader (`kyaml`).
-- Define `ApplyFeature` and `FeatureDefinition` KRM `local-config` schemas (`api/fn/v1alpha1`).
-- Implement `krmfn/applyfeature` (OpenAPI/CEL required-param validation, resource synthesis & reversible mutations) using `kyaml/fn/framework`.
-- Implement in-process KRM catalog functions (`set-labels`, `set-namespace`, `apply-replacements`, `pod-checksum`) and standalone `cmd/kiln-fn/*` binaries for `kpt fn render` parity.
-- Ship `kiln render`, `kiln validate` and `kiln feature` CLI commands.
-
-### Phase 2 — Deployment engine
-
-- Ordered Kubernetes Server-Side Apply and live `kiln diff`.
-- `local-config` stripping, compact inventory tracking and ownership-verified pruning.
-- On-demand `kstatus` health assessment and `kiln apply`.
-
-### Phase 3 — Import adapters & Helm-to-Function generator
-
-- Client-only Helm Go SDK renderer with `ImportLock` (`local-config: "true"`) provenance ([design doc](docs/helm-importer.md)).
-- Sentinel-instrumented differential renderer generating `FeatureDefinition`s and typed `ApplyFeature` configs.
-- Kustomize and plain YAML adapters + `kiln import update` workflow.
-
-### Phase 4 — Secrets
-
-- Pure-Go SOPS + `age` integration for encrypted `Secret`s and encrypted `local-config` inputs.
-- Zero-persistence memory wiping and security regression tests ensuring `fn render` never leaks plaintext.
-
-### Phase 5 — Lightweight GitOps controller (`kilnd`)
-
-- `PackageSource` (shallow sparse Git + OCI) and `PackageDeployment` CRDs with `configOverrides`.
-- Cacheless target client, revision short-circuiting and `dependsOn` orchestration.
-- `kiln bootstrap` self-managed cluster workflow and memory footprint benchmarks.
-
-### Phase 6 — Ecosystem and extensions
-
-- Sandboxed WASM (`wazero`) custom KRM functions and `kiln fn pack` (packaging `FeatureDefinition`s into standalone OCI/WASM catalog functions).
-- Additional secret backends (KMS, Vault, External Secrets integration).
 
 ---
 
@@ -579,8 +549,9 @@ Kiln is **not** intended to:
 
 ## Documentation
 
-- [Getting Started Guide](docs/getting-started.md) — installation, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
+- [Getting Started Guide](docs/getting-started.md) — installation, `~/.kiln/config.yaml`, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
 - [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md) — single-package multi-cluster overrides, adding custom resources (`extra/`, `secrets/`), Kpt subpackages, `apply-setters` vs `apply-replacements` vs `ApplyFeature`, and safe `kiln import update`
+- [Writing & Running Custom KRM Functions (WASI / `wazero`)](docs/custom-functions.md) — authoring Go/TinyGo/Rust `wasip1` KRM functions (`kiln fn init|build|push`), local `--wasm-map` dev loop, `FunctionSource` CRDs, trust policy, and SOPS secret boundaries
 - [Rollout History & Rollback](docs/rollout-history-and-rollback.md) — `status.history` retention, per-deployment `spec.pinnedRevision` rollbacks, cache-miss Git/OCI fallback, `kiln rollout history|undo|resume`, and embedded UI rollback workflow
 - [Built-in KRM Functions Reference](docs/krm-functions-reference.md) — exact schemas, path selectors, and behavior for all compiled-in Kiln and Kpt catalog functions
 - [Helm-to-Package & KRM Function Generator](docs/helm-importer.md) — architecture and internals of `kiln import helm` and `kiln import update`

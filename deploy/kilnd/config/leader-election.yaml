@@ -1,0 +1,11 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: leader-election
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-leader-election.yaml
+  enabled: false
+  params:
+    id: kilnd.kiln.dev

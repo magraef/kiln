@@ -24,18 +24,18 @@ spec:
           type: RuntimeDefault
       containers:
         - name: kilnd
-          image: ghcr.io/magraef/kilnd:latest
+          image: ghcr.io/magraef/kilnd:latest # kpt-set: ${image}
           imagePullPolicy: IfNotPresent
           args:
             - --metrics-bind-address=:8080
             - --health-probe-bind-address=:8081
-            - --ui-bind-address=:8082
-            - --concurrency=2
+            - --concurrency=2 # kpt-set: --concurrency=${concurrency}
             - --cache-dir=/tmp/kiln-cache
-            - --cache-max-bytes=33554432
+            - --cache-max-bytes=33554432 # kpt-set: --cache-max-bytes=${cacheMaxBytes}
+            - --global-secret-namespace=kiln-system # kpt-set: --global-secret-namespace=${globalSecretNamespace}
           env:
             - name: GOMEMLIMIT
-              value: 48MiB
+              value: 48MiB # kpt-set: ${gomemlimit}
             - name: GOGC
               value: "50"
           ports:

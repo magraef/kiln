@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/magraef/kiln/internal/importer/helm"
+	kptimporter "github.com/magraef/kiln/internal/importer/kpt"
 	"github.com/magraef/kiln/internal/importer/kustomize"
 	yamlimporter "github.com/magraef/kiln/internal/importer/yaml"
 	"github.com/magraef/kiln/internal/pipeline"
@@ -19,6 +20,7 @@ type rootConfig struct {
 	helmAdapter        *helm.Adapter
 	kustomizeAdapter   *kustomize.Adapter
 	yamlAdapter        *yamlimporter.Adapter
+	kptAdapter         *kptimporter.Adapter
 	runner             *pipeline.Runner
 	applyClientFactory ApplyClientFactory
 	decrypterFactory   DecrypterFactory
@@ -98,6 +100,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 		helmAdapter:        helm.New(),
 		kustomizeAdapter:   kustomize.New(),
 		yamlAdapter:        yamlimporter.New(),
+		kptAdapter:         kptimporter.New(),
 		runner:             pipeline.New(),
 		applyClientFactory: defaultApplyClientFactory,
 		decrypterFactory:   defaultDecrypterFactory,
@@ -121,7 +124,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 	}
 
 	rootCmd.AddCommand(
-		newImportCommand(cfg.helmAdapter, cfg.kustomizeAdapter, cfg.yamlAdapter),
+		newImportCommand(cfg.helmAdapter, cfg.kustomizeAdapter, cfg.yamlAdapter, cfg.kptAdapter),
 		newFeatureCommand(),
 		newFnCommand(),
 		newRenderCommand(cfg.runner, cfg.decrypterFactory),

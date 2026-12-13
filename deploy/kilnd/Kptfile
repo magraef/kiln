@@ -4,3 +4,23 @@ metadata:
   name: kilnd
 info:
   description: Lightweight cacheless GitOps controller for Kpt packages (kilnd)
+pipeline:
+  mutators:
+    - name: feature-ui
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/ui.yaml
+    - name: feature-wasm
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/wasm.yaml
+    - name: feature-leader-election
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/leader-election.yaml
+    - name: feature-single-namespace
+      image: ghcr.io/magraef/kiln-fn/apply-feature:v0.1.0
+      configPath: config/single-namespace.yaml
+    - name: apply-params
+      image: ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0
+      configPath: config/params.yaml
+  validators:
+    - name: validate-features
+      image: ghcr.io/magraef/kiln-fn/validate-features:v0.1.0

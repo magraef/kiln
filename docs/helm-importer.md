@@ -1,4 +1,4 @@
-# Design Document: Helm-to-Package & KRM Function Generator (`kiln import helm`)
+# Helm-to-Package & KRM Function Generator (`kiln import helm`)
 
 - **Status:** Implemented
 - **Component:** `internal/importer/helm` (CLI-only, linked into `cmd/kiln`, never `cmd/kilnd`)

@@ -1,0 +1,16 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: wasm
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-wasm.yaml
+  enabled: false
+  params:
+    functionNamespace: kiln-system
+    allowUserFunctionSources: false
+    timeout: 5s
+    maxMemoryMB: 64
+    maxCachedModules: 32
+    secretPolicy: redact

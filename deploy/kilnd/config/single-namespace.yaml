@@ -1,0 +1,11 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: single-namespace
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-single-namespace.yaml
+  enabled: false
+  params:
+    namespace: kiln-system

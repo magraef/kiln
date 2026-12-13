@@ -200,9 +200,14 @@ kiln import kustomize ./overlays/prod --namespace apps -o ./packages/web-app
 # Import plain YAML files, directories, or HTTP(S) manifest URLs
 kiln import yaml ./manifests/ https://example.com/install.yaml --namespace apps -o ./packages/plain-app
 
-# Safely regenerate resources/ later while preserving extra/, config/, secrets/, and custom Kptfile steps
+# Import an upstream Kpt package (OCI, Git, or local dir — including deploy/kilnd itself!)
+kiln import kpt oci://ghcr.io/magraef/kiln/kilnd:v0.1.0 -o ./packages/operators/kilnd
+# Or from Git:
+# kiln import kpt https://github.com/magraef/kiln.git --subpath deploy/kilnd --ref main -o ./packages/operators/kilnd
+
+# Safely regenerate resources/ and functions/ later while preserving extra/, config/, secrets/, and custom Kptfile steps
 kiln import update ./packages/web-app
-kiln import update ./packages/plain-app --dry-run
+kiln import update ./packages/operators/kilnd --dry-run
 ```
 
 > [!TIP]
@@ -583,7 +588,7 @@ k3d image import ghcr.io/my-org/kilnd:v0.1.0
 
 ### 8.2 Bootstrap a Cluster (`kiln bootstrap`)
 
-Install the `kiln-system` namespace, Kiln CRDs (`packagesources.kiln.dev`, `packagedeployments.kiln.dev`), RBAC, and the `kilnd` Deployment in one command:
+Install the `kiln-system` namespace, Kiln CRDs (`packagesources.kiln.dev`, `packagedeployments.kiln.dev`, `functionsources.kiln.dev`), RBAC, and the `kilnd` Deployment in one command:
 
 ```bash
 kiln bootstrap \
@@ -620,6 +625,8 @@ kiln bootstrap \
 
 > [!TIP]
 > Pass `--dry-run` to preview bootstrap resources without modifying the cluster, or `--package-dir ./deploy/kilnd` if you customized the embedded manifests in [`deploy/kilnd/`](../deploy/kilnd/). Secrets created with `kiln secret create` are applied outside `kiln-bootstrap`'s prune inventory, so re-running `kiln bootstrap` will never prune them.
+>
+> **Self-managing `kilnd`:** Because `deploy/kilnd` is a full feature-driven Kpt package (`ui`, `wasm`, `leader-election`, `single-namespace`), you can import it into your GitOps repo with `kiln import kpt`, customize it in `config/` and `extra/` (e.g. Ingress, OIDC, NetworkPolicy), and add a `PackageDeployment` (`force: true`, `wait: false`) inside your root App-of-Apps package so `kilnd` upgrades and reconciles itself from Git.
 
 ### 8.3 Configure `PackageSource` (OCI & Git)
 
@@ -836,6 +843,7 @@ kiln import helm --repo <url> --chart <name> --namespace <ns> [--extract-name] [
 kiln import helm --chart oci://<oci-chart> --namespace <ns> -o <pkg-dir>
 kiln import kustomize <dir-or-git-url> [--subpath <path>] [--ref <ref>] [--namespace <ns>] [--load-restrictor rootOnly|none] -o <pkg-dir>
 kiln import yaml <path-or-url...> [--repo <git-url> --ref <ref> --subpath <path>] [--namespace <ns>] [-R=true|false] -o <pkg-dir>
+kiln import kpt <oci-or-git-or-dir> [--subpath <path>] [--ref <ref>] [--semver '<range>'] [--insecure] -o <pkg-dir>
 kiln import update <pkg-dir> [--version <ver>] [--ref <ref>] [--dry-run] [--force]
 
 # Feature toggles & local evaluation

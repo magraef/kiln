@@ -1,0 +1,31 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: leader-election
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  description: Enable Kubernetes Lease leader election for high-availability kilnd replicas.
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        id:
+          type: string
+          default: kilnd.kiln.dev
+          description: Leader election Lease name.
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--leader-elect=true"
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: kilnd
+      op: listAppend
+      path: spec.template.spec.containers[name=kilnd].args
+      value: "--leader-election-id=${params.id}"

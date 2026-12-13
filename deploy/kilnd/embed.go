@@ -3,7 +3,7 @@ package kilnd
 
 import "embed"
 
-// FS holds the complete deploy/kilnd Kpt package (Kptfile, CRDs, Namespace, RBAC, Deployment).
+// FS holds the complete deploy/kilnd Kpt package (Kptfile, CRDs, Namespace, RBAC, Deployment, features, and config).
 //
-//go:embed Kptfile resources
+//go:embed Kptfile resources functions config
 var FS embed.FS

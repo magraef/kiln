@@ -2,6 +2,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: kiln-system
+  annotations:
+    kiln.dev/prune: disabled
   labels:
     app.kubernetes.io/name: kilnd
     app.kubernetes.io/part-of: kiln

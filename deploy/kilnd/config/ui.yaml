@@ -1,0 +1,12 @@
+apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: ui
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-ui.yaml
+  enabled: true
+  params:
+    bindAddress: ":8082"
+    readOnly: false

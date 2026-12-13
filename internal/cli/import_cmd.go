@@ -8,6 +8,7 @@ import (
 
 	"github.com/magraef/kiln/internal/importer"
 	"github.com/magraef/kiln/internal/importer/helm"
+	kptimporter "github.com/magraef/kiln/internal/importer/kpt"
 	"github.com/magraef/kiln/internal/importer/kustomize"
 	yamlimporter "github.com/magraef/kiln/internal/importer/yaml"
 	"github.com/spf13/cobra"
@@ -19,6 +20,7 @@ func newImportCommand(
 	helmAdapter *helm.Adapter,
 	kustomizeAdapter *kustomize.Adapter,
 	yamlAdapter *yamlimporter.Adapter,
+	kptAdapter *kptimporter.Adapter,
 ) *cobra.Command {
 	importCmd := &cobra.Command{
 		Use:   "import",
@@ -29,8 +31,9 @@ func newImportCommand(
 		newImportHelmCommand(helmAdapter),
 		newImportKustomizeCommand(kustomizeAdapter),
 		newImportYAMLCommand(yamlAdapter),
+		newImportKptCommand(kptAdapter),
 		newImportInspectCommand(helmAdapter),
-		newImportUpdateCommand(helmAdapter, kustomizeAdapter, yamlAdapter),
+		newImportUpdateCommand(helmAdapter, kustomizeAdapter, yamlAdapter, kptAdapter),
 	)
 	return importCmd
 }
@@ -402,10 +405,63 @@ func newImportYAMLCommand(adapter *yamlimporter.Adapter) *cobra.Command {
 	return cmd
 }
 
+func newImportKptCommand(adapter *kptimporter.Adapter) *cobra.Command {
+	var (
+		source    string
+		subpath   string
+		ref       string
+		semver    string
+		insecure  bool
+		outputDir string
+		pkgName   string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "kpt [oci-or-git-or-dir]",
+		Short: "Import an upstream Kpt package (OCI, Git, or local directory) with ImportLock tracking",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			src := strings.TrimSpace(source)
+			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
+				src = strings.TrimSpace(args[0])
+			}
+			if src == "" {
+				return fmt.Errorf("a source (oci://..., Git URL, or local directory) is required")
+			}
+			res, err := adapter.Import(cmd.Context(), kptimporter.Spec{
+				Source:      src,
+				Subpath:     subpath,
+				Ref:         ref,
+				Semver:      semver,
+				Insecure:    insecure,
+				OutputDir:   outputDir,
+				PackageName: pkgName,
+			})
+			if err != nil {
+				return err
+			}
+			printImportResult(cmd.OutOrStdout(), cmd.ErrOrStderr(), "Imported", res)
+			return nil
+		},
+	}
+
+	f := cmd.Flags()
+	f.StringVarP(&source, "source", "s", "", "Upstream Kpt package source (oci://..., Git URL, or local directory)")
+	f.StringVar(&subpath, "subpath", "", "Subpath inside the upstream Git repository, OCI artifact, or local directory")
+	f.StringVar(&ref, "ref", "", "Git branch, tag, or commit SHA when importing from a Git repository")
+	f.StringVar(&semver, "semver", "", "Optional OCI semver range constraint (e.g. ^0.1.0)")
+	f.BoolVar(&insecure, "insecure", false, "Allow plain HTTP connections for OCI sources")
+	f.StringVarP(&outputDir, "output", "o", "", "Output directory for the imported Kpt package")
+	f.StringVar(&pkgName, "name", "", "Override Kpt package name (defaults to output directory basename)")
+	_ = cmd.MarkFlagRequired("output")
+	return cmd
+}
+
 func newImportUpdateCommand(
 	helmAdapter *helm.Adapter,
 	kustomizeAdapter *kustomize.Adapter,
 	yamlAdapter *yamlimporter.Adapter,
+	kptAdapter *kptimporter.Adapter,
 ) *cobra.Command {
 	var (
 		version      string
@@ -438,6 +494,14 @@ func newImportUpdateCommand(
 			case importer.UpstreamTypeYAML:
 				res, err = yamlAdapter.Update(cmd.Context(), yamlimporter.UpdateSpec{
 					PackageDir: pkgDir,
+					Ref:        ref,
+					IsDryRun:   isDryRun,
+					IsForce:    isForce,
+				})
+			case "kpt":
+				res, err = kptAdapter.Update(cmd.Context(), kptimporter.UpdateSpec{
+					PackageDir: pkgDir,
+					Version:    version,
 					Ref:        ref,
 					IsDryRun:   isDryRun,
 					IsForce:    isForce,
