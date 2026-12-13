@@ -1,6 +1,12 @@
-# Kiln — Kpt-native GitOps Engine
+<p align="center">
+  <img src="docs/assets/kiln-logo.png" alt="Kiln logo" width="160"/>
+</p>
 
-**A lightweight, strictly Kpt-compliant package execution engine with a CLI, Helm-to-KRM function generator and low-overhead GitOps controller.**
+<h1 align="center">Kiln — Kpt-native GitOps Engine</h1>
+
+<p align="center">
+  <strong>A lightweight, strictly Kpt-compliant package execution engine with a CLI, Helm-to-KRM function generator and low-overhead GitOps controller.</strong>
+</p>
 
 > Ready to try Kiln? Start with the [Getting Started Guide](docs/getting-started.md), explore [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md), browse the [Built-in KRM Functions Reference](docs/krm-functions-reference.md), or write your own in [Custom KRM Functions (WASI / `wazero`)](docs/custom-functions.md).
 
@@ -155,6 +161,7 @@ The controller continuously reconciles Kpt packages from Git repositories and OC
 - Executes the package's `Kptfile` pipeline via the in-process KRM function engine.
 - Decrypts SOPS secrets in memory, strips `local-config` objects and applies via Kubernetes SSA.
 - Tracks compact `.status.inventory`, assesses `kstatus` health and prunes orphaned resources.
+- Includes an optional, zero-dependency embedded web UI on `:8082` with live SSE updates, on-demand resource inspection & pod logs, live SSA diff, rollout history/rollback, and `--ui-read-only` / `--ui-bind-address=0` controls ([details](docs/getting-started.md#85-embedded-web-ui-8082)).
 
 ---
 
@@ -549,7 +556,7 @@ Kiln is **not** intended to:
 
 ## Documentation
 
-- [Getting Started Guide](docs/getting-started.md) — installation, `~/.kiln/config.yaml`, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
+- [Getting Started Guide](docs/getting-started.md) — installation, `~/.kiln/config.yaml`, kubeconfig & context switching, first package, SOPS secrets, CLI `diff`/`apply`/`destroy`, OCI publishing, and `kilnd` GitOps setup
 - [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md) — single-package multi-cluster overrides, adding custom resources (`extra/`, `secrets/`), Kpt subpackages, `apply-setters` vs `apply-replacements` vs `ApplyFeature`, and safe `kiln import update`
 - [Writing & Running Custom KRM Functions (WASI / `wazero`)](docs/custom-functions.md) — authoring Go/TinyGo/Rust `wasip1` KRM functions (`kiln fn init|build|push`), local `--wasm-map` dev loop, `FunctionSource` CRDs, trust policy, and SOPS secret boundaries
 - [Rollout History & Rollback](docs/rollout-history-and-rollback.md) — `status.history` retention, per-deployment `spec.pinnedRevision` rollbacks, cache-miss Git/OCI fallback, `kiln rollout history|undo|resume`, and embedded UI rollback workflow
@@ -565,3 +572,9 @@ Kiln makes standard Kpt packages a complete, ergonomic and ultra-lightweight fou
 Import existing Helm charts once, automatically turn chart capabilities into validated KRM feature functions, customize through `Kptfile` pipelines and reconcile everywhere through one tiny Go engine.
 
 **Import from anywhere. Transform with Kpt functions. Deploy with one engine. Reconcile with minimal overhead.**
+
+---
+
+## License
+
+Kiln is licensed under the [Apache License 2.0](LICENSE).

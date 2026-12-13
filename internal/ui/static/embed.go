@@ -5,5 +5,5 @@ import "embed"
 
 // FS holds the embedded static CSS and JS assets served under /static/.
 //
-//go:embed pico.min.css kiln.css htmx.min.js sse.js
+//go:embed pico.min.css kiln.css htmx.min.js sse.js logo.png
 var FS embed.FS

@@ -29,7 +29,7 @@ func IconKiln() templ.Component {
 			templ_7745c5c3_Var1 = templ.NopComponent
 		}
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" aria-hidden=\"true\"><path d=\"M12 2.5C12 2.5 7 7.2 7 12.2C7 15.1 9.2 17.5 12 17.5C14.8 17.5 17 15.1 17 12.2C17 10.2 15.9 8.3 14.9 7C14.8 8.6 13.7 9.6 12.7 9.6C13.6 7.4 13.4 4.7 12 2.5Z\" fill=\"#f0883e\"></path> <path d=\"M5 19.5H19\" stroke=\"#f0883e\" stroke-width=\"2\" stroke-linecap=\"round\"></path> <path d=\"M7.5 22H16.5\" stroke=\"#d29922\" stroke-width=\"2\" stroke-linecap=\"round\"></path></svg>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 1, "<img src=\"/static/logo.png\" alt=\"\" width=\"28\" height=\"28\" class=\"kiln-brand-logo\" aria-hidden=\"true\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

@@ -13,6 +13,7 @@ This guide walks you step by step through installing Kiln, authoring or importin
 
 1. [Prerequisites & Installation](#1-prerequisites--installation)
    - [Local CLI Configuration (`~/.kiln/config.yaml`)](#local-cli-configuration-kilnconfigyaml)
+   - [Kubeconfig & Switching Contexts](#kubeconfig--switching-contexts)
 2. [How Kiln Works (2-Minute Mental Model)](#2-how-kiln-works-2-minute-mental-model)
 3. [Create or Import Your First Package](#3-create-or-import-your-first-package)
    - [Option A: Import a Helm Chart](#option-a-import-a-helm-chart)
@@ -26,7 +27,8 @@ This guide walks you step by step through installing Kiln, authoring or importin
    - [Bootstrap a Cluster (`kiln bootstrap`)](#82-bootstrap-a-cluster-kiln-bootstrap)
    - [Configure `PackageSource` (OCI & Git)](#83-configure-packagesource-oci--git)
    - [Configure `PackageDeployment`](#84-configure-packagedeployment)
-   - [Observe Status, Events & Metrics](#85-observe-status-events--metrics)
+   - [Embedded Web UI (`:8082`)](#85-embedded-web-ui-8082)
+   - [Observe Status, Events & Metrics](#86-observe-status-events--metrics)
 9. [Running Unit & Real-K3s Integration Tests](#9-running-unit--real-k3s-integration-tests)
 10. [Annotations & Quick Command Reference](#10-annotations--quick-command-reference)
 
@@ -91,6 +93,59 @@ wasm:
 
 > [!NOTE]
 > Local CLI credentials and `~/.kiln/config.yaml` apply strictly to the `kiln` CLI. The in-cluster `kilnd` controller never probes ambient SSH/Git/SOPS credentials and reads only explicitly referenced Kubernetes `Secret`s.
+
+### Kubeconfig & Switching Contexts
+
+Every cluster-facing `kiln` command loads its Kubernetes client using standard `client-go` kubeconfig rules (`NewClientFromKubeconfig`).
+
+**Kubeconfig resolution order (highest → lowest):**
+
+1. **`--kubeconfig <path>`** flag on the command
+2. **`KUBECONFIG`** environment variable (supports `:`-separated paths, merged in order)
+3. **`~/.kube/config`** (default)
+4. **In-cluster service account** (automatic fallback when `kiln` runs inside a Kubernetes Pod)
+
+**Ways to switch clusters or contexts:**
+
+1. **Per-command flags (recommended for one-off or multi-cluster runs):** pass `--context` (and optionally `--kubeconfig`) to override `current-context` without modifying `~/.kube/config`:
+
+   ```bash
+   # Target a specific context from your default kubeconfig
+   kiln diff ./packages/workloads/traefik --context homelab
+   kiln apply ./packages/workloads/traefik --context homelab --prune --wait
+
+   # Target a separate kubeconfig file and context
+   kiln bootstrap --kubeconfig ~/.kube/prod.yaml --context prod-eu
+   kiln rollout history payments-api -n prod --kubeconfig ~/.kube/prod.yaml --context prod-eu
+   ```
+
+2. **Standard `kubectl` context switching:** when `--context` is omitted, `kiln` uses the `current-context` in your active kubeconfig, so `kubectl config use-context <name>` (or `kubectx <name>`) switches the target cluster for `kiln` too:
+
+   ```bash
+   kubectl config get-contexts
+   kubectl config use-context staging
+   kiln diff ./packages/workloads/traefik
+   ```
+
+3. **Per-shell or CI isolation via `KUBECONFIG`:** set `KUBECONFIG` in your shell or CI job to keep cluster selection scoped to that process:
+
+   ```bash
+   export KUBECONFIG="$HOME/.kube/homelab.yaml"
+   kiln apply ./packages/workloads/traefik --prune --wait
+   ```
+
+**Commands accepting `--kubeconfig` and `--context`:**
+
+| Command | Connects to Cluster? | Supports `--kubeconfig` & `--context` |
+| --- | --- | --- |
+| `kiln diff`, `kiln apply`, `kiln destroy` | Yes | Yes |
+| `kiln bootstrap` | Yes | Yes |
+| `kiln secret create git-ssh\|git-token\|oci\|sops-age` | Yes (unless `--export`) | Yes |
+| `kiln rollout history\|undo\|resume` | Yes | Yes |
+| `kiln import`, `kiln feature`, `kiln validate`, `kiln render`, `kiln pkg`, `kiln fn` | No (offline / registry only) | N/A |
+
+> [!NOTE]
+> `~/.kiln/config.yaml` intentionally does not store kubeconfig or context settings so `kiln` always stays in sync with `kubectl` and `KUBECONFIG`. For the `kilnd` controller, in-cluster runs use the Pod's `ServiceAccount` automatically; local development runs also honor `KUBECONFIG` / `~/.kube/config` via `controller-runtime`.
 
 ---
 
@@ -765,7 +820,35 @@ spec:
 
 Deleting a `PackageDeployment` triggers the `kiln.dev/finalizer`, which cleanly prunes all owned resources in reverse wave order (respecting CRD/Namespace protections) before removing the custom resource.
 
-### 8.5 Observe Status, Events & Metrics
+### 8.5 Embedded Web UI (`:8082`)
+
+`kilnd` includes an optional, zero-dependency server-rendered web UI embedded directly inside the controller binary (no separate UI pod, Redis, or database). It listens on `:8082` by default and is exposed via `Service/kilnd` (`port: 8082`).
+
+#### Access Locally via Port-Forward
+
+```bash
+kubectl -n kiln-system port-forward svc/kilnd 8082:8082
+# Open http://localhost:8082
+```
+
+#### Capabilities
+
+- **Live SSE updates (`/events`):** Deployment and source status updates stream automatically without polling.
+- **Deployments overview (`/`):** Health status, active revision, inventory counts, and one-click **Sync All**.
+- **Deployment detail (`/deployments/<ns>/<name>`):**
+  - **Resources & Live Inspector:** On-demand (cacheless) Kubernetes resource inspection (with `Secret` data redacted) and live **Pod Logs** viewer.
+  - **Live SSA Diff:** Server-Side Apply dry-run drift view against the cluster (with redacted Secrets).
+  - **Rollout History & Rollback:** Inspect `status.history`, trigger one-click **Rollback** to a previous revision, or **Resume** tracking latest.
+  - **Events:** Recent Kubernetes events for the deployment.
+- **Sources (`/sources`):** View `PackageSource` revisions/digests, trigger **Sync**, or **Suspend / Resume**.
+
+#### Configuration & Security
+
+- **Read-only mode:** Pass `--ui-read-only=true` (or set `params.readOnly: true` in `deploy/kilnd`'s `config/ui.yaml`) to disable all mutating UI actions (Sync, Suspend/Resume, Rollback).
+- **Disable completely:** Pass `--ui-bind-address=0` (or disable the `ui` feature in `deploy/kilnd`).
+- **Authentication:** The embedded UI intentionally has no built-in login layer. For remote access beyond `kubectl port-forward`, put it behind an authenticating Ingress/reverse proxy (e.g. Traefik + OIDC middleware) and restrict port `8082` with a `NetworkPolicy`.
+
+### 8.6 Observe Status, Events & Metrics
 
 Check reconciliation status, active revision, and events:
 
@@ -853,16 +936,16 @@ kiln feature disable <pkg-dir> <feature>
 kiln validate <pkg-dir> [-o text|yaml|json] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 kiln render <pkg-dir> [--include-local-config] [--decrypt] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
 
-# Direct / CI cluster delivery
+# Direct / CI cluster delivery (all accept [--kubeconfig <path>] [--context <ctx>])
 kiln diff <pkg-dir> [-n <ns>] [--exit-code] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>] [--kubeconfig <path>] [--context <ctx>]
-kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>]
-kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run]
+kiln apply <pkg-dir> [-n <ns>] [--prune] [--wait] [--timeout 5m] [--dry-run] [--sops-age-key-file <path>] [--override-file <file>] [--set-feature <f>=true|false] [--set-param <k>=<v>] [--kubeconfig <path>] [--context <ctx>]
+kiln destroy <pkg-dir> [-n <ns>] [--prune-crds] [--prune-namespaces] [--dry-run] [--kubeconfig <path>] [--context <ctx>]
 
 # OCI package registry
 kiln pkg push <pkg-dir> oci://<registry>/<repo>:<tag> [--revision <sha>] [--insecure]
 kiln pkg pull oci://<registry>/<repo>[:<tag>] [--semver '<range>'] -o <out-dir>
 
-# GitOps controller bootstrap, secrets & rollbacks
+# GitOps controller bootstrap, secrets & rollbacks (all accept [--kubeconfig <path>] [--context <ctx>])
 kiln secret create git-ssh <name> [-n kiln-system] --private-key-file <path> (--known-hosts-file <path> | --ssh-host <host>) [--passphrase-file <path> | --passphrase-env <VAR>] [--export] [--dry-run]
 kiln secret create git-token <name> [-n kiln-system] [--username <user>] (--token-file <path> | --token-env <VAR>) [--export] [--dry-run]
 kiln secret create oci <name> [-n kiln-system] (--from-docker-config <path> | --server <host> --username <user> (--password-file <path> | --password-env <VAR>)) [--export] [--dry-run]
