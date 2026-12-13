@@ -18,6 +18,7 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 	var (
 		outputFormat string
 		ovFlags      overrideFlags
+		wFlags       wasmFlags
 	)
 
 	cmd := &cobra.Command{
@@ -35,7 +36,16 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 				return err
 			}
 
-			res, runErr := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{Overrides: overrides})
+			wasmResolver, wasmCleanup, err := wFlags.buildResolver(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer wasmCleanup()
+
+			res, runErr := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
+				Overrides: overrides,
+				Resolver:  wasmResolver,
+			})
 			if runErr != nil {
 				var valErr *pipeline.ValidationError
 				if !errors.As(runErr, &valErr) {
@@ -55,6 +65,7 @@ func newValidateCommand(runner *pipeline.Runner) *cobra.Command {
 	}
 
 	ovFlags.bind(cmd.Flags())
+	wFlags.bind(cmd.Flags())
 	cmd.Flags().StringVarP(&outputFormat, "output", "o", "text", "Output format: text | yaml | json")
 	return cmd
 }

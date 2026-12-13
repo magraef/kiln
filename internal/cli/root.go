@@ -123,6 +123,7 @@ func NewRootCommand(opts ...RootOption) *cobra.Command {
 	rootCmd.AddCommand(
 		newImportCommand(cfg.helmAdapter, cfg.kustomizeAdapter, cfg.yamlAdapter),
 		newFeatureCommand(),
+		newFnCommand(),
 		newRenderCommand(cfg.runner, cfg.decrypterFactory),
 		newValidateCommand(cfg.runner),
 		newDiffCommand(cfg.runner, cfg.applyClientFactory, cfg.decrypterFactory),

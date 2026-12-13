@@ -858,4 +858,5 @@ For deeper guides and reference documentation, see:
 - [Multi-Cluster Reuse, Composition & Parameter Propagation](multi-cluster-and-composition.md)
 - [Rollout History & Rollback](rollout-history-and-rollback.md)
 - [Built-in KRM Functions Reference](krm-functions-reference.md)
+- [Writing & Running Custom KRM Functions (WASI / `wazero`)](custom-functions.md)
 - [Helm-to-Package & KRM Function Generator](helm-importer.md)

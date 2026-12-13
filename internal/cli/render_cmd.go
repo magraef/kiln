@@ -15,6 +15,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 		isDecrypt            bool
 		sopsAgeKeyFile       string
 		ovFlags              overrideFlags
+		wFlags               wasmFlags
 	)
 
 	cmd := &cobra.Command{
@@ -40,9 +41,16 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 				}
 			}
 
+			wasmResolver, wasmCleanup, err := wFlags.buildResolver(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer wasmCleanup()
+
 			res, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
 				Overrides: overrides,
 				Decrypter: dec,
+				Resolver:  wasmResolver,
 			})
 			if err != nil {
 				return err
@@ -78,6 +86,7 @@ func newRenderCommand(runner *pipeline.Runner, decrypterFactory DecrypterFactory
 	}
 
 	ovFlags.bind(cmd.Flags())
+	wFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVar(
 		&isIncludeLocalConfig,
 		"include-local-config",

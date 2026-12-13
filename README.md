@@ -2,7 +2,7 @@
 
 **A lightweight, strictly Kpt-compliant package execution engine with a CLI, Helm-to-KRM function generator and low-overhead GitOps controller.**
 
-> Ready to try Kiln? Start with the [Getting Started Guide](docs/getting-started.md), explore [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md), or browse the [Built-in KRM Functions Reference](docs/krm-functions-reference.md).
+> Ready to try Kiln? Start with the [Getting Started Guide](docs/getting-started.md), explore [Multi-Cluster Reuse, Composition & Parameter Propagation](docs/multi-cluster-and-composition.md), browse the [Built-in KRM Functions Reference](docs/krm-functions-reference.md), or write your own in [Custom KRM Functions (WASI / `wazero`)](docs/custom-functions.md).
 
 ## Overview
 

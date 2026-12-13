@@ -3,6 +3,7 @@
 package registry
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,6 +19,70 @@ import (
 // ErrUnknownFunction is returned when a Kptfile references an OCI function image
 // that has no registered in-process processor.
 var ErrUnknownFunction = errors.New("registry: unknown krm function image")
+
+// ContextProcessor processes a KRM ResourceList with cancellation and deadline support.
+type ContextProcessor interface {
+	ProcessContext(ctx context.Context, rl *framework.ResourceList) error
+}
+
+// ContextProcessorFunc adapts a function to ContextProcessor.
+type ContextProcessorFunc func(ctx context.Context, rl *framework.ResourceList) error
+
+// ProcessContext implements ContextProcessor.
+func (f ContextProcessorFunc) ProcessContext(ctx context.Context, rl *framework.ResourceList) error {
+	return f(ctx, rl)
+}
+
+// AdaptProcessor wraps a synchronous framework.ResourceListProcessor as a ContextProcessor.
+func AdaptProcessor(p framework.ResourceListProcessor) ContextProcessor {
+	return ContextProcessorFunc(func(ctx context.Context, rl *framework.ResourceList) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return p.Process(rl)
+	})
+}
+
+// Resolver resolves a Kptfile function image URI to a context-aware processor.
+type Resolver interface {
+	ResolveContext(ctx context.Context, image string) (ContextProcessor, error)
+}
+
+// ChainResolver tries each Resolver in order, falling through only when a resolver
+// returns an error wrapping ErrUnknownFunction.
+type ChainResolver struct {
+	resolvers []Resolver
+}
+
+// NewChainResolver constructs a Resolver that checks resolvers sequentially.
+func NewChainResolver(resolvers ...Resolver) *ChainResolver {
+	filtered := make([]Resolver, 0, len(resolvers))
+	for _, r := range resolvers {
+		if r != nil {
+			filtered = append(filtered, r)
+		}
+	}
+	return &ChainResolver{resolvers: filtered}
+}
+
+// ResolveContext implements Resolver.
+func (c *ChainResolver) ResolveContext(ctx context.Context, image string) (ContextProcessor, error) {
+	var lastErr error
+	for _, r := range c.resolvers {
+		proc, err := r.ResolveContext(ctx, image)
+		if err == nil {
+			return proc, nil
+		}
+		if !errors.Is(err, ErrUnknownFunction) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w %q", ErrUnknownFunction, image)
+}
 
 // Registry maps normalized OCI image base URIs (without tag or digest) to in-process processors.
 type Registry struct {
@@ -73,6 +138,18 @@ func (r *Registry) Resolve(image string) (framework.ResourceListProcessor, error
 		)
 	}
 	return proc, nil
+}
+
+// ResolveContext implements Resolver by wrapping the compiled-in processor with context awareness.
+func (r *Registry) ResolveContext(ctx context.Context, image string) (ContextProcessor, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	proc, err := r.Resolve(image)
+	if err != nil {
+		return nil, err
+	}
+	return AdaptProcessor(proc), nil
 }
 
 // NormalizeImageBase strips any `@digest` and `:tag` suffix from an OCI image URI.

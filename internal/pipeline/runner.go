@@ -40,6 +40,8 @@ func (e *ValidationError) Error() string {
 type RunOptions struct {
 	Overrides []pkgmodel.ConfigOverride
 	Decrypter secrets.Decrypter
+	// Resolver optionally overrides the Runner's default KRM function resolver for this run.
+	Resolver registry.Resolver
 }
 
 // RunResult contains the rendered KRM resources and all diagnostic results emitted by the pipeline.
@@ -58,9 +60,9 @@ func (r *RunResult) HasErrors() bool {
 	return false
 }
 
-// Runner executes Kptfile mutators and validators against loaded packages using an in-process registry.
+// Runner executes Kptfile mutators and validators against loaded packages using an in-process resolver.
 type Runner struct {
-	registry *registry.Registry
+	resolver registry.Resolver
 }
 
 // Option customizes a Runner.
@@ -70,7 +72,16 @@ type Option func(*Runner)
 func WithRegistry(reg *registry.Registry) Option {
 	return func(r *Runner) {
 		if reg != nil {
-			r.registry = reg
+			r.resolver = reg
+		}
+	}
+}
+
+// WithResolver overrides the KRM function resolver (for example chaining built-ins with WASM).
+func WithResolver(res registry.Resolver) Option {
+	return func(r *Runner) {
+		if res != nil {
+			r.resolver = res
 		}
 	}
 }
@@ -78,7 +89,7 @@ func WithRegistry(reg *registry.Registry) Option {
 // New creates a Runner backed by the default in-process KRM function registry.
 func New(opts ...Option) *Runner {
 	r := &Runner{
-		registry: registry.Default(),
+		resolver: registry.Default(),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -101,7 +112,12 @@ func (r *Runner) Run(ctx context.Context, pkg *pkgmodel.Package, opts RunOptions
 		}
 	}
 
-	out, err := r.runPackageTree(ctx, cloned, opts.Decrypter)
+	res := r.resolver
+	if opts.Resolver != nil {
+		res = opts.Resolver
+	}
+
+	out, err := r.runPackageTree(ctx, cloned, opts.Decrypter, res)
 	if err != nil {
 		return out, err
 	}
@@ -115,6 +131,7 @@ func (r *Runner) runPackageTree(
 	ctx context.Context,
 	pkg *pkgmodel.Package,
 	dec secrets.Decrypter,
+	resolver registry.Resolver,
 ) (*RunResult, error) {
 	out := &RunResult{
 		Items:   cloneNodes(pkg.Resources),
@@ -142,7 +159,7 @@ func (r *Runner) runPackageTree(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		subRes, err := r.runPackageTree(ctx, sub, dec)
+		subRes, err := r.runPackageTree(ctx, sub, dec, resolver)
 		if err != nil {
 			return nil, fmt.Errorf("subpackage %q: %w", sub.Subpath, err)
 		}
@@ -182,7 +199,7 @@ func (r *Runner) runPackageTree(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		res, updatedItems, err := r.executeFunction(fn, out.Items, false)
+		res, updatedItems, err := r.executeFunction(ctx, resolver, fn, out.Items, false)
 		if err != nil {
 			return nil, fmt.Errorf("mutator %q (%s): %w", fnDisplayName(fn), fn.Image, err)
 		}
@@ -195,7 +212,7 @@ func (r *Runner) runPackageTree(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		res, _, err := r.executeFunction(fn, cloneNodes(out.Items), true)
+		res, _, err := r.executeFunction(ctx, resolver, fn, cloneNodes(out.Items), true)
 		if err != nil {
 			return nil, fmt.Errorf("validator %q (%s): %w", fnDisplayName(fn), fn.Image, err)
 		}
@@ -206,11 +223,13 @@ func (r *Runner) runPackageTree(
 }
 
 func (r *Runner) executeFunction(
+	ctx context.Context,
+	resolver registry.Resolver,
 	fn pkgmodel.Function,
 	items []*yaml.RNode,
 	isValidator bool,
 ) (framework.Results, []*yaml.RNode, error) {
-	proc, err := r.registry.Resolve(fn.Image)
+	proc, err := resolver.ResolveContext(ctx, fn.Image)
 	if err != nil {
 		return nil, items, err
 	}
@@ -233,7 +252,7 @@ func (r *Runner) executeFunction(
 			Items:          inputItems,
 			FunctionConfig: fnCfg,
 		}
-		if err := proc.Process(rl); err != nil {
+		if err := proc.ProcessContext(ctx, rl); err != nil {
 			return rl.Results, items, err
 		}
 		if isValidator {
@@ -247,7 +266,7 @@ func (r *Runner) executeFunction(
 		Items:          selected,
 		FunctionConfig: fnCfg,
 	}
-	if err := proc.Process(rl); err != nil {
+	if err := proc.ProcessContext(ctx, rl); err != nil {
 		return rl.Results, items, err
 	}
 	combined := make([]*yaml.RNode, 0, len(unselected)+len(rl.Items))

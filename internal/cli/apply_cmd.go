@@ -77,6 +77,7 @@ func newDiffCommand(
 		isForce        bool
 		isExitCode     bool
 		ovFlags        overrideFlags
+		wFlags         wasmFlags
 	)
 
 	cmd := &cobra.Command{
@@ -102,9 +103,16 @@ func newDiffCommand(
 				}
 			}
 
+			wasmResolver, wasmCleanup, err := wFlags.buildResolver(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer wasmCleanup()
+
 			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
 				Overrides: overrides,
 				Decrypter: dec,
+				Resolver:  wasmResolver,
 			})
 			if err != nil {
 				return err
@@ -149,6 +157,7 @@ func newDiffCommand(
 
 	f := cmd.Flags()
 	ovFlags.bind(f)
+	wFlags.bind(f)
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
@@ -177,6 +186,7 @@ func newApplyCommand(
 		isForce          bool
 		isDryRun         bool
 		ovFlags          overrideFlags
+		wFlags           wasmFlags
 	)
 
 	cmd := &cobra.Command{
@@ -202,9 +212,16 @@ func newApplyCommand(
 				}
 			}
 
+			wasmResolver, wasmCleanup, err := wFlags.buildResolver(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer wasmCleanup()
+
 			runRes, err := runner.Run(cmd.Context(), pkg, pipeline.RunOptions{
 				Overrides: overrides,
 				Decrypter: dec,
+				Resolver:  wasmResolver,
 			})
 			if err != nil {
 				return err
@@ -250,6 +267,7 @@ func newApplyCommand(
 
 	f := cmd.Flags()
 	ovFlags.bind(f)
+	wFlags.bind(f)
 	f.StringVarP(&namespace, "namespace", "n", "", "Target namespace for inventory and un-namespaced resources")
 	f.StringVar(&kubeContext, "context", "", "Kubeconfig context name")
 	f.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
