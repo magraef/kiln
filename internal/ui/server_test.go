@@ -1459,3 +1459,81 @@ func TestUI_GitSourcePullCommitInfoAndSyncStatuses(t *testing.T) {
 		t.Errorf("read-only mode should hide Git Pull button on detail page")
 	}
 }
+
+func TestUI_SourcesPageIncludesFunctionSourcesAndSuspendAction(t *testing.T) {
+	srv, ctrlClient := newTestUIServer(t, false)
+
+	reqDigest := true
+	fnSrc := &kilnv1alpha1.FunctionSource{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "acme-fns",
+			Namespace: "kiln-system",
+		},
+		Spec: kilnv1alpha1.FunctionSourceSpec{
+			Registry:      "ghcr.io/acme/kiln-fn/*",
+			RequireDigest: &reqDigest,
+			SecretPolicy:  "deny",
+			SecretRef:     &kilnv1alpha1.LocalObjectReference{Name: "ghcr-creds"},
+		},
+	}
+	if err := ctrlClient.Create(context.Background(), fnSrc); err != nil {
+		t.Fatalf("Create FunctionSource: %v", err)
+	}
+
+	// 1. Default /sources lists both PackageSource and FunctionSource with distinct kind badges.
+	req := httptest.NewRequest(http.MethodGet, "/sources", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sources status = %d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		"Package",
+		"Function",
+		"WASM",
+		"acme-fns",
+		"ghcr.io/acme/kiln-fn/*",
+		"digest pinned",
+		"secrets: deny",
+		"ghcr-creds",
+		"global",
+		"Active",
+		"/actions/function-sources/kiln-system/acme-fns/suspend",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET /sources missing %q", want)
+		}
+	}
+
+	// 2. Filtering kind=function returns only FunctionSource cards.
+	req = httptest.NewRequest(http.MethodGet, "/partials/sources?kind=function", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /partials/sources?kind=function status = %d, want 200", rec.Code)
+	}
+	fnOnly := rec.Body.String()
+	if !strings.Contains(fnOnly, "acme-fns") {
+		t.Errorf("kind=function missing acme-fns")
+	}
+	if strings.Contains(fnOnly, "platform-oci") {
+		t.Errorf("kind=function should exclude PackageSource platform-oci")
+	}
+
+	// 3. POST /actions/function-sources/{ns}/{name}/suspend toggles spec.suspend.
+	req = httptest.NewRequest(http.MethodPost, "/actions/function-sources/kiln-system/acme-fns/suspend", nil)
+	req.Header.Set("HX-Request", "true")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST suspend FunctionSource status = %d, want 200", rec.Code)
+	}
+	var updated kilnv1alpha1.FunctionSource
+	if err := ctrlClient.Get(context.Background(), types.NamespacedName{Namespace: "kiln-system", Name: "acme-fns"}, &updated); err != nil {
+		t.Fatalf("Get FunctionSource: %v", err)
+	}
+	if !updated.Spec.Suspend {
+		t.Fatalf("expected FunctionSource spec.suspend to be toggled to true")
+	}
+}

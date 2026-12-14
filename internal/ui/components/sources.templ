@@ -5,7 +5,7 @@ import "fmt"
 templ SourcesPage(view SourcesView) {
 	@Layout("Sources", view.Nav) {
 		<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.85rem;">
-			<h1 style="margin:0;font-size:1.35rem;">Package Sources</h1>
+			<h1 style="margin:0;font-size:1.35rem;">Sources</h1>
 		</div>
 		<form
 			id="sources-filter-form"
@@ -13,16 +13,21 @@ templ SourcesPage(view SourcesView) {
 			hx-get="/partials/sources"
 			hx-target="#sources-list"
 			hx-swap="innerHTML"
-			hx-trigger="submit, input changed delay:200ms from:input[type=search]"
+			hx-trigger="submit, change from:select, input changed delay:200ms from:input[type=search]"
 		>
 			<input
 				type="search"
 				name="q"
 				value={ view.Query }
-				placeholder="Filter sources by name, namespace, or URL..."
+				placeholder="Filter sources by name, namespace, URL, or registry..."
 				aria-label="Filter sources"
 				autocomplete="off"
 			/>
+			<select name="kind" aria-label="Filter by source kind">
+				<option value="" selected?={ view.KindFilter == "" }>All kinds</option>
+				<option value="package" selected?={ view.KindFilter == "package" }>Package Sources</option>
+				<option value="function" selected?={ view.KindFilter == "function" }>Function Sources</option>
+			</select>
 		</form>
 		<section
 			id="sources-list"
@@ -37,14 +42,17 @@ templ SourcesPage(view SourcesView) {
 }
 
 templ SourcesList(view SourcesView) {
-	if len(view.Sources) == 0 {
+	if len(view.Sources) == 0 && len(view.FunctionSources) == 0 {
 		<div class="kiln-empty">
-			<p>No <code>PackageSource</code> resources match the current filter.</p>
+			<p>No <code>PackageSource</code> or <code>FunctionSource</code> resources match the current filter.</p>
 		</div>
 	} else {
 		<div class="kiln-source-list">
 			for _, src := range view.Sources {
 				@SourceCardItem(src, view.Nav.IsReadOnly)
+			}
+			for _, fnSrc := range view.FunctionSources {
+				@FunctionSourceCardItem(fnSrc, view.Nav.IsReadOnly)
 			}
 		</div>
 	}
@@ -54,6 +62,7 @@ templ SourceCardItem(src SourceCardData, isReadOnly bool) {
 	<article class={ "kiln-source-card", templ.KV("card-failed", src.Status == "Failed"), templ.KV("card-outofsync", src.Status == "Out of Sync") }>
 		<div class="kiln-source-main">
 			<div class="kiln-source-title">
+				@SourceKindBadge("PackageSource")
 				@SourceTypeBadge(src.SourceType)
 				<span>{ src.Name }</span>
 				<span class="kiln-card-ns">{ src.Namespace }</span>
@@ -121,6 +130,59 @@ templ SourceCardItem(src SourceCardData, isReadOnly bool) {
 					hx-swap="none"
 				>
 					if src.IsSuspended {
+						@IconPlay()
+						<span>Resume</span>
+					} else {
+						@IconPause()
+						<span>Suspend</span>
+					}
+				</button>
+			}
+		</div>
+	</article>
+}
+
+templ FunctionSourceCardItem(fnSrc FunctionSourceCard, isReadOnly bool) {
+	<article class="kiln-source-card">
+		<div class="kiln-source-main">
+			<div class="kiln-source-title">
+				@SourceKindBadge("FunctionSource")
+				@SourceTypeBadge("wasm")
+				<span>{ fnSrc.Name }</span>
+				<span class="kiln-card-ns">{ fnSrc.Namespace }</span>
+			</div>
+			<div class="kiln-source-url">{ fnSrc.Registry }</div>
+			<div class="kiln-chip-row" style="margin-top:0.2rem;">
+				if fnSrc.IsGlobal {
+					<span class="kiln-chip">global</span>
+				}
+				if fnSrc.IsRequireDigest {
+					<span class="kiln-chip">digest pinned</span>
+				} else {
+					<span class="kiln-chip">tags allowed</span>
+				}
+				<span class="kiln-chip">{ fmt.Sprintf("secrets: %s", fnSrc.SecretPolicy) }</span>
+				if fnSrc.IsInsecure {
+					<span class="kiln-chip">insecure http</span>
+				}
+				if fnSrc.SecretRefLabel != "" {
+					<span class="kiln-chip">
+						@IconLock()
+						{ fnSrc.SecretRefLabel }
+					</span>
+				}
+			</div>
+		</div>
+		<div class="kiln-source-right">
+			@StatusBadge(fnSrc.Status)
+			if !isReadOnly {
+				<button
+					type="button"
+					class="kiln-btn kiln-btn-sm"
+					hx-post={ fnSrc.SuspendURL }
+					hx-swap="none"
+				>
+					if fnSrc.IsSuspended {
 						@IconPlay()
 						<span>Resume</span>
 					} else {

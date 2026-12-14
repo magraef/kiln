@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	// DefaultCacheMaxBytes bounds the on-disk/tmpfs artifact store (32 MiB).
-	DefaultCacheMaxBytes int64 = 32 << 20
+	// DefaultCacheMaxBytes bounds the on-disk/tmpfs artifact store (1 GiB).
+	DefaultCacheMaxBytes int64 = 1 << 30
 )
 
 // ErrArtifactNotFound indicates the requested artifact digest is not in the local store.

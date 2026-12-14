@@ -31,11 +31,11 @@ spec:
             - --health-probe-bind-address=:8081
             - --concurrency=2 # kpt-set: --concurrency=${concurrency}
             - --cache-dir=/tmp/kiln-cache
-            - --cache-max-bytes=33554432 # kpt-set: --cache-max-bytes=${cacheMaxBytes}
+            - --cache-max-bytes=1073741824 # kpt-set: --cache-max-bytes=${cacheMaxBytes}
             - --global-secret-namespace=kiln-system # kpt-set: --global-secret-namespace=${globalSecretNamespace}
           env:
             - name: GOMEMLIMIT
-              value: 48MiB # kpt-set: ${gomemlimit}
+              value: 200MiB # kpt-set: ${gomemlimit}
             - name: GOGC
               value: "50"
           ports:
@@ -62,10 +62,11 @@ spec:
             periodSeconds: 10
           resources:
             requests:
-              cpu: 10m
-              memory: 24Mi
-            limits:
+              cpu: 50m
               memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -79,4 +80,4 @@ spec:
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: 1536Mi

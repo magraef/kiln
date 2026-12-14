@@ -277,11 +277,28 @@ type SourceCardData struct {
 	SuspendURL      string
 }
 
+// FunctionSourceCard holds display fields for a single FunctionSource row.
+type FunctionSourceCard struct {
+	Name            string
+	Namespace       string
+	Registry        string
+	SecretPolicy    string
+	IsRequireDigest bool
+	IsInsecure      bool
+	IsGlobal        bool
+	SecretRefLabel  string
+	Status          string
+	IsSuspended     bool
+	SuspendURL      string
+}
+
 // SourcesView is the view model for the sources page and partial.
 type SourcesView struct {
-	Nav     NavState
-	Query   string
-	Sources []SourceCardData
+	Nav             NavState
+	Query           string
+	KindFilter      string
+	Sources         []SourceCardData
+	FunctionSources []FunctionSourceCard
 }
 
 // ToastData configures a transient feedback toast swapped out-of-band via HTMX.

@@ -60,6 +60,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /actions/deployments/{namespace}/{name}/resume-latest", s.handleResumeLatestDeployment)
 	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/sync", s.handleSyncSource)
 	mux.HandleFunc("POST /actions/sources/{namespace}/{name}/suspend", s.handleToggleSuspendSource)
+	mux.HandleFunc("POST /actions/function-sources/{namespace}/{name}/suspend", s.handleToggleSuspendFunctionSource)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -577,6 +578,34 @@ func (s *Server) handleToggleSuspendSource(w http.ResponseWriter, r *http.Reques
 	}))
 }
 
+func (s *Server) handleToggleSuspendFunctionSource(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var fnSrc kilnv1alpha1.FunctionSource
+	if err := s.apiReader.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &fnSrc); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to load function source %s/%s", ns, name), err)
+		return
+	}
+
+	orig := fnSrc.DeepCopy()
+	fnSrc.Spec.Suspend = !fnSrc.Spec.Suspend
+	if err := s.client.Patch(r.Context(), &fnSrc, client.MergeFrom(orig)); err != nil {
+		s.renderToastError(w, r, fmt.Sprintf("Failed to update suspend state for %s/%s", ns, name), err)
+		return
+	}
+
+	s.broker.Publish(Event{Name: eventSourcesChanged, Data: "function-source-suspend-toggled"})
+	actionLabel := "Resumed"
+	if fnSrc.Spec.Suspend {
+		actionLabel = "Suspended"
+	}
+	s.renderComponent(w, r, components.ToastOOB(components.ToastData{
+		Variant: "success",
+		Message: fmt.Sprintf("%s function source %s/%s", actionLabel, ns, name),
+	}))
+}
+
 func (s *Server) patchReconcileAnnotation(
 	ctx context.Context,
 	obj client.Object,
@@ -612,13 +641,15 @@ func (s *Server) loadDeploymentsView(r *http.Request) (components.DeploymentsVie
 		return components.DeploymentsView{}, fmt.Errorf("listing package sources: %w", err)
 	}
 
+	fnSources := s.listFunctionSourcesBestEffort(r.Context())
+
 	q := r.URL.Query()
 	filter := components.DeploymentFilter{
 		Query:     strings.TrimSpace(q.Get("q")),
 		Namespace: strings.TrimSpace(q.Get("namespace")),
 		Status:    strings.TrimSpace(q.Get("status")),
 	}
-	nav := s.newNavState("deployments", len(depList.Items), len(srcList.Items))
+	nav := s.newNavState("deployments", len(depList.Items), len(srcList.Items)+len(fnSources))
 
 	return buildDeploymentsView(depList.Items, srcList.Items, filter, nav, s.now()), nil
 }
@@ -634,9 +665,32 @@ func (s *Server) loadSourcesView(r *http.Request) (components.SourcesView, error
 		return components.SourcesView{}, fmt.Errorf("listing package deployments: %w", err)
 	}
 
-	nav := s.newNavState("sources", len(depList.Items), len(srcList.Items))
+	fnSources := s.listFunctionSourcesBestEffort(r.Context())
+	nav := s.newNavState("sources", len(depList.Items), len(srcList.Items)+len(fnSources))
+	q := r.URL.Query()
 
-	return buildSourcesView(srcList.Items, depList.Items, r.URL.Query().Get("q"), nav, s.now()), nil
+	return buildSourcesView(
+		srcList.Items,
+		fnSources,
+		depList.Items,
+		q.Get("q"),
+		q.Get("kind"),
+		s.globalSecretNamespace,
+		nav,
+		s.now(),
+	), nil
+}
+
+func (s *Server) listFunctionSourcesBestEffort(ctx context.Context) []kilnv1alpha1.FunctionSource {
+	if s.apiReader == nil {
+		return nil
+	}
+	var fnList kilnv1alpha1.FunctionSourceList
+	if err := s.apiReader.List(ctx, &fnList); err != nil {
+		s.logger.DebugContext(ctx, "skipping function sources in ui list", "error", err)
+		return nil
+	}
+	return fnList.Items
 }
 
 func (s *Server) loadDeploymentContext(
@@ -668,7 +722,8 @@ func (s *Server) loadDeploymentContext(
 		}
 	}
 
-	nav := s.newNavState(activeNav, len(depList.Items), len(srcList.Items))
+	fnSources := s.listFunctionSourcesBestEffort(ctx)
+	nav := s.newNavState(activeNav, len(depList.Items), len(srcList.Items)+len(fnSources))
 
 	return &pd, srcPtr, depList.Items, nav, nil
 }

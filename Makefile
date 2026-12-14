@@ -15,7 +15,7 @@ ui-dev:
 	templ generate -path ./internal/ui/components --watch
 
 ui-preview:
-	KILN_UI_PREVIEW=127.0.0.1:8082 go test -v ./internal/ui -run TestUI_DevPreview
+	KILN_UI_PREVIEW=127.0.0.1:8082 go test -v -timeout 0 ./internal/ui -run TestUI_DevPreview
 
 build: build-fn
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kiln ./cmd/kiln

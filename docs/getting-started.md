@@ -874,20 +874,26 @@ kubectl -n kiln-system logs deploy/kilnd
 
 `kilnd` exposes structured JSON logs on stdout, health probes on `:8081` (`/healthz`, `/readyz`), and Prometheus metrics on `:8080/metrics`:
 
-- `kiln_reconcile_duration_seconds{controller,result}` — histogram of reconcile durations
-- `kiln_package_ready{namespace,name}` — `1` when Ready, `0` otherwise
+- `kiln_reconcile_duration_seconds{controller,result}` — histogram of reconcile durations (`success`, `error`, `noop`, `suspended`, `requeue`)
+- `kiln_package_ready{namespace,name}` — `1` when `PackageDeployment` is Ready, `0` otherwise
+- `kiln_source_ready{namespace,name}` — `1` when `PackageSource` is Ready, `0` otherwise
 - `kiln_resources_managed{namespace,name}` — count of resources currently tracked in `.status.inventory`
+- `kiln_ui_http_requests_total{method,route,status_class}`, `kiln_ui_http_request_duration_seconds{method,route}`, `kiln_ui_sse_subscribers`, `kiln_ui_sse_dropped_events_total` — embedded UI HTTP & SSE telemetry
 
-#### `kilnd` Runtime Flags
+#### `kilnd` Default Pod Resources & Runtime Flags
+
+The bundled [`deploy/kilnd`](../deploy/kilnd/resources/deployment.yaml) manifest ships with `requests: 50m CPU / 64Mi memory`, `limits: 200m CPU / 256Mi memory`, `GOMEMLIMIT=200MiB`, a `1 GiB` artifact cache (`--cache-max-bytes=1073741824`), and a `1536Mi` `/tmp` `emptyDir` volume.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--metrics-bind-address` | `:8080` | Prometheus metrics bind address (`0` to disable) |
 | `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz` probe bind address |
+| `--pprof-bind-address` | `""` | Optional pprof bind address (e.g. `127.0.0.1:6060`; disabled by default, also via `KILN_PPROF_BIND_ADDRESS`) |
+| `--log-level` | `info` | Structured JSON log level: `debug`, `info`, `warn`, `error` (also via `LOG_LEVEL`) |
 | `--concurrency` | `2` | Maximum concurrent reconciles per controller |
 | `--namespace` | `""` | Restrict controller watch to a single namespace |
 | `--cache-dir` | `$TMPDIR/kiln-cache` | Bounded digest-keyed artifact cache & ephemeral git storage |
-| `--cache-max-bytes` | `33554432` (32 MiB) | Maximum on-disk artifact cache size |
+| `--cache-max-bytes` | `1073741824` (1 GiB) | Maximum on-disk artifact cache size |
 | `--leader-elect` | `false` | Enable leader election lease |
 | `--leader-election-id` | `kilnd.kiln.dev` | Leader election lease name |
 

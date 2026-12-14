@@ -2,7 +2,7 @@ package components
 
 func statusBadgeClass(status string) string {
 	switch status {
-	case "Synced", "Ready", "ArtifactReady", "Current":
+	case "Synced", "Ready", "ArtifactReady", "Current", "Active":
 		return "kiln-badge kiln-badge-ready"
 	case "Out of Sync":
 		return "kiln-badge kiln-badge-outofsync"
@@ -34,8 +34,23 @@ templ SourceTypeBadge(sourceType string) {
 		} else if sourceType == "git" {
 			@IconGit()
 			Git
+		} else if sourceType == "wasm" {
+			@IconFunction()
+			WASM
 		} else {
 			{ sourceType }
+		}
+	</span>
+}
+
+templ SourceKindBadge(kind string) {
+	<span class="kiln-chip" title={ kind }>
+		if kind == "FunctionSource" {
+			@IconFunction()
+			Function
+		} else {
+			@IconPackage()
+			Package
 		}
 	</span>
 }

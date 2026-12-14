@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/magraef/kiln/internal/apply"
+	"github.com/magraef/kiln/internal/controller"
 	"github.com/magraef/kiln/internal/pipeline"
 	"github.com/magraef/kiln/internal/source"
 	"github.com/magraef/kiln/internal/ui/static"
@@ -107,6 +108,11 @@ func New(opts Options) (*Server, error) {
 		bindAddr = DefaultBindAddress
 	}
 
+	globalNS := strings.TrimSpace(opts.GlobalSecretNamespace)
+	if globalNS == "" {
+		globalNS = controller.DefaultGlobalSecretNamespace
+	}
+
 	s := &Server{
 		bindAddr:              bindAddr,
 		version:               opts.Version,
@@ -123,7 +129,7 @@ func New(opts Options) (*Server, error) {
 		staticFS:              staticFS,
 		isDevStatic:           isDevStatic,
 		cssVersion:            computeAssetHash(staticFS, "kiln.css"),
-		globalSecretNamespace: opts.GlobalSecretNamespace,
+		globalSecretNamespace: globalNS,
 		nowFn:                 opts.Now,
 	}
 	s.handler = s.buildHandler()

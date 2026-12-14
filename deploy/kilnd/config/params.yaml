@@ -7,6 +7,6 @@ metadata:
 data:
   image: ghcr.io/magraef/kilnd:latest
   concurrency: "2"
-  cacheMaxBytes: "33554432"
+  cacheMaxBytes: "1073741824"
   globalSecretNamespace: kiln-system
-  gomemlimit: 48MiB
+  gomemlimit: 200MiB

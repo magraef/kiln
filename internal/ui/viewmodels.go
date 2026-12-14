@@ -477,96 +477,166 @@ func buildDeploymentDetailBase(
 
 func buildSourcesView(
 	sources []kilnv1alpha1.PackageSource,
+	functionSources []kilnv1alpha1.FunctionSource,
 	deployments []kilnv1alpha1.PackageDeployment,
 	query string,
+	kindFilter string,
+	globalNamespace string,
 	nav components.NavState,
 	now time.Time,
 ) components.SourcesView {
-	depCounts := make(map[types.NamespacedName]int, len(sources))
-	for _, pd := range deployments {
-		srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
-		depCounts[types.NamespacedName{Namespace: srcNS, Name: pd.Spec.SourceRef.Name}]++
+	normalizedKind := strings.ToLower(strings.TrimSpace(kindFilter))
+	if normalizedKind != "package" && normalizedKind != "function" {
+		normalizedKind = ""
+	}
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+
+	rows := []components.SourceCardData{}
+	if normalizedKind == "" || normalizedKind == "package" {
+		depCounts := make(map[types.NamespacedName]int, len(sources))
+		for _, pd := range deployments {
+			srcNS := effectiveNamespace(pd.Spec.SourceRef.Namespace, pd.Namespace)
+			depCounts[types.NamespacedName{Namespace: srcNS, Name: pd.Spec.SourceRef.Name}]++
+		}
+
+		sorted := make([]kilnv1alpha1.PackageSource, len(sources))
+		copy(sorted, sources)
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].Namespace != sorted[j].Namespace {
+				return sorted[i].Namespace < sorted[j].Namespace
+			}
+			return sorted[i].Name < sorted[j].Name
+		})
+
+		rows = make([]components.SourceCardData, 0, len(sorted))
+		for i := range sorted {
+			src := &sorted[i]
+			sourceType, srcURL, refLabel := describeSourceSpec(src)
+
+			if queryLower != "" {
+				matchesName := strings.Contains(strings.ToLower(src.Name), queryLower)
+				matchesNS := strings.Contains(strings.ToLower(src.Namespace), queryLower)
+				matchesURL := strings.Contains(strings.ToLower(srcURL), queryLower)
+				if !matchesName && !matchesNS && !matchesURL {
+					continue
+				}
+			}
+
+			status, reason, msg := classifySourceStatus(src)
+			revision := ""
+			commitShort := ""
+			commitFull := ""
+			commitMessage := ""
+			commitAuthor := ""
+			digestShort := ""
+			sizeLabel := ""
+			lastUpdate := ""
+			if src.Status.Artifact != nil {
+				revision = shortRevision(src.Status.Artifact.Revision)
+				if sourceType == "git" {
+					commitShort, commitFull = extractGitCommit(src.Status.Artifact.Revision)
+					commitMessage = strings.TrimSpace(src.Status.Artifact.Message)
+					commitAuthor = strings.TrimSpace(src.Status.Artifact.Author)
+				}
+				digestShort = shortDigest(src.Status.Artifact.Digest)
+				sizeLabel = formatBytes(src.Status.Artifact.Size)
+				lastUpdate = formatRelativeTime(src.Status.Artifact.LastUpdateTime.Time, now)
+			}
+
+			escNS := url.PathEscape(src.Namespace)
+			escName := url.PathEscape(src.Name)
+			key := types.NamespacedName{Namespace: src.Namespace, Name: src.Name}
+
+			rows = append(rows, components.SourceCardData{
+				Name:            src.Name,
+				Namespace:       src.Namespace,
+				SourceType:      sourceType,
+				URL:             srcURL,
+				RefLabel:        refLabel,
+				Revision:        revision,
+				CommitShort:     commitShort,
+				CommitFull:      commitFull,
+				CommitMessage:   commitMessage,
+				CommitAuthor:    commitAuthor,
+				DigestShort:     digestShort,
+				ArtifactSize:    sizeLabel,
+				LastUpdate:      lastUpdate,
+				Interval:        src.Spec.EffectiveInterval().String(),
+				Status:          status,
+				StatusReason:    reason,
+				StatusMessage:   msg,
+				IsSuspended:     src.Spec.Suspend,
+				DeploymentCount: depCounts[key],
+				SyncURL:         fmt.Sprintf("/actions/sources/%s/%s/sync", escNS, escName),
+				SuspendURL:      fmt.Sprintf("/actions/sources/%s/%s/suspend", escNS, escName),
+			})
+		}
 	}
 
-	sorted := make([]kilnv1alpha1.PackageSource, len(sources))
-	copy(sorted, sources)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].Namespace != sorted[j].Namespace {
-			return sorted[i].Namespace < sorted[j].Namespace
-		}
-		return sorted[i].Name < sorted[j].Name
-	})
-
-	queryLower := strings.ToLower(strings.TrimSpace(query))
-	rows := make([]components.SourceCardData, 0, len(sorted))
-
-	for i := range sorted {
-		src := &sorted[i]
-		sourceType, srcURL, refLabel := describeSourceSpec(src)
-
-		if queryLower != "" {
-			matchesName := strings.Contains(strings.ToLower(src.Name), queryLower)
-			matchesNS := strings.Contains(strings.ToLower(src.Namespace), queryLower)
-			matchesURL := strings.Contains(strings.ToLower(srcURL), queryLower)
-			if !matchesName && !matchesNS && !matchesURL {
-				continue
+	fnRows := []components.FunctionSourceCard{}
+	if normalizedKind == "" || normalizedKind == "function" {
+		sortedFn := make([]kilnv1alpha1.FunctionSource, len(functionSources))
+		copy(sortedFn, functionSources)
+		sort.Slice(sortedFn, func(i, j int) bool {
+			if sortedFn[i].Namespace != sortedFn[j].Namespace {
+				return sortedFn[i].Namespace < sortedFn[j].Namespace
 			}
-		}
-
-		status, reason, msg := classifySourceStatus(src)
-		revision := ""
-		commitShort := ""
-		commitFull := ""
-		commitMessage := ""
-		commitAuthor := ""
-		digestShort := ""
-		sizeLabel := ""
-		lastUpdate := ""
-		if src.Status.Artifact != nil {
-			revision = shortRevision(src.Status.Artifact.Revision)
-			if sourceType == "git" {
-				commitShort, commitFull = extractGitCommit(src.Status.Artifact.Revision)
-				commitMessage = strings.TrimSpace(src.Status.Artifact.Message)
-				commitAuthor = strings.TrimSpace(src.Status.Artifact.Author)
-			}
-			digestShort = shortDigest(src.Status.Artifact.Digest)
-			sizeLabel = formatBytes(src.Status.Artifact.Size)
-			lastUpdate = formatRelativeTime(src.Status.Artifact.LastUpdateTime.Time, now)
-		}
-
-		escNS := url.PathEscape(src.Namespace)
-		escName := url.PathEscape(src.Name)
-		key := types.NamespacedName{Namespace: src.Namespace, Name: src.Name}
-
-		rows = append(rows, components.SourceCardData{
-			Name:            src.Name,
-			Namespace:       src.Namespace,
-			SourceType:      sourceType,
-			URL:             srcURL,
-			RefLabel:        refLabel,
-			Revision:        revision,
-			CommitShort:     commitShort,
-			CommitFull:      commitFull,
-			CommitMessage:   commitMessage,
-			CommitAuthor:    commitAuthor,
-			DigestShort:     digestShort,
-			ArtifactSize:    sizeLabel,
-			LastUpdate:      lastUpdate,
-			Interval:        src.Spec.EffectiveInterval().String(),
-			Status:          status,
-			StatusReason:    reason,
-			StatusMessage:   msg,
-			IsSuspended:     src.Spec.Suspend,
-			DeploymentCount: depCounts[key],
-			SyncURL:         fmt.Sprintf("/actions/sources/%s/%s/sync", escNS, escName),
-			SuspendURL:      fmt.Sprintf("/actions/sources/%s/%s/suspend", escNS, escName),
+			return sortedFn[i].Name < sortedFn[j].Name
 		})
+
+		fnRows = make([]components.FunctionSourceCard, 0, len(sortedFn))
+		for i := range sortedFn {
+			fnSrc := &sortedFn[i]
+			if queryLower != "" {
+				matchesName := strings.Contains(strings.ToLower(fnSrc.Name), queryLower)
+				matchesNS := strings.Contains(strings.ToLower(fnSrc.Namespace), queryLower)
+				matchesReg := strings.Contains(strings.ToLower(fnSrc.Spec.Registry), queryLower)
+				if !matchesName && !matchesNS && !matchesReg {
+					continue
+				}
+			}
+
+			secPolicy := strings.TrimSpace(fnSrc.Spec.SecretPolicy)
+			if secPolicy == "" {
+				secPolicy = "redact"
+			}
+			secretRefLabel := ""
+			if fnSrc.Spec.SecretRef != nil && strings.TrimSpace(fnSrc.Spec.SecretRef.Name) != "" {
+				if secNS := strings.TrimSpace(fnSrc.Spec.SecretRef.Namespace); secNS != "" && secNS != fnSrc.Namespace {
+					secretRefLabel = secNS + "/" + fnSrc.Spec.SecretRef.Name
+				} else {
+					secretRefLabel = fnSrc.Spec.SecretRef.Name
+				}
+			}
+			status := "Active"
+			if fnSrc.Spec.Suspend {
+				status = "Suspended"
+			}
+			escNS := url.PathEscape(fnSrc.Namespace)
+			escName := url.PathEscape(fnSrc.Name)
+
+			fnRows = append(fnRows, components.FunctionSourceCard{
+				Name:            fnSrc.Name,
+				Namespace:       fnSrc.Namespace,
+				Registry:        fnSrc.Spec.Registry,
+				SecretPolicy:    secPolicy,
+				IsRequireDigest: fnSrc.Spec.ShouldRequireDigest(),
+				IsInsecure:      fnSrc.Spec.Insecure,
+				IsGlobal:        globalNamespace != "" && fnSrc.Namespace == globalNamespace,
+				SecretRefLabel:  secretRefLabel,
+				Status:          status,
+				IsSuspended:     fnSrc.Spec.Suspend,
+				SuspendURL:      fmt.Sprintf("/actions/function-sources/%s/%s/suspend", escNS, escName),
+			})
+		}
 	}
 
 	return components.SourcesView{
-		Nav:     nav,
-		Query:   query,
-		Sources: rows,
+		Nav:             nav,
+		Query:           query,
+		KindFilter:      normalizedKind,
+		Sources:         rows,
+		FunctionSources: fnRows,
 	}
 }
 
