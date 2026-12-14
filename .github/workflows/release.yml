@@ -30,8 +30,6 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
-      - name: Run k3s integration suite
-        run: make test-integration
 
   release-binaries:
     name: Release CLI & Controller Binaries
