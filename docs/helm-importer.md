@@ -72,9 +72,13 @@ Before rendering, `Analyzer` builds a typed parameter model for each discovered 
 1. **Multi-level boolean toggle discovery:** Automatically discovers top-level and nested `.enabled` and `.install` feature groups (`server`, `server-ingress`, `controller-serviceMonitor`, `minio`, etc.), skipping inert toggles that produce zero KRM resource or field diffs.
 2. **JSON Schema extraction (`values.schema.json`):** Extracts types (`string`, `integer`, `boolean`, `array`), `enum` constraints, `pattern`/`format` rules and `required` properties.
 3. **`values.yaml` & `helm-docs` comment parsing:** Parses default values and `# --` / `# @param` comments into parameter `description` and `default` metadata.
-4. **Template capability & `required` guard probing:**
-   - Scans `chrt.Templates` for `.Capabilities.APIVersions.Has "..."` checks (automatically exposing optional CRD capabilities like `monitoring.coreos.com/v1` during feature extraction), `required`/`fail` guards and `sha256sum` ConfigMap/Secret rollout idioms.
-   - Probes `engine.Render` with empty values on candidate required paths when `enabled=true`: if Helm's `{{ required "ingress.host is required!" .Values.ingress.host }}` fires, `Analyzer` automatically marks `host` as **required** in the generated `FeatureDefinition` OpenAPI schema and preserves the upstream validation message!
+4. **Template-assisted feature & parameter discovery (`Analyzer`):**
+   - Scans `chrt.Templates` alongside `values.yaml` and `values.schema.json` to discover:
+     - **Standard toggle groups** (`*.enabled`, `*.install`, `*.create`) with **all** sibling parameters: scalars, nullable scalars (`nullable: true` from `null` defaults or `values.schema.json`), arbitrary `{}` maps (`annotations`, `labels`, `podAnnotations`, `tls`, `dnsConfig`, `lifecycle`), and arbitrary `[]` object/string lists (`additionalContainers`, `initContainers`, `middlewares`, `services`, `entryPoints`).
+     - **Standalone template-branched booleans** (e.g., `enableCertificateOwnerRef`, `dns01RecursiveNameserversOnly`) and **optional empty-string scalar toggles** (e.g., `dns01RecursiveNameservers: ""`).
+     - **Top-level collection & map extension hooks** (e.g., `env: []`, `additionalVolumeMounts: []`, `additionalArguments: []`, `extraVolumes: []`, `extraVolumeMounts: []`, `resources: {}`, `nodeSelector: {}`, `tolerations: []`) as standalone `forEach`/`merge` features.
+   - Scans `.Capabilities.APIVersions.Has "..."` checks (automatically exposing optional CRD capabilities like `monitoring.coreos.com/v1`), `required`/`fail` guards, and `sha256sum` ConfigMap/Secret rollout idioms.
+   - Probes `engine.Render` with empty values on candidate required paths when `enabled=true`: if Helm's `{{ required "ingress.host is required!" .Values.ingress.host }}` fires, `Analyzer` automatically marks `host` as **required** in the generated `FeatureDefinition` OpenAPI schema and preserves the upstream validation message.
 
 ---
 
@@ -103,7 +107,10 @@ Before rendering, `Analyzer` builds a typed parameter model for each discovered 
    | `quantity` (K8s resource/storage) | `"98765Mi"` | Valid Kubernetes `resource.Quantity` string |
    | `boolean` (nested sub-toggle) | Render both `false` and `true` | Isolates sub-blocks like `tls.enabled` into conditional `when:` patches |
    | `enum` (`ClusterIP \| LoadBalancer`) | Render each enum value | Captures exact per-variant `switch` patches |
-   | `array` (e.g., `hosts`, `extraEnv`) | Render 1-element and 2-element sentinel lists | Identifies repeatable list-item structural templates |
+   | `array` (string list, e.g., `additionalArguments`, `entryPoints`) | Paired 1-element sentinel lists (`["__kiln_arr_a_...__"]` / `["__kiln_arr_b_...__"]`) | Emits flat `forEach` + `listAppend` (or inline array substitution) |
+   | `array` (object list, e.g., `env`, `extraVolumes`, `additionalContainers`) | Paired 1-element sentinel object lists (`[{"name": "kiln-a-..."}]` / `[{"name": "kiln-b-..."}]`) | Emits flat `forEach: params.<p>` + `op: listAppend` with `${item}` |
+   | `object` (arbitrary map, e.g., `annotations`, `tls`, `resources`) | Paired 1-entry sentinel maps (`{"kiln-probe-k": "kiln-a-..."}` / `{"kiln-probe-k": "kiln-b-..."}`) | Emits `op: merge` gated by `size(params.<p>) > 0` |
+   | `nullable` (`integer`/`string`/`boolean` with `null` default) | Typed sentinel probe; `default: null` in schema | Emits conditional patch gated by `params.<p> != null` |
 
 ---
 
@@ -121,7 +128,8 @@ Let $R_{\text{base}}$ be the normalized `kyaml` `RNode` map for base values $V_{
 - `Generator` computes the field-level AST diff between $R_{\text{base}}[k]$ and $R_f[k]$:
   - **Scalar replacement:** `spec.replicas: 31801` (and `31802` on probe 2) -> `op: set`, `path: spec.replicas`, `value: "${params.replicas}"`, `defaultValue: <base>`.
   - **Substring interpolation:** `data.GF_SERVER_ROOT_URL: "https://kiln-param-ingress-host.kiln.invalid/login"` -> `op: set`, `path: data.GF_SERVER_ROOT_URL`, `value: "https://${params.host}/login"`, `defaultValue: "http://localhost:3000/login"`.
-  - **List append / structural merge:** Container args (`--enable-gateway-api`), container ports (`9402/tcp`) or `volumes`/`volumeMounts` added when `persistence` is enabled -> `op: merge` / `op: listAppend` keyed by strategic merge key (`name`, `containerPort` or arg prefix), recording removal selectors so disabling the feature cleanly reverts the base resource.
+  - **Composable container & slice diffs:** Keyed list items (such as `containers[name=...]`) are diffed recursively rather than replaced whole-object, and additive scalar slices (`args`) emit individual `op: listAppend` (or `forEach` + `listAppend`) mutations so multiple features modifying the same container compose cleanly without clobbering each other.
+  - **Map overlays & object lists:** Arbitrary map parameters emit `op: merge` (preserving baseline labels/annotations), while object-list parameters emit flat `forEach: params.<p>` + `op: listAppend` with `${item}`.
 
 #### 3. Default-Enabled Subcomponents ($k \in R_{\text{base}} \setminus R_f$)
 - When a chart enables a subcomponent by default (e.g., `alertmanager.enabled: true` in `kube-prometheus-stack`), `Generator` moves those resources into `functions/feature-alertmanager.yaml` and sets `enabled: true` in `config/alertmanager.yaml`—allowing users to disable it cleanly via `kiln feature disable`.
@@ -134,13 +142,13 @@ Let $R_{\text{base}}$ be the normalized `kyaml` `RNode` map for base values $V_{
 - Static Helm output would leave a stale hash if a KRM function mutates `ConfigMap/grafana`!
 - When `Normalizer` detects `checksum/*` pod annotations matching a package `ConfigMap` or `Secret`, it replaces the static hash annotation with a reference tracked by `ghcr.io/magraef/kiln-fn/pod-checksum:v0.1.0` and appends `pod-checksum` as the final mutator in `Kptfile`.
 
-#### 5. Base Parameter Extraction (`--extract-name`, `--extract-param`)
-- Many Helm values (such as `Release.Name`, `replicaCount`, `global.leaderElection.namespace`, or `fullnameOverride`) are not boolean feature toggles — they are scalar base parameters propagated across many resources.
-- When `--extract-name` or `--extract-param <paramName>:<helmPath>` (or `<helmPath>`) is passed:
-  - `AnnotateBaseParams` (`internal/importer/helm/params.go`) runs **dual-probe sentinel renders** (`kiln-a-*` vs `kiln-b-*` for strings, paired distinct integers/numbers/booleans for typed scalars) and pairs resources across probes so coincidental literals are never misattributed.
-  - Every field that varies deterministically with the probe receives an inline `# kpt-set:` comment directly on the base manifest YAML AST (for example, `name: cert-manager-controller # kpt-set: ${name}-controller`, `replicas: 1 # kpt-set: ${replicas}`, or `- --leader-election-namespace=kube-system # kpt-set: --leader-election-namespace=${leaderElectionNamespace}`).
-  - Kiln generates `config/params.yaml` (`apiVersion: v1`, `kind: ConfigMap`, `metadata.name: package-params`, `config.kubernetes.io/local-config: "true"`) pre-populated with the effective chart defaults, and wires `apply-params` (`ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0`) into `Kptfile`.
-  - Feature mutations (`apply-feature`) preserve all YAML comments (including `# kpt-set:` directives) across AST transformations, so `apply-params` runs reliably after `feature-*` mutators.
+#### 5. Base Parameter Extraction (`--auto-params`, `--extract-name`, `--extract-param`)
+- Many Helm values (such as `Release.Name`, `replicaCount`, `global.leaderElection.namespace`, or `updateStrategy.type`) are not boolean feature toggles — they are scalar base parameters propagated across many resources.
+- By default (`--auto-params=true`), `DiscoverAutoBaseParams` scans non-feature scalar base values and annotates both core `resources/*.yaml` manifests and `functions/feature-*.yaml` resource templates via **dual-probe sentinel renders** (`kiln-a-*` vs `kiln-b-*`, paired distinct integers/numbers). Additional bindings can be added explicitly with `--extract-name` or `--extract-param <paramName>:<helmPath>`.
+- Every field that varies deterministically with the probe receives an inline `# kpt-set:` comment directly on the YAML AST (for example, `name: cert-manager-controller # kpt-set: ${name}-controller`, `replicas: 1 # kpt-set: ${replicas}`, or `- --leader-election-namespace=kube-system # kpt-set: --leader-election-namespace=${leaderElectionNamespace}`).
+- Kiln generates `config/params.yaml` (`apiVersion: v1`, `kind: ConfigMap`, `metadata.name: package-params`, `config.kubernetes.io/local-config: "true"`) with double-quoted scalar values pre-populated from chart defaults, and wires `apply-params` (`ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0`) into `Kptfile`.
+- Feature mutations (`apply-feature`) preserve all YAML comments (including `# kpt-set:` directives) across AST transformations, so `apply-params` runs reliably after `feature-*` mutators.
+- Generated `config/<feature>.yaml` files also preserve `values.yaml` (`# --`) and `values.schema.json` descriptions as YAML head comments above each parameter.
 
 #### 6. Static `crds/` Directory as a Toggleable Feature (`--crds-as-feature`)
 - Charts that render CRDs from `templates/` behind a boolean toggle (like `cert-manager`'s `crds.enabled`) automatically receive a `crds` feature.

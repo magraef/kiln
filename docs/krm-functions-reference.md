@@ -74,16 +74,61 @@ spec:
 #### `FeatureDefinition` Schema (`functions/feature-ingress.yaml`)
 
 - `spec.description`: Human-readable description shown in `kiln feature list`.
-- `spec.schema.openAPIV3Schema`: OpenAPI v3 object schema supporting `required`, `properties` (`type`, `default`, `enum`, `pattern`, `format`, nested objects/arrays), and `x-kubernetes-validations` (CEL expressions against `self`).
+- `spec.schema.openAPIV3Schema`: OpenAPI v3 object schema supporting `required`, `properties` (`type`, `nullable`, `default`, `enum`, `pattern`, `format`, `items`, `additionalProperties`, nested objects/arrays), and `x-kubernetes-validations` (CEL expressions against `self`).
 - `spec.resources[]`:
-  - `when`: Optional CEL boolean expression against `params` (e.g., `params.tls.enabled`, `!params.keep`).
-  - `template`: KRM resource template supporting `${params.<path>}` interpolation. Synthesized resources are automatically stamped with `kiln.dev/feature: <name>` and pruned when the feature is disabled or `when` evaluates to `false`.
-  - `patches[]`: Conditional mutations (`when`, `op`: `set` | `merge` | `listAppend` | `remove`, `path`, `value`) applied to the synthesized resource.
+  - `when`: Optional CEL boolean expression against `params` (and `item`/`key`/`index` when `forEach` is set).
+  - `forEach`: Optional flat collection path (e.g., `params.services` or `params.plugins`) that expands the template once per list element (`${item}`, `${item.<field>}`, `${index}`) or sorted map entry (`${key}`, `${item}`, `${item.<field>}`).
+  - `template`: KRM resource template supporting `${params.<path>}` and `forEach` token interpolation. Single placeholders inside multi-element lists (e.g., `args: ["check", "api", "${params.extraArgs}"]`) splice array values inline. Synthesized resources are automatically stamped with `kiln.dev/feature: <name>` and pruned when the feature is disabled or `when` evaluates to `false`.
+  - `patches[]`: Conditional mutations (`when`, `forEach`, `op`: `set` | `merge` | `listAppend` | `remove`, `path`, `value`) applied to the synthesized resource.
 - `spec.mutations[]`:
   - `target`: `{ apiVersion, kind, name, namespace }` selector matching baseline non-local resources.
-  - `when`, `op` (`set` | `merge` | `listAppend` | `remove`), `path`, `value`, `defaultValue`.
-  - When `spec.enabled: false`, `defaultValue` is restored (or appended items removed), making `true -> false -> true` toggling idempotent.
+  - `when`, `forEach`, `op` (`set` | `merge` | `listAppend` | `remove`), `path` (supports `${params.*}` / `${item.*}` / `${key}` interpolation), `value`, `defaultValue`.
+  - `op: merge` deep-merges map values into the target map without clobbering existing keys; on disable, only keys contributed by the feature are removed.
+  - When `spec.enabled: false`, `defaultValue` is restored (or appended/merged items removed), making `true -> false -> true` toggling idempotent. Conditional sub-mutations (`when != ""`) never overwrite disabled baselines with enabled-state defaults, and reverts targeting containers already removed by another disabled feature no-op cleanly.
   - **Comment preservation:** Mutations preserve YAML comments (`HeadComment`, `LineComment`, `FootComment`) on the mutated resource, so downstream `# kpt-set:` directives remain intact.
+
+#### Flat `forEach` Example (`extra/feature-ports.yaml`)
+
+```yaml
+apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: ports
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        hostPorts:
+          type: object
+          default: {}
+          additionalProperties:
+            type: integer
+        extraPorts:
+          type: array
+          default: []
+          items:
+            type: object
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: traefik
+      forEach: params.hostPorts
+      op: set
+      path: spec.template.spec.containers[name=traefik].ports[name=${key}].hostPort
+      value: ${item}
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: traefik
+      forEach: params.extraPorts
+      op: listAppend
+      path: spec.template.spec.containers[name=traefik].ports[name=${item.name}]
+      value: ${item}
+```
 
 ---
 
