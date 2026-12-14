@@ -170,7 +170,20 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		return nil, err
 	}
 
-	resolvedParams := ResolveBaseParamSpecs(effectiveValues, releaseName, spec.ExtractReleaseName, spec.Params)
+	paramInputs := make(map[string]ParamInput, len(spec.Params))
+	autoParams := map[string]bool{}
+	extractReleaseName := spec.ExtractReleaseName
+	if spec.AutoExtractParams {
+		for k, v := range DiscoverAutoBaseParams(loaded.Chart, effectiveValues, resolvedFeatures, extractReleaseName) {
+			paramInputs[k] = v
+			autoParams[k] = true
+		}
+	}
+	for k, v := range spec.Params {
+		paramInputs[k] = v
+		delete(autoParams, k)
+	}
+	resolvedParams := ResolveBaseParamSpecs(effectiveValues, releaseName, extractReleaseName, paramInputs)
 
 	renderOpts := kilnv1alpha1.RenderOptions{
 		ReleaseName:        releaseName,
@@ -186,7 +199,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		BaseValuesFiles:    relValueFiles,
 		FeatureSpecs:       resolvedFeatures,
 		ParamSpecs:         resolvedParams,
-		ExtractReleaseName: spec.ExtractReleaseName,
+		ExtractReleaseName: extractReleaseName,
 	}
 
 	var existingKptfile *pkgmodel.Kptfile
@@ -202,6 +215,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 		mergedBaseVals:       mergedBaseVals,
 		renderOpts:           renderOpts,
 		autoDiscovered:       autoDiscovered,
+		autoParams:           autoParams,
 		hookPolicy:           hookPolicy,
 		nonDetPolicy:         nonDetPolicy,
 		keepOriginAnnotation: spec.KeepOriginAnnotation,
@@ -347,6 +361,7 @@ type pipelineRunInput struct {
 	mergedBaseVals       map[string]any
 	renderOpts           kilnv1alpha1.RenderOptions
 	autoDiscovered       map[string]bool
+	autoParams           map[string]bool
 	hookPolicy           HookPolicy
 	nonDetPolicy         NonDetPolicy
 	keepOriginAnnotation bool
@@ -422,7 +437,9 @@ func (a *Adapter) executePipeline(ctx context.Context, in pipelineRunInput) (*im
 		BaseRequest:        baseReq,
 		NormalizeOpts:      normOpts,
 		BaseResources:      genRes.BaseResources,
+		Features:           genRes.Features,
 		ParamSpecs:         in.renderOpts.ParamSpecs,
+		AutoParams:         in.autoParams,
 		ExtractReleaseName: in.renderOpts.ExtractReleaseName,
 	})
 	if err != nil {
@@ -432,6 +449,9 @@ func (a *Adapter) executePipeline(ctx context.Context, in pipelineRunInput) (*im
 
 	effectiveRenderOpts := in.renderOpts
 	effectiveRenderOpts.FeatureSpecs = genRes.ActiveFeatureSpecs
+	if len(paramRes.ActiveParamSpecs) > 0 || len(in.autoParams) > 0 {
+		effectiveRenderOpts.ParamSpecs = paramRes.ActiveParamSpecs
+	}
 
 	plan, err := BuildPackagePlan(PlanInput{
 		OutputDir:               in.outputDir,

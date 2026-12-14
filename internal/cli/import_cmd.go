@@ -55,6 +55,7 @@ type importHelmFlags struct {
 	extractParams     []string
 	extractName       bool
 	autoFeatures      bool
+	autoParams        bool
 	skipCRDs          bool
 	crdsAsFeature     bool
 	includeTests      bool
@@ -72,8 +73,10 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 		Use:   "helm",
 		Short: "Import a Helm chart into a Kpt package and generate KRM feature functions",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			autoChanged := cmd.Flags().Changed("auto-features")
-			spec, err := buildHelmImportSpec(flags, autoChanged)
+			autoFeaturesChanged := cmd.Flags().Changed("auto-features")
+			autoParamsChanged := cmd.Flags().Changed("auto-params")
+			extractNameChanged := cmd.Flags().Changed("extract-name")
+			spec, err := buildHelmImportSpec(flags, autoFeaturesChanged, autoParamsChanged, extractNameChanged)
 			if err != nil {
 				return err
 			}
@@ -101,8 +104,9 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	f.StringArrayVar(&flags.setValues, "set", nil, "Base Helm value overrides (key1=val1,key2=val2)")
 	f.StringArrayVar(&flags.extractFeatures, "extract-feature", nil, "Extract specific chart feature into KRM FeatureDefinition (<name> or <name>:<key=val,...>)")
 	f.StringArrayVar(&flags.extractParams, "extract-param", nil, "Trace a base Helm value into # kpt-set: setters and config/params.yaml (<paramName>:<helmPath> or <helmPath>)")
-	f.BoolVar(&flags.extractName, "extract-name", false, "Trace Helm Release.Name across base resources as a # kpt-set: ${name} setter in config/params.yaml")
+	f.BoolVar(&flags.extractName, "extract-name", false, "Trace Helm Release.Name across base and feature resources as a # kpt-set: ${name} setter in config/params.yaml")
 	f.BoolVar(&flags.autoFeatures, "auto-features", true, "Automatically discover and extract chart feature toggles into KRM functions")
+	f.BoolVar(&flags.autoParams, "auto-params", true, "Automatically discover and trace non-feature base Helm scalar values and Release.Name into # kpt-set: setters and config/params.yaml")
 	f.BoolVar(&flags.skipCRDs, "skip-crds", false, "Do not extract CRDs from chart crds/ directories")
 	f.BoolVar(&flags.crdsAsFeature, "crds-as-feature", false, "Wrap static chart crds/ directory resources into a toggleable crds feature (config/crds.yaml)")
 	f.BoolVar(&flags.includeTests, "include-tests", false, "Retain Helm test hook resources")
@@ -117,7 +121,12 @@ func newImportHelmCommand(adapter *helm.Adapter) *cobra.Command {
 	return cmd
 }
 
-func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm.Spec, error) {
+func buildHelmImportSpec(
+	flags *importHelmFlags,
+	autoFeaturesChanged bool,
+	autoParamsChanged bool,
+	extractNameChanged bool,
+) (helm.Spec, error) {
 	hookPolicy, err := helm.ParseHookPolicy(flags.hookPolicy)
 	if err != nil {
 		return helm.Spec{}, err
@@ -158,6 +167,15 @@ func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm
 		autoExtract = false
 	}
 
+	autoExtractParams := flags.autoParams
+	if len(params) > 0 && !autoParamsChanged {
+		autoExtractParams = false
+	}
+	extractName := flags.extractName
+	if autoExtractParams && !extractNameChanged {
+		extractName = true
+	}
+
 	return helm.Spec{
 		Source: helm.ChartSource{
 			Repo:              flags.repo,
@@ -181,8 +199,9 @@ func buildHelmImportSpec(flags *importHelmFlags, autoFeaturesChanged bool) (helm
 		ValuesFiles:          flags.valuesFiles,
 		Features:             features,
 		Params:               params,
-		ExtractReleaseName:   flags.extractName,
+		ExtractReleaseName:   extractName,
 		AutoExtractFeatures:  autoExtract,
+		AutoExtractParams:    autoExtractParams,
 		IsStrict:             flags.isStrict,
 		KeepOriginAnnotation: flags.keepOriginAnno,
 	}, nil

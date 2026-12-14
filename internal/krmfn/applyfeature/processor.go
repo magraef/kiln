@@ -56,7 +56,7 @@ func (p *Processor) Process(rl *framework.ResourceList) error {
 	ref := resourceIDForNode(rl.FunctionConfig, cfg.APIVersion, cfg.Kind, cfg.Metadata.Name, cfg.Metadata.Namespace)
 	file := fileForNode(rl.FunctionConfig)
 
-	def, err := FindFeatureDefinition(rl.Items, cfg.Spec.DefinitionRef, cfg.Metadata.Name)
+	def, defNode, err := findFeatureDefinitionNode(rl.Items, cfg.Spec.DefinitionRef, cfg.Metadata.Name)
 	if err != nil {
 		rl.Results = append(rl.Results, &framework.Result{
 			Message:     err.Error(),
@@ -84,7 +84,7 @@ func (p *Processor) Process(rl *framework.ResourceList) error {
 		return nil
 	}
 
-	p.enableFeature(rl, featureName, def, mergedParams, ref, file)
+	p.enableFeature(rl, featureName, def, defNode, mergedParams, ref, file)
 	return nil
 }
 
@@ -136,13 +136,15 @@ func (p *Processor) enableFeature(
 	rl *framework.ResourceList,
 	featureName string,
 	def *fnv1alpha1.FeatureDefinition,
+	defNode *yaml.RNode,
 	params map[string]any,
 	ref *yaml.ResourceIdentifier,
 	file *framework.File,
 ) {
 	synthesizedKeys := map[resourceKey]bool{}
+	templateNodes := extractFeatureResourceTemplateNodes(defNode)
 
-	for _, rt := range def.Spec.Resources {
+	for resIdx, rt := range def.Spec.Resources {
 		ok, err := EvaluateWhen(rt.When, params)
 		if err != nil {
 			rl.Results = append(rl.Results, &framework.Result{
@@ -241,6 +243,9 @@ func (p *Processor) enableFeature(
 				File:        file,
 			})
 			continue
+		}
+		if resIdx < len(templateNodes) && templateNodes[resIdx] != nil {
+			copyYAMLComments(templateNodes[resIdx], node.YNode())
 		}
 
 		rk := extractResourceKey(node)
@@ -357,6 +362,11 @@ func ParseFeatureDefinition(node *yaml.RNode) (*fnv1alpha1.FeatureDefinition, er
 // FindFeatureDefinition locates a FeatureDefinition in items by `config.kubernetes.io/path`
 // matching defRef, falling back to `metadata.name` matching featureName.
 func FindFeatureDefinition(items []*yaml.RNode, defRef, featureName string) (*fnv1alpha1.FeatureDefinition, error) {
+	def, _, err := findFeatureDefinitionNode(items, defRef, featureName)
+	return def, err
+}
+
+func findFeatureDefinitionNode(items []*yaml.RNode, defRef, featureName string) (*fnv1alpha1.FeatureDefinition, *yaml.RNode, error) {
 	normRef := pkgmodel.NormalizePackagePath(defRef)
 	var nameMatch *yaml.RNode
 
@@ -365,16 +375,41 @@ func FindFeatureDefinition(items []*yaml.RNode, defRef, featureName string) (*fn
 			continue
 		}
 		if normRef != "" && pkgmodel.PathAnnotation(item) == normRef {
-			return ParseFeatureDefinition(item)
+			def, err := ParseFeatureDefinition(item)
+			return def, item, err
 		}
 		if featureName != "" && item.GetName() == featureName && nameMatch == nil {
 			nameMatch = item
 		}
 	}
 	if nameMatch != nil {
-		return ParseFeatureDefinition(nameMatch)
+		def, err := ParseFeatureDefinition(nameMatch)
+		return def, nameMatch, err
 	}
-	return nil, fmt.Errorf("feature definition %q (feature %q) not found in package", defRef, featureName)
+	return nil, nil, fmt.Errorf("feature definition %q (feature %q) not found in package", defRef, featureName)
+}
+
+func extractFeatureResourceTemplateNodes(defNode *yaml.RNode) []*yaml.Node {
+	if defNode == nil {
+		return nil
+	}
+	resSeq, err := defNode.Pipe(yaml.Lookup("spec", "resources"))
+	if err != nil || resSeq == nil || resSeq.YNode() == nil || resSeq.YNode().Kind != yaml.SequenceNode {
+		return nil
+	}
+	out := make([]*yaml.Node, len(resSeq.YNode().Content))
+	for i, item := range resSeq.YNode().Content {
+		if item == nil || item.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(item.Content); j += 2 {
+			if item.Content[j].Value == "template" {
+				out[i] = item.Content[j+1]
+				break
+			}
+		}
+	}
+	return out
 }
 
 func mutateNode(item *yaml.RNode, fn func(doc map[string]any) error) (*yaml.RNode, error) {

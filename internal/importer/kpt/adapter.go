@@ -549,7 +549,11 @@ func mergeParamsConfigMap(existingRaw, upstreamRaw []byte) ([]byte, error) {
 	_ = upData.VisitFields(func(mn *yaml.MapNode) error {
 		k := yaml.GetValue(mn.Key)
 		if exData.Field(k) == nil {
-			_ = exData.PipeE(yaml.SetField(k, mn.Value.Copy()))
+			valCopy := mn.Value.Copy()
+			if valCopy != nil && valCopy.YNode() != nil && valCopy.YNode().Kind == yaml.ScalarNode {
+				valCopy.YNode().Style = yaml.DoubleQuotedStyle
+			}
+			_ = exData.PipeE(yaml.SetField(k, valCopy))
 		}
 		return nil
 	})

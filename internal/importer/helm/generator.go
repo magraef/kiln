@@ -27,9 +27,11 @@ var (
 // GeneratedFeature bundles the KRM FeatureDefinition blueprint and default ApplyFeature config
 // emitted for a single extracted Helm feature.
 type GeneratedFeature struct {
-	Name        string
-	Definition  fnv1alpha1.FeatureDefinition
-	ApplyConfig fnv1alpha1.ApplyFeature
+	Name           string
+	Definition     fnv1alpha1.FeatureDefinition
+	DefinitionNode *yaml.RNode
+	EnableValues   map[string]any
+	ApplyConfig    fnv1alpha1.ApplyFeature
 }
 
 // GenerateInput bundles inputs for sentinel-instrumented KRM feature generation.
@@ -690,9 +692,10 @@ func generateSingleFeature(
 
 	return &singleFeatureOutcome{
 		feature: &GeneratedFeature{
-			Name:        featureName,
-			Definition:  def,
-			ApplyConfig: applyCfg,
+			Name:         featureName,
+			Definition:   def,
+			EnableValues: effectiveSpec.EnableValues,
+			ApplyConfig:  applyCfg,
 		},
 		resolvedSpec:  effectiveSpec,
 		extractedKeys: extractedDefaultKeys,

@@ -5,8 +5,8 @@ metadata:
   annotations:
     config.kubernetes.io/local-config: "true"
 data:
-  image: ghcr.io/magraef/kilnd:latest
+  image: "ghcr.io/magraef/kilnd:latest"
   concurrency: "2"
   cacheMaxBytes: "1073741824"
-  globalSecretNamespace: kiln-system
-  gomemlimit: 200MiB
+  globalSecretNamespace: "kiln-system"
+  gomemlimit: "200MiB"

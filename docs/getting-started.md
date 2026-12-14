@@ -942,7 +942,7 @@ This spins up an ephemeral K3s cluster (`rancher/k3s:v1.31.4-k3s1`, overridable 
 ```bash
 # Import & upgrade Helm charts, Kustomize overlays, or plain YAML manifests
 kiln import inspect helm --repo <url> --chart <name> [--version <ver>]
-kiln import helm --repo <url> --chart <name> --namespace <ns> [--extract-name] [--extract-param <name>:<path>] [--crds-as-feature] -o <pkg-dir>
+kiln import helm --repo <url> --chart <name> --namespace <ns> [--auto-params=true|false] [--extract-name] [--extract-param <name>:<path>] [--crds-as-feature] -o <pkg-dir>
 kiln import helm --chart oci://<oci-chart> --namespace <ns> -o <pkg-dir>
 kiln import kustomize <dir-or-git-url> [--subpath <path>] [--ref <ref>] [--namespace <ns>] [--load-restrictor rootOnly|none] -o <pkg-dir>
 kiln import yaml <path-or-url...> [--repo <git-url> --ref <ref> --subpath <path>] [--namespace <ns>] [-R=true|false] -o <pkg-dir>

@@ -187,6 +187,7 @@ type Spec struct {
 	Params               map[string]ParamInput
 	ExtractReleaseName   bool
 	AutoExtractFeatures  bool
+	AutoExtractParams    bool
 	IsStrict             bool
 	KeepOriginAnnotation bool
 }

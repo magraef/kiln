@@ -66,7 +66,15 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 
 	for _, feat := range in.GenResult.Features {
 		defRelPath := fmt.Sprintf("functions/feature-%s.yaml", feat.Name)
-		defBytes, err := sigsyaml.Marshal(feat.Definition)
+		var (
+			defBytes []byte
+			err      error
+		)
+		if feat.DefinitionNode != nil {
+			defBytes, err = FormatNode(feat.DefinitionNode)
+		} else {
+			defBytes, err = sigsyaml.Marshal(feat.Definition)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("marshaling feature definition %q: %w", feat.Name, err)
 		}

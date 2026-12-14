@@ -259,7 +259,7 @@ data:
 	if !strings.Contains(paramsAfterStr, `replicas: "5"`) || !strings.Contains(paramsAfterStr, "my-custom-app") {
 		t.Errorf("expected user values preserved in config/params.yaml, got:\n%s", paramsAfterStr)
 	}
-	if !strings.Contains(paramsAfterStr, "newParam: v2-default") {
+	if !strings.Contains(paramsAfterStr, `newParam: "v2-default"`) {
 		t.Errorf("expected newParam additively merged into config/params.yaml, got:\n%s", paramsAfterStr)
 	}
 
@@ -338,5 +338,137 @@ func mustWriteFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write %q: %v", path, err)
+	}
+}
+
+func TestAutoParamsAnnotatesCoreAndFeatureResourcesAndPropagatesOnRender(t *testing.T) {
+	chartDir := filepath.Join(t.TempDir(), "chart")
+	mustWriteFile(t, filepath.Join(chartDir, "Chart.yaml"), `apiVersion: v2
+name: demo
+version: 1.0.0
+`)
+	mustWriteFile(t, filepath.Join(chartDir, "values.yaml"), `replicaCount: 2
+image:
+  tag: v1.2.3
+metrics:
+  enabled: true
+  port: 9090
+`)
+	mustWriteFile(t, filepath.Join(chartDir, "templates", "deployment.yaml"), `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/acme/demo:{{ .Values.image.tag }}
+`)
+	mustWriteFile(t, filepath.Join(chartDir, "templates", "metrics-service.yaml"), `{{- if .Values.metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-metrics
+spec:
+  selector:
+    app: {{ .Release.Name }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+{{- end }}
+`)
+
+	outDir := filepath.Join(t.TempDir(), "pkg")
+	adapter := helm.New()
+	if _, err := adapter.Import(context.Background(), helm.Spec{
+		Source:              helm.ChartSource{Chart: chartDir},
+		OutputDir:           outDir,
+		ReleaseName:         "demo",
+		Namespace:           "apps",
+		AutoExtractFeatures: true,
+		AutoExtractParams:   true,
+		ExtractReleaseName:  true,
+	}); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+
+	// Verify config/params.yaml contains auto-discovered base scalars + name, NOT feature-owned metrics.port.
+	paramsRaw, err := os.ReadFile(filepath.Join(outDir, "config", "params.yaml"))
+	if err != nil {
+		t.Fatalf("read config/params.yaml: %v", err)
+	}
+	paramsYAML := string(paramsRaw)
+	for _, want := range []string{`name: "demo"`, `replicaCount: "2"`, `image.tag: "v1.2.3"`} {
+		if !strings.Contains(paramsYAML, want) {
+			t.Errorf("config/params.yaml missing %q:\n%s", want, paramsYAML)
+		}
+	}
+	if strings.Contains(paramsYAML, "metrics.port") {
+		t.Errorf("config/params.yaml should not include feature-owned metrics.port:\n%s", paramsYAML)
+	}
+
+	// Verify functions/feature-metrics.yaml carries # kpt-set: ${name} comments on synthesized Service.
+	featDefRaw, err := os.ReadFile(filepath.Join(outDir, "functions", "feature-metrics.yaml"))
+	if err != nil {
+		t.Fatalf("read functions/feature-metrics.yaml: %v", err)
+	}
+	featDefYAML := string(featDefRaw)
+	if !strings.Contains(featDefYAML, "# kpt-set: ${name}-metrics") {
+		t.Errorf("functions/feature-metrics.yaml missing # kpt-set: ${name}-metrics:\n%s", featDefYAML)
+	}
+	if !strings.Contains(featDefYAML, "# kpt-set: ${name}") {
+		t.Errorf("functions/feature-metrics.yaml missing # kpt-set: ${name}:\n%s", featDefYAML)
+	}
+
+	// Override `name` and `image.tag` in config/params.yaml and verify BOTH core Deployment AND feature Service update!
+	updatedParams := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: package-params
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  image.tag: v2.0.0
+  name: renamed-demo
+  replicaCount: "4"
+`
+	mustWriteFile(t, filepath.Join(outDir, "config", "params.yaml"), updatedParams)
+
+	pkg, err := pkgmodel.LoadPackage(outDir)
+	if err != nil {
+		t.Fatalf("LoadPackage: %v", err)
+	}
+	res, err := pipeline.New().Run(context.Background(), pkg, pipeline.RunOptions{})
+	if err != nil {
+		t.Fatalf("pipeline.Run: %v", err)
+	}
+
+	var foundDeploy, foundMetricsSvc bool
+	for _, item := range pkgmodel.StripLocalConfig(res.Items) {
+		switch item.GetKind() {
+		case "Deployment":
+			foundDeploy = true
+			if item.GetName() != "renamed-demo" {
+				t.Errorf("Deployment name = %q, want renamed-demo", item.GetName())
+			}
+			raw, _ := item.String()
+			if !strings.Contains(raw, "ghcr.io/acme/demo:v2.0.0") || !strings.Contains(raw, "replicas: 4") {
+				t.Errorf("Deployment missing updated setters:\n%s", raw)
+			}
+		case "Service":
+			foundMetricsSvc = true
+			if item.GetName() != "renamed-demo-metrics" {
+				t.Errorf("Feature Service name = %q, want renamed-demo-metrics", item.GetName())
+			}
+			raw, _ := item.String()
+			if !strings.Contains(raw, "app: renamed-demo") {
+				t.Errorf("Feature Service selector not updated via kpt-set:\n%s", raw)
+			}
+		}
+	}
+	if !foundDeploy || !foundMetricsSvc {
+		t.Fatalf("expected both Deployment (%v) and feature Service (%v) in rendered output", foundDeploy, foundMetricsSvc)
 	}
 }
