@@ -43,7 +43,21 @@ This guide walks you step by step through installing Kiln, authoring or importin
 - **Optional:** [`age`](https://github.com/FiloSottile/age) and [`sops`](https://github.com/getsops/sops) for encrypting Kubernetes `Secret` manifests
 - **Optional:** Docker for building the `kilnd` distroless image and running `make test-integration`
 
-### Build the Binaries
+### Install `kiln` (Linux & macOS)
+
+Install the latest prebuilt binary (`amd64` / `arm64`) with automatic SHA-256 verification against `checksums.txt`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/magraef/kiln/main/scripts/install.sh | sh
+```
+
+You can pin a release tag or custom install directory with `-v` / `-b` (or `VERSION` / `INSTALL_DIR`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/magraef/kiln/main/scripts/install.sh | sh -s -- -v v0.1.0 -b ~/.local/bin
+```
+
+### Build from Source
 
 ```bash
 git clone https://github.com/magraef/kiln.git

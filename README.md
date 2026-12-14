@@ -30,6 +30,20 @@ The system consists of three major building blocks:
 - **Deployment CLI (`kiln`):** Configures features, renders `Kptfile` pipelines with per-cluster overrides, validates, diffs and applies Kpt packages locally or in CI.
 - **GitOps controller (`kilnd`):** Continuously reconciles Kpt packages from Git repositories and OCI registries with minimal CPU and memory overhead.
 
+## Installation
+
+Install the latest `kiln` CLI release on Linux or macOS (`amd64` / `arm64`, with automatic SHA-256 checksum verification):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/magraef/kiln/main/scripts/install.sh | sh
+```
+
+Pin a specific release version or install directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/magraef/kiln/main/scripts/install.sh | sh -s -- -v v0.1.0 -b /usr/local/bin
+```
+
 ---
 
 ## Design principles
