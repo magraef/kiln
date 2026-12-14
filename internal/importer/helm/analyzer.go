@@ -294,31 +294,36 @@ func resolveSingleFeature(
 	}
 
 	prefix, toggleKey := inferFeatureToggle(featureName, enableVals)
-	if toggleKey == "" {
-		toggleKey = "enabled"
+	isMapToggle := toggleKey == "enabled" || toggleKey == "install" || toggleKey == "create"
+	fullTogglePath := toggleKey
+	if prefix != "" && toggleKey != "" {
+		fullTogglePath = prefix + "." + toggleKey
+	} else if prefix != "" {
+		fullTogglePath = prefix
 	}
 
 	defaultEnabled := false
 	if in.DefaultEnable != nil {
 		defaultEnabled = *in.DefaultEnable
-	} else if prefix != "" {
-		if rawEnabled, ok := GetHelmPath(mergedDefaults, prefix+"."+toggleKey); ok {
+	} else if fullTogglePath != "" {
+		if rawEnabled, ok := GetHelmPath(mergedDefaults, fullTogglePath); ok {
 			if b, isBool := rawEnabled.(bool); isBool {
 				defaultEnabled = b
 			}
 		}
 	}
-	if defaultEnabled && len(disableVals) == 0 && prefix != "" {
-		if err := SetHelmPath(disableVals, prefix+"."+toggleKey, false); err != nil {
+	if defaultEnabled && len(disableVals) == 0 && fullTogglePath != "" {
+		if err := SetHelmPath(disableVals, fullTogglePath, false); err != nil {
 			return kilnv1alpha1.FeatureSpec{}, err
 		}
 	}
 
 	desc := strings.TrimSpace(in.Description)
-	if desc == "" && prefix != "" {
+	if desc == "" && fullTogglePath != "" {
 		desc = firstNonEmpty(
-			actx.comments[prefix+"."+toggleKey],
+			actx.comments[fullTogglePath],
 			actx.comments[prefix],
+			lookupSchemaDescription(actx.schema, fullTogglePath),
 			lookupSchemaDescription(actx.schema, prefix),
 			fmt.Sprintf("Enable %s capability", featureName),
 		)
@@ -326,7 +331,7 @@ func resolveSingleFeature(
 
 	params := map[string]kilnv1alpha1.ParamSpec{}
 	var featureSubMap map[string]any
-	if prefix != "" {
+	if prefix != "" && isMapToggle {
 		if subVal, ok := GetHelmPath(mergedDefaults, prefix); ok {
 			if subMap, isMap := subVal.(map[string]any); isMap {
 				featureSubMap = subMap
@@ -360,6 +365,8 @@ func resolveSingleFeature(
 		params[paramName] = kilnv1alpha1.ParamSpec{
 			HelmPath:    helmPath,
 			Type:        pType,
+			ItemType:    firstNonEmpty(pIn.ItemType, existing.ItemType),
+			Nullable:    pIn.Nullable || existing.Nullable,
 			Format:      pFmt,
 			Pattern:     existing.Pattern,
 			Description: firstNonEmpty(pIn.Description, existing.Description, actx.comments[helmPath]),
@@ -499,16 +506,126 @@ func discoverFeaturesInMap(
 	sort.Strings(keys)
 
 	for _, k := range keys {
-		if !isValidParamKeySegment(k) || freeformK8sMapKeys[k] || k == "tls" {
-			continue
-		}
-		subMap, ok := m[k].(map[string]any)
-		if !ok {
+		if !isValidParamKeySegment(k) || k == "tls" || k == "nameOverride" || k == "fullnameOverride" {
 			continue
 		}
 		currPath := k
 		if prefix != "" {
 			currPath = prefix + "." + k
+		}
+
+		// Template-assisted standalone boolean toggle discovery (e.g. enableCertificateOwnerRef,
+		// dns01RecursiveNameserversOnly) when a chart template explicitly branches on it.
+		if boolVal, isBool := m[k].(bool); isBool {
+			if depth <= 1 && k != "enabled" && k != "install" && k != "create" {
+				if u := actx.usages[currPath]; u != nil && u.seenInCondition && !u.inRange && !u.inMapRange {
+					*out = append(*out, CandidateFeature{
+						Name:           strings.ReplaceAll(currPath, ".", "-"),
+						ToggleHelmPath: currPath,
+						DefaultEnabled: boolVal,
+						Description: firstNonEmpty(
+							actx.comments[currPath],
+							lookupSchemaDescription(actx.schema, currPath),
+						),
+					})
+				}
+			}
+			continue
+		}
+
+		// Template-assisted optional empty-string scalar toggles (e.g. dns01RecursiveNameservers: "")
+		// where a top-level template guards rendering on the value being non-empty and interpolates it.
+		if strVal, isStr := m[k].(string); isStr {
+			if depth == 0 && strings.TrimSpace(strVal) == "" {
+				if u := actx.usages[currPath]; u != nil && u.seenInCondition && u.interpolated &&
+					!u.inToYaml && !u.inBase64 && !u.inRange && !u.inMapRange && !u.seenInComparison {
+					*out = append(*out, CandidateFeature{
+						Name:           strings.ReplaceAll(currPath, ".", "-"),
+						ToggleHelmPath: currPath,
+						DefaultEnabled: false,
+						IsScalarToggle: true,
+						Description: firstNonEmpty(
+							actx.comments[currPath],
+							lookupSchemaDescription(actx.schema, currPath),
+						),
+						Params: []CandidateParam{
+							{
+								Name:        "value",
+								HelmPath:    currPath,
+								Type:        "string",
+								Default:     "",
+								Description: firstNonEmpty(actx.comments[currPath], lookupSchemaDescription(actx.schema, currPath)),
+							},
+						},
+					})
+				}
+			}
+			continue
+		}
+
+		// Template-assisted top-level list collection hooks (e.g. env, additionalVolumeMounts,
+		// extraVolumes, extraVolumeMounts, extraArgs, tolerations, imagePullSecrets).
+		if sliceVal, isSlice := m[k].([]any); isSlice {
+			if depth == 0 && len(sliceVal) == 0 {
+				if u := actx.usages[currPath]; u != nil && !u.inBase64 {
+					itemType := inferArrayItemType(k, currPath, actx)
+					desc := firstNonEmpty(actx.comments[currPath], lookupSchemaDescription(actx.schema, currPath))
+					*out = append(*out, CandidateFeature{
+						Name:           strings.ReplaceAll(currPath, ".", "-"),
+						ToggleHelmPath: currPath,
+						DefaultEnabled: false,
+						CollectionKind: "array",
+						ItemType:       itemType,
+						Description:    desc,
+						Params: []CandidateParam{
+							{
+								Name:        "items",
+								HelmPath:    currPath,
+								Type:        "array",
+								Default:     []any{},
+								Description: desc,
+							},
+						},
+					})
+				}
+			}
+			continue
+		}
+
+		subMap, ok := m[k].(map[string]any)
+		if !ok {
+			continue
+		}
+
+		// Template-assisted empty-map collection hooks (e.g. experimental.plugins, nodeSelector,
+		// podAnnotations, podLabels, resources, securityContext).
+		if len(subMap) == 0 {
+			if depth <= 1 {
+				if u := actx.usages[currPath]; u != nil && !u.inBase64 {
+					desc := firstNonEmpty(actx.comments[currPath], lookupSchemaDescription(actx.schema, currPath))
+					*out = append(*out, CandidateFeature{
+						Name:           strings.ReplaceAll(currPath, ".", "-"),
+						ToggleHelmPath: currPath,
+						DefaultEnabled: false,
+						CollectionKind: "object",
+						Description:    desc,
+						Params: []CandidateParam{
+							{
+								Name:        "items",
+								HelmPath:    currPath,
+								Type:        "object",
+								Default:     map[string]any{},
+								Description: desc,
+							},
+						},
+					})
+				}
+			}
+			continue
+		}
+
+		if freeformK8sMapKeys[k] {
+			continue
 		}
 
 		toggleKey, toggleDefault, hasToggle := detectMapFeatureToggle(subMap, depth)
@@ -607,7 +724,7 @@ func collectAutoParams(
 		if paramPrefix == "" && (k == rootToggleKey || k == "enabled") {
 			continue
 		}
-		if !isValidParamKeySegment(k) || freeformK8sMapKeys[k] {
+		if !isValidParamKeySegment(k) || k == "nameOverride" || k == "fullnameOverride" {
 			continue
 		}
 
@@ -619,6 +736,30 @@ func collectAutoParams(
 		}
 
 		switch typed := val.(type) {
+		case nil:
+			sNode, isReq := lookupSchemaProperty(actx.schema, fullHelmPath)
+			pType := "string"
+			var enumVals []any
+			var schemaDesc string
+			if sNode != nil {
+				if st := schemaNodeType(sNode); st != "" {
+					pType = st
+				}
+				enumVals = sNode.Enum
+				schemaDesc = sNode.Description
+			} else if ex, okEx := actx.examples[fullHelmPath]; okEx && ex.kind != "" {
+				pType = ex.kind
+			}
+			dst[pName] = kilnv1alpha1.ParamSpec{
+				HelmPath:    fullHelmPath,
+				Type:        pType,
+				Nullable:    true,
+				Default:     nil,
+				Enum:        enumVals,
+				Required:    isReq,
+				Description: firstNonEmpty(actx.comments[fullHelmPath], schemaDesc),
+			}
+
 		case string, int, int64, float64, bool:
 			if paramPrefix != "" && k == "enabled" {
 				dst[pName] = buildScalarParamSpec(pName, fullHelmPath, typed, "", actx)
@@ -652,6 +793,12 @@ func collectAutoParams(
 
 		case map[string]any:
 			if len(typed) == 0 {
+				dst[pName] = kilnv1alpha1.ParamSpec{
+					HelmPath:    fullHelmPath,
+					Type:        "object",
+					Default:     map[string]any{},
+					Description: firstNonEmpty(actx.comments[fullHelmPath], lookupSchemaDescription(actx.schema, fullHelmPath)),
+				}
 				continue
 			}
 			// When a parent feature is enabled by default, child maps with their own toggle
@@ -980,6 +1127,14 @@ func collectSliceParam(
 		}
 		if key == "tls" && isIngressLikePrefix(fullHelmPath) {
 			addSliceBackedIngressTLSParams(pName, fullHelmPath, actx, dst)
+			return
+		}
+		dst[pName] = kilnv1alpha1.ParamSpec{
+			HelmPath:    fullHelmPath,
+			Type:        "array",
+			ItemType:    inferArrayItemType(key, fullHelmPath, actx),
+			Default:     []any{},
+			Description: firstNonEmpty(actx.comments[fullHelmPath], lookupSchemaDescription(actx.schema, fullHelmPath)),
 		}
 		return
 	}
@@ -1003,8 +1158,9 @@ func collectSliceParam(
 		dst[pName] = kilnv1alpha1.ParamSpec{
 			HelmPath:    fullHelmPath,
 			Type:        "array",
+			ItemType:    "string",
 			Default:     strItems,
-			Description: actx.comments[fullHelmPath],
+			Description: firstNonEmpty(actx.comments[fullHelmPath], lookupSchemaDescription(actx.schema, fullHelmPath)),
 		}
 
 	case map[string]any:
@@ -1037,8 +1193,37 @@ func collectSliceParam(
 				}
 				dst[secKey] = buildScalarParamSpec(secKey, fullHelmPath+"[0].secretName", secVal, "", actx)
 			}
+			return
+		}
+		dst[pName] = kilnv1alpha1.ParamSpec{
+			HelmPath:    fullHelmPath,
+			Type:        "array",
+			ItemType:    "object",
+			Default:     cloneValue(items),
+			Description: firstNonEmpty(actx.comments[fullHelmPath], lookupSchemaDescription(actx.schema, fullHelmPath)),
 		}
 	}
+}
+
+func inferArrayItemType(key, fullHelmPath string, actx valuesAnalysisContext) string {
+	if sNode, _ := lookupSchemaProperty(actx.schema, fullHelmPath); sNode != nil && sNode.Items != nil {
+		if it := schemaNodeType(sNode.Items); it != "" {
+			return it
+		}
+	}
+	if ex, ok := actx.examples[fullHelmPath]; ok {
+		if ex.kind == "stringSlice" {
+			return "string"
+		}
+		if ex.kind == "mapSlice" {
+			return "object"
+		}
+	}
+	lower := strings.ToLower(key)
+	if strings.Contains(lower, "args") || strings.Contains(lower, "argument") || strings.Contains(lower, "entrypoints") || strings.Contains(lower, "command") {
+		return "string"
+	}
+	return "object"
 }
 
 func buildScalarParamSpec(
@@ -1077,6 +1262,7 @@ func buildScalarParamSpec(
 	return kilnv1alpha1.ParamSpec{
 		HelmPath:    helmPath,
 		Type:        pType,
+		Nullable:    schemaNodeNullable(sNode),
 		Format:      pFormat,
 		Pattern:     pattern,
 		Description: firstNonEmpty(actx.comments[helmPath], schemaDesc),
@@ -1091,7 +1277,34 @@ func inferFeatureToggle(featureName string, enableVals map[string]any) (string, 
 	if pfx, key := findNestedTogglePath(enableVals, ""); pfx != "" {
 		return pfx, key
 	}
+	if pfx, key, ok := findSingleLeafPath(enableVals, ""); ok {
+		return pfx, key
+	}
 	return featureName, "enabled"
+}
+
+func findSingleLeafPath(m map[string]any, prefix string) (string, string, bool) {
+	if len(m) != 1 {
+		return "", "", false
+	}
+	for k, v := range m {
+		if sub, ok := v.(map[string]any); ok {
+			nextPrefix := k
+			if prefix != "" {
+				nextPrefix = prefix + "." + k
+			}
+			return findSingleLeafPath(sub, nextPrefix)
+		}
+		if idx := strings.LastIndexByte(k, '.'); idx > 0 {
+			p := k[:idx]
+			if prefix != "" {
+				p = prefix + "." + p
+			}
+			return p, k[idx+1:], true
+		}
+		return prefix, k, true
+	}
+	return "", "", false
 }
 
 func findNestedTogglePath(m map[string]any, prefix string) (string, string) {
@@ -1683,6 +1896,20 @@ func schemaNodeType(n *jsonSchemaNode) string {
 		}
 	}
 	return ""
+}
+
+func schemaNodeNullable(n *jsonSchemaNode) bool {
+	if n == nil {
+		return false
+	}
+	if arr, ok := n.Type.([]any); ok {
+		for _, item := range arr {
+			if s, okStr := item.(string); okStr && s == "null" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func containsString(items []string, target string) bool {

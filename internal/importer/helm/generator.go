@@ -320,7 +320,7 @@ func generateSingleFeature(
 	promoteRequiredIngressHost(noSentinelSet, &fSpec, inactiveMap)
 
 	allBindings := BuildSentinelBindings(featureName, fSpec)
-	primaryBindings, optionalBindings, toggleBindings := categorizeBindings(allBindings, defaultBoolMap)
+	primaryBindings, optionalBindings, toggleBindings := categorizeBindings(allBindings, fSpec.EnableValues, defaultBoolMap)
 
 	setA, setB, activePrimary, err := renderCompatibleProbes(
 		in.Chart,
@@ -480,9 +480,9 @@ func generateSingleFeature(
 			subParamMap := ParameterizeMap(subMapA, subMapB, tr.bindings)
 			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
 
-			whenExpr := fmt.Sprintf("params.%s", tr.paramName)
+			whenExpr := fmt.Sprintf("params.%s == true", tr.paramName)
 			if tr.defaultEnabled {
-				whenExpr = fmt.Sprintf("!params.%s", tr.paramName)
+				whenExpr = fmt.Sprintf("params.%s == false", tr.paramName)
 			}
 			diffParameterizedMapsForPatches(baseParamForToggles, subParamMap, "", whenExpr, nonDetPaths, &patches)
 		}
@@ -581,12 +581,19 @@ func generateSingleFeature(
 
 		diffs := diffMaps(baseMap, primaryParamMap, nil, "", nil)
 		for _, d := range diffs {
-			if nonDetPaths[d.path] && !valueContainsParamRef(d.value) {
+			if nonDetPaths[d.path] && !valueContainsParamRef(d.value) && d.forEach == "" {
 				continue
+			}
+			opName := d.op
+			if opName == "set" {
+				if pName, okRef := extractSingleParamRef(d.value); okRef && fSpec.Params[pName].Type == "object" {
+					opName = "merge"
+				}
 			}
 			mutations = append(mutations, fnv1alpha1.FieldMutation{
 				Target:       target,
-				Op:           d.op,
+				ForEach:      d.forEach,
+				Op:           opName,
 				Path:         d.path,
 				Value:        d.value,
 				DefaultValue: d.defaultValue,
@@ -594,11 +601,12 @@ func generateSingleFeature(
 		}
 		for _, op := range optMutationPatches {
 			mutations = append(mutations, fnv1alpha1.FieldMutation{
-				Target: target,
-				When:   op.When,
-				Op:     op.Op,
-				Path:   op.Path,
-				Value:  op.Value,
+				Target:  target,
+				When:    op.When,
+				ForEach: op.ForEach,
+				Op:      op.Op,
+				Path:    op.Path,
+				Value:   op.Value,
 			})
 		}
 
@@ -618,9 +626,9 @@ func generateSingleFeature(
 			subParamMap := ParameterizeMap(subMapA, subMapB, tr.bindings)
 			collectNonDeterministicPaths(subMapA, subMapB, subParamMap, "", nonDetPaths)
 
-			whenExpr := fmt.Sprintf("params.%s", tr.paramName)
+			whenExpr := fmt.Sprintf("params.%s == true", tr.paramName)
 			if tr.defaultEnabled {
-				whenExpr = fmt.Sprintf("!params.%s", tr.paramName)
+				whenExpr = fmt.Sprintf("params.%s == false", tr.paramName)
 			}
 			subDiffs := diffMaps(baseParamForToggles, subParamMap, nil, "", nil)
 			for _, d := range subDiffs {
@@ -763,6 +771,7 @@ func promoteRequiredIngressHost(
 
 func categorizeBindings(
 	all []SentinelBinding,
+	enableValues map[string]any,
 	defaultBoolMap map[string]bool,
 ) (
 	primary []SentinelBinding,
@@ -771,6 +780,14 @@ func categorizeBindings(
 ) {
 	toggleScoped = map[string][]SentinelBinding{}
 	for _, b := range all {
+		// If EnableValues itself sets this param's HelmPath (scalar/collection toggle feature),
+		// it must be probed as a primary binding so its sentinel replaces the EnableValues placeholder.
+		if b.Spec.HelmPath != "" {
+			if _, isEnablePath := GetHelmPath(enableValues, b.Spec.HelmPath); isEnablePath {
+				primary = append(primary, b)
+				continue
+			}
+		}
 		// Defer TogglePath-scoped bindings when their gating boolean is OFF by default.
 		if b.Spec.TogglePath != "" && !defaultBoolMap[b.Spec.TogglePath] {
 			if !b.Spec.Required && isZeroOrEmptyParamDefault(b.Spec) && !isSecretOrRequiredSubfield(b.ParamName, b.Spec) {
@@ -1002,6 +1019,10 @@ func isZeroOrEmptyParamDefault(p kilnv1alpha1.ParamSpec) bool {
 		return v == 0
 	case float64:
 		return v == 0
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
 	default:
 		return false
 	}
@@ -1173,9 +1194,24 @@ func reconcileOptionalMapDiffs(
 		}
 		whenExpr := buildNonEmptyWhenExpr(gateParam, optSpecs[gateParam])
 		if hasOpt {
+			if k == "kiln-probe-k" && optSpecs[gateParam].Type == "object" && prefix != "" {
+				*patches = append(*patches, fnv1alpha1.TemplatePatch{
+					When:  whenExpr,
+					Op:    "merge",
+					Path:  prefix,
+					Value: fmt.Sprintf("${params.%s}", gateParam),
+				})
+				continue
+			}
+			opName := "set"
+			if optSpecs[gateParam].Type == "object" {
+				if voStr, okStr := vo.(string); okStr && voStr == fmt.Sprintf("${params.%s}", gateParam) {
+					opName = "merge"
+				}
+			}
 			*patches = append(*patches, fnv1alpha1.TemplatePatch{
 				When:  whenExpr,
-				Op:    "set",
+				Op:    opName,
 				Path:  currPath,
 				Value: vo,
 			})
@@ -1223,6 +1259,15 @@ func reconcileOptionalSlices(
 					gate = refs[0]
 				}
 				if gate != "" {
+					if optSpecs[gate].Type == "array" && optSpecs[gate].ItemType == "object" && isProbeObjectItem(oItem, gate) {
+						*patches = append(*patches, fnv1alpha1.TemplatePatch{
+							ForEach: "params." + gate,
+							Op:      "listAppend",
+							Path:    slicePath,
+							Value:   "${item}",
+						})
+						continue
+					}
 					*patches = append(*patches, fnv1alpha1.TemplatePatch{
 						When:  buildNonEmptyWhenExpr(gate, optSpecs[gate]),
 						Op:    "listAppend",
@@ -1319,10 +1364,39 @@ func evaluatesToBaseAtDefault(vb, vo any, optSpecs map[string]kilnv1alpha1.Param
 }
 
 func buildNonEmptyWhenExpr(paramName string, spec kilnv1alpha1.ParamSpec) string {
+	if spec.Nullable && spec.Default == nil {
+		return fmt.Sprintf("params.%s != null", paramName)
+	}
+	if spec.Type == "array" || spec.Type == "object" {
+		return fmt.Sprintf("size(params.%s) > 0", paramName)
+	}
 	if spec.Type == "integer" || spec.Type == "number" {
 		return fmt.Sprintf("params.%s != 0", paramName)
 	}
 	return fmt.Sprintf(`params.%s != ""`, paramName)
+}
+
+func isProbeObjectItem(item map[string]any, paramName string) bool {
+	if len(item) != 1 {
+		return false
+	}
+	n, ok := item["name"].(string)
+	return ok && n == fmt.Sprintf("${params.%s}", paramName)
+}
+
+func extractSingleParamRef(v any) (string, bool) {
+	s, ok := v.(string)
+	if !ok {
+		return "", false
+	}
+	if !strings.HasPrefix(s, "${params.") || !strings.HasSuffix(s, "}") {
+		return "", false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(s, "${params."), "}")
+	if inner == "" || strings.Contains(inner, "${") {
+		return "", false
+	}
+	return inner, true
 }
 
 func cloneBindings(in []SentinelBinding) []SentinelBinding {
@@ -1542,14 +1616,17 @@ func pruneUnreferencedParams(
 	referenced := map[string]bool{}
 	for _, rt := range resources {
 		collectWhenRefs(rt.When, referenced)
+		collectWhenRefs(rt.ForEach, referenced)
 		collectValueRefs(rt.Template, referenced)
 		for _, p := range rt.Patches {
 			collectWhenRefs(p.When, referenced)
+			collectWhenRefs(p.ForEach, referenced)
 			collectValueRefs(p.Value, referenced)
 		}
 	}
 	for _, m := range mutations {
 		collectWhenRefs(m.When, referenced)
+		collectWhenRefs(m.ForEach, referenced)
 		collectValueRefs(m.Value, referenced)
 	}
 
@@ -1629,6 +1706,7 @@ func renderNormalizedVariant(
 }
 
 type fieldDiff struct {
+	forEach      string
 	op           string
 	path         string
 	value        any
@@ -1676,10 +1754,27 @@ func diffMaps(
 			continue
 		}
 		if hasFeat && !hasBase {
+			paramVal := ParameterizeValue(va, vProbeB, bindings)
+			if k == "kiln-probe-k" && prefix != "" {
+				if pName, okRef := extractSingleParamRef(paramVal); okRef {
+					out = append(out, fieldDiff{
+						op:    "merge",
+						path:  prefix,
+						value: fmt.Sprintf("${params.%s}", pName),
+					})
+					continue
+				}
+			}
+			opName := "set"
+			if _, isMap := va.(map[string]any); isMap {
+				if _, okRef := extractSingleParamRef(paramVal); okRef {
+					opName = "merge"
+				}
+			}
 			out = append(out, fieldDiff{
-				op:    "set",
+				op:    opName,
 				path:  currPath,
-				value: ParameterizeValue(va, vProbeB, bindings),
+				value: paramVal,
 			})
 			continue
 		}
@@ -1702,6 +1797,10 @@ func diffMaps(
 			sliceDiffs, handled := diffKeyedSlices(baseSlice, featSliceA, featSliceB, currPath, bindings)
 			if handled {
 				out = append(out, sliceDiffs...)
+				continue
+			}
+			if scalarDiffs, okAdditive := diffAdditiveScalarSlices(baseSlice, featSliceA, featSliceB, currPath, bindings); okAdditive {
+				out = append(out, scalarDiffs...)
 				continue
 			}
 		}
@@ -1753,10 +1852,22 @@ func diffKeyedSlices(
 		selectorPath := fmt.Sprintf("%s[%s=%s]", slicePath, mergeKey, itemKey)
 
 		if inFeat && !inBase {
+			paramItem := ParameterizeValue(aItem, bProbeItem, bindings)
+			if mItem, okM := paramItem.(map[string]any); okM && len(mItem) == 1 {
+				if pName, okRef := extractSingleParamRef(mItem["name"]); okRef {
+					out = append(out, fieldDiff{
+						forEach: "params." + pName,
+						op:      "listAppend",
+						path:    slicePath,
+						value:   "${item}",
+					})
+					continue
+				}
+			}
 			out = append(out, fieldDiff{
 				op:    "listAppend",
 				path:  selectorPath,
-				value: ParameterizeValue(aItem, bProbeItem, bindings),
+				value: paramItem,
 			})
 			continue
 		}
@@ -1769,17 +1880,96 @@ func diffKeyedSlices(
 			continue
 		}
 		if !reflect.DeepEqual(bItem, aItem) || (bProbeItem != nil && !reflect.DeepEqual(aItem, bProbeItem)) {
-			// If top-level fields of a named item (such as volume emptyDir -> persistentVolumeClaim) changed,
-			// emit a clean item-level replacement with defaultValue so toggling back restores the exact item.
-			out = append(out, fieldDiff{
-				op:           "set",
-				path:         selectorPath,
-				value:        ParameterizeValue(aItem, bProbeItem, bindings),
-				defaultValue: bItem,
-			})
+			// Recurse into keyed map items (e.g. containers[name=...]) so sibling features
+			// modifying different fields or appending args compose cleanly without clobbering each other.
+			out = append(out, diffMaps(bItem, aItem, bProbeItem, selectorPath, bindings)...)
 		}
 	}
 	return out, true
+}
+
+// diffAdditiveScalarSlices emits composable `listAppend` mutations when featSliceA strictly
+// preserves all scalar items of baseSlice and only appends/inserts additional scalar items
+// (such as container CLI `args`).
+func diffAdditiveScalarSlices(
+	baseSlice []any,
+	featSliceA []any,
+	featSliceB []any,
+	slicePath string,
+	bindings []SentinelBinding,
+) ([]fieldDiff, bool) {
+	if len(featSliceA) <= len(baseSlice) {
+		return nil, false
+	}
+	if len(featSliceB) > 0 && len(featSliceB) != len(featSliceA) {
+		return nil, false
+	}
+
+	// Ensure all items are scalars and every baseSlice element is preserved in featSliceA.
+	baseCounts := map[string]int{}
+	for _, elem := range baseSlice {
+		s, ok := elem.(string)
+		if !ok {
+			return nil, false
+		}
+		baseCounts[s]++
+	}
+	remainingBase := make(map[string]int, len(baseCounts))
+	for k, v := range baseCounts {
+		remainingBase[k] = v
+	}
+
+	var added []fieldDiff
+	for i, elem := range featSliceA {
+		s, ok := elem.(string)
+		if !ok {
+			return nil, false
+		}
+		if remainingBase[s] > 0 {
+			remainingBase[s]--
+			continue
+		}
+		var elemB any
+		if i < len(featSliceB) {
+			elemB = featSliceB[i]
+		}
+		paramElem := ParameterizeValue(elem, elemB, bindings)
+		if pName, okRef := extractSingleParamRef(paramElem); okRef && isArrayParamBinding(pName, bindings) {
+			added = append(added, fieldDiff{
+				forEach: "params." + pName,
+				op:      "listAppend",
+				path:    slicePath,
+				value:   "${item}",
+			})
+			continue
+		}
+		added = append(added, fieldDiff{
+			op:    "listAppend",
+			path:  slicePath,
+			value: paramElem,
+		})
+	}
+	for _, rem := range remainingBase {
+		if rem > 0 {
+			return nil, false
+		}
+	}
+	if len(added) == 0 {
+		return nil, false
+	}
+	return added, true
+}
+
+func isArrayParamBinding(paramName string, bindings []SentinelBinding) bool {
+	if len(bindings) == 0 {
+		return paramName == "items"
+	}
+	for _, b := range bindings {
+		if b.ParamName == paramName {
+			return b.Spec.Type == "array"
+		}
+	}
+	return false
 }
 
 func detectSliceMergeKey(a, b []any) string {
@@ -1846,6 +2036,7 @@ func buildFeatureSchema(fSpec kilnv1alpha1.FeatureSpec) fnv1alpha1.FeatureSchema
 
 		prop := fnv1alpha1.JSONSchemaProps{
 			Type:        schemaType,
+			Nullable:    p.Nullable,
 			Format:      p.Format,
 			Pattern:     pattern,
 			Description: p.Description,
@@ -1853,7 +2044,11 @@ func buildFeatureSchema(fSpec kilnv1alpha1.FeatureSpec) fnv1alpha1.FeatureSchema
 			Enum:        p.Enum,
 		}
 		if schemaType == "array" {
-			prop.Items = &fnv1alpha1.JSONSchemaProps{Type: "string"}
+			itemType := p.ItemType
+			if itemType == "" {
+				itemType = "string"
+			}
+			prop.Items = &fnv1alpha1.JSONSchemaProps{Type: itemType}
 		}
 
 		insertNestedSchemaProp(&root, strings.Split(name, "."), prop, p.Required && p.TogglePath == "")
@@ -1922,17 +2117,23 @@ func buildDefaultParamsMap(fSpec kilnv1alpha1.FeatureSpec) map[string]any {
 		p := fSpec.Params[name]
 		defVal := p.Default
 		if defVal == nil {
-			switch p.Type {
-			case "boolean":
-				defVal = false
-			case "integer":
-				defVal = 0
-			case "number":
-				defVal = 0.0
-			case "array":
-				defVal = []any{}
-			default:
-				defVal = ""
+			if p.Nullable {
+				defVal = nil
+			} else {
+				switch p.Type {
+				case "boolean":
+					defVal = false
+				case "integer":
+					defVal = 0
+				case "number":
+					defVal = 0.0
+				case "array":
+					defVal = []any{}
+				case "object":
+					defVal = map[string]any{}
+				default:
+					defVal = ""
+				}
 			}
 		}
 		_ = SetHelmPath(out, name, defVal)

@@ -515,6 +515,192 @@ spec:
 	}
 }
 
+func TestApplyFeature_FlatForEachListAndMap(t *testing.T) {
+	t.Parallel()
+
+	dep := mustParseNode(t, `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: traefik
+spec:
+  template:
+    spec:
+      containers:
+        - name: traefik
+          args:
+            - --log.level=INFO
+          ports:
+            - name: web
+              containerPort: 8000
+              protocol: TCP
+`, "resources/deployment.yaml")
+
+	def := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: extra-ports-and-plugins
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        ports:
+          type: array
+          default: []
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              port:
+                type: integer
+              hostPort:
+                type: integer
+                default: 0
+              protocol:
+                type: string
+                default: TCP
+        plugins:
+          type: object
+          default: {}
+          additionalProperties:
+            type: object
+            properties:
+              moduleName:
+                type: string
+              version:
+                type: string
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: traefik
+        namespace: traefik
+      forEach: params.ports
+      op: listAppend
+      path: spec.template.spec.containers[name=traefik].ports[name=${item.name}]
+      value:
+        name: ${item.name}
+        containerPort: ${item.port}
+        hostPort: ${item.hostPort}
+        protocol: ${item.protocol}
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: traefik
+        namespace: traefik
+      forEach: params.plugins
+      op: listAppend
+      path: spec.template.spec.containers[name=traefik].args
+      value: --experimental.plugins.${key}.moduleName=${item.moduleName}
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: traefik
+        namespace: traefik
+      forEach: params.plugins
+      op: listAppend
+      path: spec.template.spec.containers[name=traefik].args
+      value: --experimental.plugins.${key}.version=${item.version}
+`, "extra/feature-extra-ports-and-plugins.yaml")
+
+	cfg := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: extra-ports-and-plugins
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: extra/feature-extra-ports-and-plugins.yaml
+  enabled: true
+  params:
+    ports:
+      - name: dns-tcp
+        port: 5300
+        hostPort: 53
+        protocol: TCP
+      - name: dns-udp
+        port: 5301
+        hostPort: 53
+        protocol: UDP
+    plugins:
+      traefik-oidc-auth:
+        moduleName: github.com/sevensolutions/traefik-oidc-auth
+        version: v0.15.0
+`, "config/extra-ports-and-plugins.yaml")
+
+	rl := &framework.ResourceList{
+		Items:          []*yaml.RNode{dep, def, cfg},
+		FunctionConfig: cfg,
+	}
+	if err := applyfeature.New().Process(rl); err != nil {
+		t.Fatalf("Process enable: %v", err)
+	}
+	if len(rl.Results) != 0 {
+		t.Fatalf("unexpected enable results: %+v", rl.Results)
+	}
+
+	rendered, err := rl.Items[0].String()
+	if err != nil {
+		t.Fatalf("String: %v", err)
+	}
+	for _, want := range []string{
+		"name: dns-tcp",
+		"containerPort: 5300",
+		"hostPort: 53",
+		"name: dns-udp",
+		"containerPort: 5301",
+		"--experimental.plugins.traefik-oidc-auth.moduleName=github.com/sevensolutions/traefik-oidc-auth",
+		"--experimental.plugins.traefik-oidc-auth.version=v0.15.0",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("expected %q in rendered deployment, got:\n%s", want, rendered)
+		}
+	}
+
+	// Verify disabling reverts all forEach mutations cleanly.
+	cfgOff := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: extra-ports-and-plugins
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: extra/feature-extra-ports-and-plugins.yaml
+  enabled: false
+  params:
+    ports:
+      - name: dns-tcp
+        port: 5300
+        hostPort: 53
+        protocol: TCP
+      - name: dns-udp
+        port: 5301
+        hostPort: 53
+        protocol: UDP
+    plugins:
+      traefik-oidc-auth:
+        moduleName: github.com/sevensolutions/traefik-oidc-auth
+        version: v0.15.0
+`, "config/extra-ports-and-plugins.yaml")
+	rl.FunctionConfig = cfgOff
+	if err := applyfeature.New().Process(rl); err != nil {
+		t.Fatalf("Process disable: %v", err)
+	}
+	reverted, err := rl.Items[0].String()
+	if err != nil {
+		t.Fatalf("String reverted: %v", err)
+	}
+	for _, unwanted := range []string{"dns-tcp", "dns-udp", "traefik-oidc-auth"} {
+		if strings.Contains(reverted, unwanted) {
+			t.Errorf("expected %q to be reverted on disable, got:\n%s", unwanted, reverted)
+		}
+	}
+}
+
 func mustParseNode(t *testing.T, raw, relPath string) *yaml.RNode {
 	t.Helper()
 	n, err := yaml.Parse(raw)

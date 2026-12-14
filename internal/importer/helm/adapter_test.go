@@ -1248,6 +1248,78 @@ func mustNotExist(t *testing.T, path string) {
 	}
 }
 
+func TestImportHelm_TemplateAssistedStandaloneBoolAndScalarToggles(t *testing.T) {
+	t.Parallel()
+
+	chartDir := filepath.Join(t.TempDir(), "controller-chart")
+	files := map[string]string{
+		"Chart.yaml": `apiVersion: v2
+name: myctrl
+version: 1.0.0
+`,
+		"values.yaml": `enableOwnerRef: false
+dnsNameservers: ""
+replicaCount: 1
+`,
+		"templates/deployment.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: controller
+          image: example.com/ctrl:v1
+          args:
+            - --v=2
+            {{- if .Values.enableOwnerRef }}
+            - --enable-owner-ref=true
+            {{- end }}
+            {{- if .Values.dnsNameservers }}
+            - --dns-nameservers={{ .Values.dnsNameservers }}
+            {{- end }}
+`,
+	}
+	for rel, content := range files {
+		abs := filepath.Join(chartDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	outDir := filepath.Join(t.TempDir(), "pkg")
+	res, err := helm.New().Import(context.Background(), helm.Spec{
+		Source: helm.ChartSource{
+			Chart: chartDir,
+		},
+		ReleaseName:         "myctrl",
+		Namespace:           "myctrl",
+		OutputDir:           outDir,
+		AutoExtractFeatures: true,
+		AutoExtractParams:   true,
+	})
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	if !sliceContains(res.FeatureNames, "enableOwnerRef") {
+		t.Errorf("expected standalone bool feature enableOwnerRef, got %v", res.FeatureNames)
+	}
+	if !sliceContains(res.FeatureNames, "dnsNameservers") {
+		t.Errorf("expected optional scalar feature dnsNameservers, got %v", res.FeatureNames)
+	}
+
+	dnsDef := readFeatureDefinition(t, filepath.Join(outDir, "functions", "feature-dnsNameservers.yaml"))
+	if _, ok := dnsDef.Spec.Schema.OpenAPIV3Schema.Properties["value"]; !ok {
+		t.Errorf("expected dnsNameservers schema to contain 'value' param, got %+v", dnsDef.Spec.Schema.OpenAPIV3Schema.Properties)
+	}
+}
+
 func sliceContains(items []string, target string) bool {
 	for _, s := range items {
 		if s == target {

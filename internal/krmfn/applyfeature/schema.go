@@ -37,6 +37,22 @@ func MergeDefaults(schema fnv1alpha1.JSONSchemaProps, params map[string]any) map
 }
 
 func mergeObjectDefaults(schema fnv1alpha1.JSONSchemaProps, target map[string]any) {
+	if schema.AdditionalProperties != nil && len(target) > 0 {
+		keys := make([]string, 0, len(target))
+		for k := range target {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if schema.AdditionalProperties.Type == "object" {
+				if subMap, ok := target[k].(map[string]any); ok {
+					mergeObjectDefaults(*schema.AdditionalProperties, subMap)
+				}
+			} else {
+				target[k] = normalizeTypedValue(schema.AdditionalProperties.Type, target[k])
+			}
+		}
+	}
 	if len(schema.Properties) == 0 {
 		return
 	}
@@ -67,6 +83,8 @@ func mergeObjectDefaults(schema fnv1alpha1.JSONSchemaProps, target map[string]an
 		if !exists || val == nil {
 			if prop.Default != nil {
 				target[name] = normalizeTypedValue(prop.Type, pkgmodel.DeepCopyValue(prop.Default))
+			} else if prop.Nullable {
+				target[name] = nil
 			} else {
 				target[name] = zeroValueForSchemaType(prop.Type)
 			}
@@ -174,6 +192,9 @@ func validateSchemaNode(
 	file *framework.File,
 	results *framework.Results,
 ) {
+	if val == nil && schema.Nullable {
+		return
+	}
 	if schema.Type != "" && !matchesSchemaType(schema.Type, val) {
 		*results = append(*results, newValidationError(
 			fmt.Sprintf("field %s expected type %q, got %T", fieldPath, schema.Type, val),
@@ -294,6 +315,26 @@ func validateSchemaNode(
 				results,
 			)
 		}
+		if schema.AdditionalProperties != nil {
+			keys := make([]string, 0, len(obj))
+			for k := range obj {
+				if _, isKnown := schema.Properties[k]; !isKnown {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				validateSchemaNode(
+					*schema.AdditionalProperties,
+					obj[k],
+					fieldPath+"."+k,
+					false,
+					ref,
+					file,
+					results,
+				)
+			}
+		}
 		return
 	}
 
@@ -365,11 +406,49 @@ func validateCELRules(
 // EvaluateWhen evaluates a FeatureDefinition `when` boolean CEL expression against `params`.
 // An empty expression always returns true.
 func EvaluateWhen(expr string, params map[string]any) (bool, error) {
+	return EvaluateWhenWithScope(expr, params, nil)
+}
+
+// EvaluateWhenWithScope evaluates a `when` boolean CEL expression with `params` plus any
+// flat `forEach` loop bindings (`item`, `key`, `index`).
+func EvaluateWhenWithScope(expr string, params map[string]any, scope map[string]any) (bool, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return true, nil
 	}
-	return EvaluateCELExpression(trimmed, "params", normalizeNumbersRecursive(params))
+	if len(scope) == 0 {
+		return EvaluateCELExpression(trimmed, "params", normalizeNumbersRecursive(params))
+	}
+
+	opts := []cel.EnvOption{cel.Variable("params", cel.DynType)}
+	bindings := map[string]any{"params": normalizeNumbersRecursive(params)}
+	for _, name := range []string{"item", "key", "index"} {
+		if v, ok := scope[name]; ok {
+			opts = append(opts, cel.Variable(name, cel.DynType))
+			bindings[name] = normalizeNumbersRecursive(v)
+		}
+	}
+	env, err := cel.NewEnv(opts...)
+	if err != nil {
+		return false, fmt.Errorf("creating cel environment: %w", err)
+	}
+	ast, iss := env.Compile(trimmed)
+	if iss != nil && iss.Err() != nil {
+		return false, fmt.Errorf("compiling cel expression %q: %w", trimmed, iss.Err())
+	}
+	prg, err := env.Program(ast)
+	if err != nil {
+		return false, fmt.Errorf("building cel program %q: %w", trimmed, err)
+	}
+	out, _, err := prg.Eval(bindings)
+	if err != nil {
+		return false, fmt.Errorf("evaluating cel expression %q: %w", trimmed, err)
+	}
+	b, ok := out.Value().(bool)
+	if !ok {
+		return false, fmt.Errorf("cel expression %q returned non-boolean type %T", trimmed, out.Value())
+	}
+	return b, nil
 }
 
 // EvaluateCELExpression compiles and evaluates a boolean CEL expression binding varName to varVal.

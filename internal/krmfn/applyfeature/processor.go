@@ -116,40 +116,54 @@ func (p *Processor) disableFeature(
 	restoredPaths := map[string]bool{}
 	for i := len(def.Spec.Mutations) - 1; i >= 0; i-- {
 		mut := def.Spec.Mutations[i]
-		resolvedPath := mut.Path
-		if subPath, unresolved := SubstituteParams(mut.Path, params); len(unresolved) == 0 {
-			if s, ok := subPath.(string); ok {
-				resolvedPath = s
-			}
-		}
-		if mut.DefaultValue == nil && restoredPaths[resolvedPath] {
+		scopes, err := ExpandForEach(mut.ForEach, params)
+		if err != nil {
 			continue
 		}
-		resolvedValue := mut.Value
-		if subVal, unresolved := SubstituteParams(mut.Value, params); len(unresolved) == 0 {
-			resolvedValue = subVal
-		}
-		for idx, item := range rl.Items {
-			if !matchesTarget(item, mut.Target) {
+		for sIdx := len(scopes) - 1; sIdx >= 0; sIdx-- {
+			scope := scopes[sIdx]
+			resolvedPath := mut.Path
+			if subPath, unresolved := SubstituteScope(mut.Path, params, scope); len(unresolved) == 0 {
+				if s, ok := subPath.(string); ok {
+					resolvedPath = s
+				}
+			}
+			if mut.DefaultValue == nil && restoredPaths[resolvedPath] {
 				continue
 			}
-			updated, err := mutateNode(item, func(doc map[string]any) error {
-				return RevertMutation(doc, mut.Op, resolvedPath, resolvedValue, mut.DefaultValue, strings.TrimSpace(mut.When) != "")
-			})
-			if err != nil {
-				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("reverting mutation on %s/%s: %v", mut.Target.Kind, mut.Target.Name, err),
-					Severity:    framework.Error,
-					ResourceRef: ref,
-					Field:       &framework.Field{Path: mut.Path},
-					File:        file,
+			resolvedValue := mut.Value
+			if subVal, unresolved := SubstituteScope(mut.Value, params, scope); len(unresolved) == 0 {
+				resolvedValue = subVal
+			}
+			// Conditional sub-mutations (`when != ""`) capture their DefaultValue against the
+			// feature-enabled state, not the feature-disabled baseline; never stamp that
+			// enabled-state DefaultValue onto a resource when disabling the feature.
+			revertDefault := mut.DefaultValue
+			if strings.TrimSpace(mut.When) != "" {
+				revertDefault = nil
+			}
+			for idx, item := range rl.Items {
+				if !matchesTarget(item, mut.Target) {
+					continue
+				}
+				updated, err := mutateNode(item, func(doc map[string]any) error {
+					return RevertMutation(doc, mut.Op, resolvedPath, resolvedValue, revertDefault, strings.TrimSpace(mut.When) != "")
 				})
-				continue
+				if err != nil {
+					rl.Results = append(rl.Results, &framework.Result{
+						Message:     fmt.Sprintf("reverting mutation on %s/%s: %v", mut.Target.Kind, mut.Target.Name, err),
+						Severity:    framework.Error,
+						ResourceRef: ref,
+						Field:       &framework.Field{Path: mut.Path},
+						File:        file,
+					})
+					continue
+				}
+				rl.Items[idx] = updated
 			}
-			rl.Items[idx] = updated
-		}
-		if mut.DefaultValue != nil {
-			restoredPaths[resolvedPath] = true
+			if revertDefault != nil {
+				restoredPaths[resolvedPath] = true
+			}
 		}
 	}
 }
@@ -167,112 +181,148 @@ func (p *Processor) enableFeature(
 	templateNodes := extractFeatureResourceTemplateNodes(defNode)
 
 	for resIdx, rt := range def.Spec.Resources {
-		ok, err := EvaluateWhen(rt.When, params)
+		scopes, err := ExpandForEach(rt.ForEach, params)
 		if err != nil {
 			rl.Results = append(rl.Results, &framework.Result{
-				Message:     fmt.Sprintf("evaluating resource condition %q: %v", rt.When, err),
+				Message:     fmt.Sprintf("expanding resource forEach %q: %v", rt.ForEach, err),
 				Severity:    framework.Error,
 				ResourceRef: ref,
 				File:        file,
 			})
 			continue
 		}
-		if !ok {
-			continue
-		}
-
-		subVal, unresolved := SubstituteParams(rt.Template, params)
-		if len(unresolved) > 0 {
-			for _, u := range unresolved {
+		for _, scope := range scopes {
+			ok, err := EvaluateWhenWithScope(rt.When, params, scope)
+			if err != nil {
 				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q template", u, featureName),
+					Message:     fmt.Sprintf("evaluating resource condition %q: %v", rt.When, err),
 					Severity:    framework.Error,
 					ResourceRef: ref,
-					Field:       &framework.Field{Path: "spec.params." + u},
 					File:        file,
 				})
-			}
-			continue
-		}
-
-		renderedMap, okMap := subVal.(map[string]any)
-		if !okMap {
-			rl.Results = append(rl.Results, &framework.Result{
-				Message:     fmt.Sprintf("feature %q resource template did not evaluate to an object", featureName),
-				Severity:    framework.Error,
-				ResourceRef: ref,
-				File:        file,
-			})
-			continue
-		}
-
-		patchFailed := false
-		for _, patch := range rt.Patches {
-			pOK, pErr := EvaluateWhen(patch.When, params)
-			if pErr != nil {
-				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("evaluating patch condition %q: %v", patch.When, pErr),
-					Severity:    framework.Error,
-					ResourceRef: ref,
-					Field:       &framework.Field{Path: patch.Path},
-					File:        file,
-				})
-				patchFailed = true
 				continue
 			}
-			if !pOK {
+			if !ok {
 				continue
 			}
 
-			resolvedPatchVal, patchUnresolved := SubstituteParams(patch.Value, params)
-			if len(patchUnresolved) > 0 {
-				for _, u := range patchUnresolved {
+			subVal, unresolved := SubstituteScope(rt.Template, params, scope)
+			if len(unresolved) > 0 {
+				for _, u := range unresolved {
 					rl.Results = append(rl.Results, &framework.Result{
-						Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q patch", u, featureName),
+						Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q template", u, featureName),
 						Severity:    framework.Error,
 						ResourceRef: ref,
 						Field:       &framework.Field{Path: "spec.params." + u},
 						File:        file,
 					})
 				}
-				patchFailed = true
 				continue
 			}
 
-			if err := ApplyMutation(renderedMap, patch.Op, patch.Path, resolvedPatchVal); err != nil {
+			renderedMap, okMap := subVal.(map[string]any)
+			if !okMap {
 				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("applying template patch %q: %v", patch.Path, err),
+					Message:     fmt.Sprintf("feature %q resource template did not evaluate to an object", featureName),
 					Severity:    framework.Error,
 					ResourceRef: ref,
-					Field:       &framework.Field{Path: patch.Path},
 					File:        file,
 				})
-				patchFailed = true
+				continue
 			}
-		}
-		if patchFailed {
-			continue
-		}
 
-		ensureFeatureAnnotation(renderedMap, featureName)
+			patchFailed := false
+			for _, patch := range rt.Patches {
+				patchScopes := []map[string]any{scope}
+				if strings.TrimSpace(patch.ForEach) != "" {
+					var feErr error
+					patchScopes, feErr = ExpandForEach(patch.ForEach, params)
+					if feErr != nil {
+						rl.Results = append(rl.Results, &framework.Result{
+							Message:     fmt.Sprintf("expanding template patch forEach %q: %v", patch.ForEach, feErr),
+							Severity:    framework.Error,
+							ResourceRef: ref,
+							Field:       &framework.Field{Path: patch.Path},
+							File:        file,
+						})
+						patchFailed = true
+						continue
+					}
+				}
+				for _, pScope := range patchScopes {
+					pOK, pErr := EvaluateWhenWithScope(patch.When, params, pScope)
+					if pErr != nil {
+						rl.Results = append(rl.Results, &framework.Result{
+							Message:     fmt.Sprintf("evaluating patch condition %q: %v", patch.When, pErr),
+							Severity:    framework.Error,
+							ResourceRef: ref,
+							Field:       &framework.Field{Path: patch.Path},
+							File:        file,
+						})
+						patchFailed = true
+						continue
+					}
+					if !pOK {
+						continue
+					}
 
-		node, err := pkgmodel.MapToNode(renderedMap)
-		if err != nil {
-			rl.Results = append(rl.Results, &framework.Result{
-				Message:     fmt.Sprintf("encoding synthesized resource for feature %q: %v", featureName, err),
-				Severity:    framework.Error,
-				ResourceRef: ref,
-				File:        file,
-			})
-			continue
-		}
-		if resIdx < len(templateNodes) && templateNodes[resIdx] != nil {
-			copyYAMLComments(templateNodes[resIdx], node.YNode())
-		}
+					resolvedPatchVal, patchUnresolved := SubstituteScope(patch.Value, params, pScope)
+					if len(patchUnresolved) > 0 {
+						for _, u := range patchUnresolved {
+							rl.Results = append(rl.Results, &framework.Result{
+								Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q patch", u, featureName),
+								Severity:    framework.Error,
+								ResourceRef: ref,
+								Field:       &framework.Field{Path: "spec.params." + u},
+								File:        file,
+							})
+						}
+						patchFailed = true
+						continue
+					}
 
-		rk := extractResourceKey(node)
-		synthesizedKeys[rk] = true
-		upsertResource(rl, rk, node)
+					resolvedPatchPath := patch.Path
+					if subP, pUnres := SubstituteScope(patch.Path, params, pScope); len(pUnres) == 0 {
+						if ps, okStr := subP.(string); okStr {
+							resolvedPatchPath = ps
+						}
+					}
+					if err := ApplyMutation(renderedMap, patch.Op, resolvedPatchPath, resolvedPatchVal); err != nil {
+						rl.Results = append(rl.Results, &framework.Result{
+							Message:     fmt.Sprintf("applying template patch %q: %v", resolvedPatchPath, err),
+							Severity:    framework.Error,
+							ResourceRef: ref,
+							Field:       &framework.Field{Path: resolvedPatchPath},
+							File:        file,
+						})
+						patchFailed = true
+					}
+				}
+			}
+			if patchFailed {
+				continue
+			}
+
+			ensureFeatureAnnotation(renderedMap, featureName)
+
+			node, err := pkgmodel.MapToNode(renderedMap)
+			if err != nil {
+				rl.Results = append(rl.Results, &framework.Result{
+					Message:     fmt.Sprintf("encoding synthesized resource for feature %q: %v", featureName, err),
+					Severity:    framework.Error,
+					ResourceRef: ref,
+					File:        file,
+				})
+				continue
+			}
+			if resIdx < len(templateNodes) && templateNodes[resIdx] != nil {
+				copyYAMLComments(templateNodes[resIdx], node.YNode())
+			}
+
+			rk := extractResourceKey(node)
+			synthesizedKeys[rk] = true
+			upsertResource(rl, rk, node)
+		}
 	}
 
 	// Prune any previously synthesized resources owned by this feature that are no longer active.
@@ -292,10 +342,10 @@ func (p *Processor) enableFeature(
 
 	// Apply field mutations onto baseline resources.
 	for _, mut := range def.Spec.Mutations {
-		ok, err := EvaluateWhen(mut.When, params)
+		scopes, err := ExpandForEach(mut.ForEach, params)
 		if err != nil {
 			rl.Results = append(rl.Results, &framework.Result{
-				Message:     fmt.Sprintf("evaluating mutation condition %q: %v", mut.When, err),
+				Message:     fmt.Sprintf("expanding mutation forEach %q: %v", mut.ForEach, err),
 				Severity:    framework.Error,
 				ResourceRef: ref,
 				Field:       &framework.Field{Path: mut.Path},
@@ -303,34 +353,11 @@ func (p *Processor) enableFeature(
 			})
 			continue
 		}
-		if !ok {
-			continue
-		}
-
-		resolvedVal, unresolved := SubstituteParams(mut.Value, params)
-		if len(unresolved) > 0 {
-			for _, u := range unresolved {
-				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q mutation", u, featureName),
-					Severity:    framework.Error,
-					ResourceRef: ref,
-					Field:       &framework.Field{Path: "spec.params." + u},
-					File:        file,
-				})
-			}
-			continue
-		}
-
-		for idx, item := range rl.Items {
-			if !matchesTarget(item, mut.Target) {
-				continue
-			}
-			updated, err := mutateNode(item, func(doc map[string]any) error {
-				return ApplyMutation(doc, mut.Op, mut.Path, resolvedVal)
-			})
+		for _, scope := range scopes {
+			ok, err := EvaluateWhenWithScope(mut.When, params, scope)
 			if err != nil {
 				rl.Results = append(rl.Results, &framework.Result{
-					Message:     fmt.Sprintf("applying mutation on %s/%s: %v", mut.Target.Kind, mut.Target.Name, err),
+					Message:     fmt.Sprintf("evaluating mutation condition %q: %v", mut.When, err),
 					Severity:    framework.Error,
 					ResourceRef: ref,
 					Field:       &framework.Field{Path: mut.Path},
@@ -338,7 +365,59 @@ func (p *Processor) enableFeature(
 				})
 				continue
 			}
-			rl.Items[idx] = updated
+			if !ok {
+				continue
+			}
+
+			resolvedPath := mut.Path
+			if subPath, pathUnresolved := SubstituteScope(mut.Path, params, scope); len(pathUnresolved) > 0 {
+				for _, u := range pathUnresolved {
+					rl.Results = append(rl.Results, &framework.Result{
+						Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q mutation path", u, featureName),
+						Severity:    framework.Error,
+						ResourceRef: ref,
+						Field:       &framework.Field{Path: mut.Path},
+						File:        file,
+					})
+				}
+				continue
+			} else if s, okStr := subPath.(string); okStr {
+				resolvedPath = s
+			}
+
+			resolvedVal, unresolved := SubstituteScope(mut.Value, params, scope)
+			if len(unresolved) > 0 {
+				for _, u := range unresolved {
+					rl.Results = append(rl.Results, &framework.Result{
+						Message:     fmt.Sprintf("unresolved parameter placeholder ${params.%s} in feature %q mutation", u, featureName),
+						Severity:    framework.Error,
+						ResourceRef: ref,
+						Field:       &framework.Field{Path: "spec.params." + u},
+						File:        file,
+					})
+				}
+				continue
+			}
+
+			for idx, item := range rl.Items {
+				if !matchesTarget(item, mut.Target) {
+					continue
+				}
+				updated, err := mutateNode(item, func(doc map[string]any) error {
+					return ApplyMutation(doc, mut.Op, resolvedPath, resolvedVal)
+				})
+				if err != nil {
+					rl.Results = append(rl.Results, &framework.Result{
+						Message:     fmt.Sprintf("applying mutation on %s/%s: %v", mut.Target.Kind, mut.Target.Name, err),
+						Severity:    framework.Error,
+						ResourceRef: ref,
+						Field:       &framework.Field{Path: resolvedPath},
+						File:        file,
+					})
+					continue
+				}
+				rl.Items[idx] = updated
+			}
 		}
 	}
 }

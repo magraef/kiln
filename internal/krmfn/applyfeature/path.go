@@ -163,7 +163,13 @@ func ApplyMutation(doc map[string]any, op, path string, value any) error {
 // RevertMutation undoes a FieldMutation when a feature is disabled.
 func RevertMutation(doc map[string]any, op, path string, value, defaultValue any, hasWhen bool) error {
 	if defaultValue != nil {
-		return ApplyMutation(doc, "set", path, defaultValue)
+		if err := ApplyMutation(doc, "set", path, defaultValue); err != nil {
+			if strings.Contains(err.Error(), "no list element matches") {
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 
 	segs, err := ParsePath(path)
@@ -185,6 +191,15 @@ func RevertMutation(doc map[string]any, op, path string, value, defaultValue any
 		if updatedMap, ok := updated.(map[string]any); ok {
 			for k, v := range updatedMap {
 				doc[k] = v
+			}
+		}
+		return nil
+	case "merge":
+		if valMap, ok := value.(map[string]any); ok {
+			if cur, found := lookupSegments(doc, segs); found {
+				if curMap, okCur := cur.(map[string]any); okCur {
+					subtractMergedMap(curMap, valMap)
+				}
 			}
 		}
 		return nil
@@ -222,6 +237,19 @@ func applySegments(curr any, segs []pathSegment, op string, val any) (any, error
 			switch op {
 			case "set":
 				m[head.key] = val
+				return m, nil
+			case "merge":
+				overlay, okOverlay := val.(map[string]any)
+				if !okOverlay {
+					m[head.key] = val
+					return m, nil
+				}
+				existing, okExisting := m[head.key].(map[string]any)
+				if !okExisting || existing == nil {
+					existing = map[string]any{}
+				}
+				deepMergeMap(existing, overlay)
+				m[head.key] = existing
 				return m, nil
 			case "remove":
 				delete(m, head.key)
@@ -468,5 +496,38 @@ func removeMatchingSliceValue(curr any, segs []pathSegment, target any) (any, er
 		return slice, nil
 	default:
 		return curr, nil
+	}
+}
+
+func deepMergeMap(dst, src map[string]any) {
+	for k, v := range src {
+		if srcSub, okSrc := v.(map[string]any); okSrc {
+			if dstSub, okDst := dst[k].(map[string]any); okDst && dstSub != nil {
+				deepMergeMap(dstSub, srcSub)
+				continue
+			}
+		}
+		dst[k] = pkgmodel.DeepCopyValue(v)
+	}
+}
+
+func subtractMergedMap(dst, overlay map[string]any) {
+	for k, ov := range overlay {
+		cur, exists := dst[k]
+		if !exists {
+			continue
+		}
+		if ovSub, okOv := ov.(map[string]any); okOv {
+			if curSub, okCur := cur.(map[string]any); okCur {
+				subtractMergedMap(curSub, ovSub)
+				if len(curSub) == 0 {
+					delete(dst, k)
+				}
+				continue
+			}
+		}
+		if reflect.DeepEqual(cur, ov) {
+			delete(dst, k)
+		}
 	}
 }

@@ -82,7 +82,7 @@ func BuildPackagePlan(in PlanInput) (*PackagePlan, error) {
 		managedPaths = append(managedPaths, defRelPath)
 
 		cfgRelPath := fmt.Sprintf("config/%s.yaml", feat.Name)
-		cfgBytes, err := sigsyaml.Marshal(feat.ApplyConfig)
+		cfgBytes, err := marshalApplyFeatureWithComments(feat.ApplyConfig, feat.Definition)
 		if err != nil {
 			return nil, fmt.Errorf("marshaling apply-feature config %q: %w", feat.Name, err)
 		}
@@ -405,4 +405,69 @@ func validateExistingFeatureConfig(
 		}
 	}
 	return diags
+}
+
+func marshalApplyFeatureWithComments(cfg fnv1alpha1.ApplyFeature, def fnv1alpha1.FeatureDefinition) ([]byte, error) {
+	raw, err := sigsyaml.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	node, err := yaml.Parse(string(raw))
+	if err != nil {
+		return raw, nil
+	}
+
+	if desc := strings.TrimSpace(def.Spec.Description); desc != "" && node.YNode() != nil {
+		root := node.YNode()
+		if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+			root = root.Content[0]
+		}
+		if root.Kind == yaml.MappingNode && len(root.Content) > 0 {
+			root.Content[0].HeadComment = formatYAMLHeadComment(desc)
+		}
+	}
+
+	if paramsNode, err := node.Pipe(yaml.Lookup("spec", "params")); err == nil && paramsNode != nil && paramsNode.YNode() != nil {
+		annotateParamComments(paramsNode.YNode(), def.Spec.Schema.OpenAPIV3Schema.Properties)
+	}
+
+	out, err := node.String()
+	if err != nil {
+		return raw, nil
+	}
+	return []byte(out), nil
+}
+
+func annotateParamComments(mapNode *yaml.Node, props map[string]fnv1alpha1.JSONSchemaProps) {
+	if mapNode == nil || mapNode.Kind != yaml.MappingNode || len(props) == 0 {
+		return
+	}
+	for i := 0; i+1 < len(mapNode.Content); i += 2 {
+		keyNode := mapNode.Content[i]
+		valNode := mapNode.Content[i+1]
+		prop, ok := props[keyNode.Value]
+		if !ok {
+			continue
+		}
+		if desc := strings.TrimSpace(prop.Description); desc != "" {
+			keyNode.HeadComment = formatYAMLHeadComment(desc)
+		}
+		if valNode != nil && valNode.Kind == yaml.MappingNode && len(prop.Properties) > 0 {
+			annotateParamComments(valNode, prop.Properties)
+		}
+	}
+}
+
+func formatYAMLHeadComment(desc string) string {
+	lines := strings.Split(strings.TrimSpace(desc), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			out = append(out, "#")
+		} else {
+			out = append(out, "# "+trimmed)
+		}
+	}
+	return strings.Join(out, "\n")
 }

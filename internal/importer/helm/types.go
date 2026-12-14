@@ -160,6 +160,8 @@ type FeatureInput struct {
 type ParamInput struct {
 	HelmPath    string
 	Type        string
+	ItemType    string
+	Nullable    bool
 	Format      string
 	Description string
 	Default     any
@@ -242,6 +244,9 @@ type CandidateFeature struct {
 	Name           string           `json:"name"`
 	ToggleHelmPath string           `json:"toggleHelmPath"`
 	DefaultEnabled bool             `json:"defaultEnabled"`
+	IsScalarToggle bool             `json:"isScalarToggle,omitempty"`
+	CollectionKind string           `json:"collectionKind,omitempty"` // "array" or "object" for collection hooks
+	ItemType       string           `json:"itemType,omitempty"`
 	Description    string           `json:"description,omitempty"`
 	Params         []CandidateParam `json:"params"`
 }

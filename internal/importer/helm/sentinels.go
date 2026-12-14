@@ -219,6 +219,18 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 		}
 
 	case p.Type == "array":
+		if p.ItemType == "object" {
+			tokA := fmt.Sprintf("kiln-a-%s", slug)
+			tokB := fmt.Sprintf("kiln-b-%s", slug)
+			return SentinelBinding{
+				ParamName: paramName,
+				Spec:      p,
+				ProbeA:    []any{map[string]any{"name": tokA}},
+				ProbeB:    []any{map[string]any{"name": tokB}},
+				TokenA:    tokA,
+				TokenB:    tokB,
+			}
+		}
 		tokA := fmt.Sprintf("__kiln_arr_a_%s__", slug)
 		tokB := fmt.Sprintf("__kiln_arr_b_%s__", slug)
 		return SentinelBinding{
@@ -226,6 +238,18 @@ func makeSentinelBinding(featureName, paramName string, idx int, p kilnv1alpha1.
 			Spec:      p,
 			ProbeA:    []any{tokA},
 			ProbeB:    []any{tokB},
+			TokenA:    tokA,
+			TokenB:    tokB,
+		}
+
+	case p.Type == "object":
+		tokA := fmt.Sprintf("kiln-a-%s", slug)
+		tokB := fmt.Sprintf("kiln-b-%s", slug)
+		return SentinelBinding{
+			ParamName: paramName,
+			Spec:      p,
+			ProbeA:    map[string]any{"kiln-probe-k": tokA},
+			ProbeB:    map[string]any{"kiln-probe-k": tokB},
 			TokenA:    tokA,
 			TokenB:    tokB,
 		}
@@ -299,6 +323,17 @@ func ParameterizeValue(valA, valB any, bindings []SentinelBinding) any {
 	switch a := valA.(type) {
 	case map[string]any:
 		bMap, _ := valB.(map[string]any)
+		if len(a) == 1 && len(bMap) == 1 {
+			if sa, ok1 := a["kiln-probe-k"].(string); ok1 {
+				if sb, ok2 := bMap["kiln-probe-k"].(string); ok2 {
+					for _, bind := range bindings {
+						if bind.Spec.Type == "object" && sa == bind.TokenA && sb == bind.TokenB {
+							return fmt.Sprintf("${params.%s}", bind.ParamName)
+						}
+					}
+				}
+			}
+		}
 		return ParameterizeMap(a, bMap, bindings)
 
 	case []any:
@@ -309,6 +344,19 @@ func ParameterizeValue(valA, valB any, bindings []SentinelBinding) any {
 					for _, bind := range bindings {
 						if bind.Spec.Type == "array" && sa == bind.TokenA && sb == bind.TokenB {
 							return fmt.Sprintf("${params.%s}", bind.ParamName)
+						}
+					}
+				}
+			}
+			if ma, ok1 := a[0].(map[string]any); ok1 && len(ma) == 1 {
+				if mb, ok2 := bSlice[0].(map[string]any); ok2 && len(mb) == 1 {
+					if sa, okS1 := ma["name"].(string); okS1 {
+						if sb, okS2 := mb["name"].(string); okS2 {
+							for _, bind := range bindings {
+								if bind.Spec.Type == "array" && bind.Spec.ItemType == "object" && sa == bind.TokenA && sb == bind.TokenB {
+									return fmt.Sprintf("${params.%s}", bind.ParamName)
+								}
+							}
 						}
 					}
 				}

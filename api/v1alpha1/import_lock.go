@@ -115,6 +115,8 @@ type FeatureSpec struct {
 type ParamSpec struct {
 	HelmPath    string   `json:"helmPath,omitempty"`
 	Type        string   `json:"type"`
+	ItemType    string   `json:"itemType,omitempty"`
+	Nullable    bool     `json:"nullable,omitempty"`
 	Format      string   `json:"format,omitempty"`
 	Pattern     string   `json:"pattern,omitempty"`
 	Description string   `json:"description,omitempty"`

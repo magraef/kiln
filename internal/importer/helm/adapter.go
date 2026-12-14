@@ -138,10 +138,55 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 				continue
 			}
 			defEnabled := cand.DefaultEnabled
-			enableVals := map[string]any{cand.ToggleHelmPath: true}
-			var disableVals map[string]any
-			if defEnabled {
-				disableVals = map[string]any{cand.ToggleHelmPath: false}
+			var enableVals, disableVals map[string]any
+			var featParams map[string]ParamInput
+			if cand.IsScalarToggle {
+				enableVals = map[string]any{cand.ToggleHelmPath: "kiln-enabled-sentinel"}
+				disableVals = map[string]any{cand.ToggleHelmPath: ""}
+				featParams = map[string]ParamInput{
+					"value": {
+						HelmPath:    cand.ToggleHelmPath,
+						Type:        "string",
+						Default:     "",
+						Description: cand.Description,
+					},
+				}
+			} else if cand.CollectionKind == "array" {
+				itemType := cand.ItemType
+				if itemType == "" {
+					itemType = "object"
+				}
+				var probeElem any = map[string]any{"name": "kiln-probe-item"}
+				if itemType == "string" {
+					probeElem = "kiln-probe-item"
+				}
+				enableVals = map[string]any{cand.ToggleHelmPath: []any{probeElem}}
+				disableVals = map[string]any{cand.ToggleHelmPath: []any{}}
+				featParams = map[string]ParamInput{
+					"items": {
+						HelmPath:    cand.ToggleHelmPath,
+						Type:        "array",
+						ItemType:    itemType,
+						Default:     []any{},
+						Description: cand.Description,
+					},
+				}
+			} else if cand.CollectionKind == "object" {
+				enableVals = map[string]any{cand.ToggleHelmPath: map[string]any{"kiln-probe-key": "kiln-probe-val"}}
+				disableVals = map[string]any{cand.ToggleHelmPath: map[string]any{}}
+				featParams = map[string]ParamInput{
+					"items": {
+						HelmPath:    cand.ToggleHelmPath,
+						Type:        "object",
+						Default:     map[string]any{},
+						Description: cand.Description,
+					},
+				}
+			} else {
+				enableVals = map[string]any{cand.ToggleHelmPath: true}
+				if defEnabled {
+					disableVals = map[string]any{cand.ToggleHelmPath: false}
+				}
 			}
 			featureInputs[cand.Name] = FeatureInput{
 				Name:             cand.Name,
@@ -149,6 +194,7 @@ func (a *Adapter) Import(ctx context.Context, spec Spec) (*importer.Result, erro
 				DefaultEnable:    &defEnabled,
 				EnableValues:     enableVals,
 				DisableValues:    disableVals,
+				Params:           featParams,
 				IsAutoDiscovered: true,
 			}
 			autoDiscovered[cand.Name] = true

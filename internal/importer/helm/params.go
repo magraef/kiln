@@ -28,7 +28,7 @@ const (
 	ParamsConfigMapName = "package-params"
 
 	releaseNameParamKey = "name"
-	maxAutoBaseParams   = 40
+	maxAutoBaseParams   = 120
 )
 
 type baseParamBinding struct {

@@ -61,6 +61,7 @@ type FeatureSchema struct {
 // JSONSchemaProps describes an OpenAPI v3 / Kubernetes structural schema node with CEL validations.
 type JSONSchemaProps struct {
 	Type                   string                     `json:"type"`
+	Nullable               bool                       `json:"nullable,omitempty"`
 	Format                 string                     `json:"format,omitempty"`
 	Pattern                string                     `json:"pattern,omitempty"`
 	Description            string                     `json:"description,omitempty"`
@@ -68,6 +69,7 @@ type JSONSchemaProps struct {
 	Enum                   []any                      `json:"enum,omitempty"`
 	Required               []string                   `json:"required,omitempty"`
 	Properties             map[string]JSONSchemaProps `json:"properties,omitempty"`
+	AdditionalProperties   *JSONSchemaProps           `json:"additionalProperties,omitempty"`
 	Items                  *JSONSchemaProps           `json:"items,omitempty"`
 	XKubernetesValidations []CELValidationRule        `json:"x-kubernetes-validations,omitempty"`
 }
@@ -81,22 +83,25 @@ type CELValidationRule struct {
 // ResourceTemplate defines a parameterized KRM resource synthesized when a feature is enabled.
 type ResourceTemplate struct {
 	When     string          `json:"when,omitempty"`
+	ForEach  string          `json:"forEach,omitempty"`
 	Template map[string]any  `json:"template"`
 	Patches  []TemplatePatch `json:"patches,omitempty"`
 }
 
 // TemplatePatch applies a conditional field mutation to a synthesized ResourceTemplate.
 type TemplatePatch struct {
-	When  string `json:"when"`
-	Op    string `json:"op"`
-	Path  string `json:"path"`
-	Value any    `json:"value,omitempty"`
+	When    string `json:"when,omitempty"`
+	ForEach string `json:"forEach,omitempty"`
+	Op      string `json:"op"`
+	Path    string `json:"path"`
+	Value   any    `json:"value,omitempty"`
 }
 
 // FieldMutation describes a reversible mutation applied to a baseline resource in resources/.
 type FieldMutation struct {
 	Target       TargetSelector `json:"target"`
 	When         string         `json:"when,omitempty"`
+	ForEach      string         `json:"forEach,omitempty"`
 	Op           string         `json:"op"`
 	Path         string         `json:"path"`
 	Value        any            `json:"value,omitempty"`
