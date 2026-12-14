@@ -7,7 +7,9 @@ import (
 	"syscall"
 	"testing"
 
+	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
 	"github.com/magraef/kiln/internal/ui"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // TestUI_DevPreview starts a standalone local preview server with sample data and live CSS
@@ -19,6 +21,35 @@ func TestUI_DevPreview(t *testing.T) {
 	}
 
 	deps := newTestUIDeps(t)
+
+	// Seed sample FunctionSources so /sources previews both PackageSource and FunctionSource cards.
+	reqDigest := true
+	allowTags := false
+	for _, fnSrc := range []*kilnv1alpha1.FunctionSource{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-wasm-fns", Namespace: "kiln-system"},
+			Spec: kilnv1alpha1.FunctionSourceSpec{
+				Registry:      "ghcr.io/acme/kiln-fn/*",
+				RequireDigest: &reqDigest,
+				SecretPolicy:  "redact",
+				SecretRef:     &kilnv1alpha1.LocalObjectReference{Name: "ghcr-creds"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "staging-experimental", Namespace: "prod"},
+			Spec: kilnv1alpha1.FunctionSourceSpec{
+				Registry:      "registry.internal:5000/fn/*",
+				RequireDigest: &allowTags,
+				Insecure:      true,
+				SecretPolicy:  "deny",
+				Suspend:       true,
+			},
+		},
+	} {
+		if err := deps.ctrlClient.Create(context.Background(), fnSrc); err != nil {
+			t.Fatalf("seed FunctionSource %s: %v", fnSrc.Name, err)
+		}
+	}
 
 	// Rebuild with the requested address and disk-backed static assets for instant CSS edits.
 	srv, err := ui.New(ui.Options{
