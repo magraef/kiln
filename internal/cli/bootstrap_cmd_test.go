@@ -90,6 +90,20 @@ func TestCLI_BootstrapDeploysKilndCRDsAndRootGitOpsResources(t *testing.T) {
 	if containers[0].(map[string]any)["image"] != "ghcr.io/magraef/kilnd:v0.2.0" {
 		t.Errorf("kilnd image = %v, want ghcr.io/magraef/kilnd:v0.2.0", containers[0].(map[string]any)["image"])
 	}
+
+	// Verify seeded root PackageDeployment enables force SSA ownership handover from kiln-bootstrap.
+	rootPD, err := fakeClient.Dynamic.Resource(schema.GroupVersionResource{
+		Group:    kilnv1alpha1.GroupVersion.Group,
+		Version:  kilnv1alpha1.GroupVersion.Version,
+		Resource: "packagedeployments",
+	}).Namespace("kiln-system").Get(context.Background(), "root", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting seeded root PackageDeployment: %v", err)
+	}
+	rootSpec, _ := rootPD.Object["spec"].(map[string]any)
+	if force, _ := rootSpec["force"].(bool); !force {
+		t.Errorf("seeded root PackageDeployment spec.force = %v, want true", rootSpec["force"])
+	}
 }
 
 func newBootstrapFakeClient(t *testing.T) (*apply.Client, *[]string) {

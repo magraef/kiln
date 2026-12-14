@@ -308,6 +308,7 @@ func buildBootstrapSeedNodes(opts bootstrapSeedOptions) ([]*yaml.RNode, error) {
 			},
 			"path":     opts.rootPath,
 			"interval": "10m",
+			"force":    true,
 			"prune":    true,
 			"wait":     true,
 		}
