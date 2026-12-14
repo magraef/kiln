@@ -45,10 +45,19 @@ builds:
       - arm64
 
 archives:
-  - id: default
+  - id: kiln
+    ids:
+      - kiln
     formats:
       - tar.gz
-    name_template: "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    name_template: "kiln_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+  - id: kilnd
+    ids:
+      - kilnd
+    formats:
+      - tar.gz
+    name_template: "kilnd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
   name_template: "checksums.txt"
