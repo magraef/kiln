@@ -139,3 +139,49 @@ func TestMergeManagedPipelineWithOptions_PreservesOrderAndUserFeatures(t *testin
 		}
 	}
 }
+
+func TestMergeManagedPipelineWithOptions_DeduplicatesApplyParamsWithoutPreviousLock(t *testing.T) {
+	t.Parallel()
+
+	managed := []pkgmodel.Function{
+		{
+			Name:       "feature-crds",
+			Image:      fnv1alpha1.ImageApplyFeature,
+			ConfigPath: "config/crds.yaml",
+		},
+		{
+			Name:       "apply-params",
+			Image:      "ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0",
+			ConfigPath: "config/params.yaml",
+		},
+	}
+
+	existing := pkgmodel.MergeManagedPipelineWithOptions(pkgmodel.MergePipelineInput{
+		PackageName:     "cert-manager",
+		Description:     "v1",
+		ManagedMutators: managed,
+	})
+	existing.Pipeline.Mutators = append(existing.Pipeline.Mutators, pkgmodel.Function{
+		Name:       "custom-params",
+		Image:      "ghcr.io/kptdev/krm-functions-catalog/apply-setters:v0.2.0",
+		ConfigPath: "config/custom-params.yaml",
+	})
+
+	// Simulate fresh re-import over an existing package directory (PreviousManagedMutators is empty).
+	updated := pkgmodel.MergeManagedPipelineWithOptions(pkgmodel.MergePipelineInput{
+		Existing:        existing,
+		PackageName:     "cert-manager",
+		Description:     "v1",
+		ManagedMutators: managed,
+	})
+
+	wantOrder := []string{"feature-crds", "apply-params", "custom-params"}
+	if len(updated.Pipeline.Mutators) != len(wantOrder) {
+		t.Fatalf("expected %d mutators, got %+v", len(wantOrder), updated.Pipeline.Mutators)
+	}
+	for i, want := range wantOrder {
+		if updated.Pipeline.Mutators[i].Name != want {
+			t.Errorf("mutator[%d]: want %q, got %q", i, want, updated.Pipeline.Mutators[i].Name)
+		}
+	}
+}

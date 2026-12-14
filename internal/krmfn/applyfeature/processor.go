@@ -74,7 +74,8 @@ func (p *Processor) Process(rl *framework.ResourceList) error {
 	}
 
 	if !cfg.Spec.Enabled {
-		p.disableFeature(rl, featureName, def, ref, file)
+		params := MergeDefaults(def.Spec.Schema.OpenAPIV3Schema, cfg.Spec.Params)
+		p.disableFeature(rl, featureName, def, params, ref, file)
 		return nil
 	}
 
@@ -92,6 +93,7 @@ func (p *Processor) disableFeature(
 	rl *framework.ResourceList,
 	featureName string,
 	def *fnv1alpha1.FeatureDefinition,
+	params map[string]any,
 	ref *yaml.ResourceIdentifier,
 	file *framework.File,
 ) {
@@ -108,14 +110,31 @@ func (p *Processor) disableFeature(
 	rl.Items = kept
 
 	// Revert field mutations in reverse order so dependent mutations unwind cleanly.
+	// Track paths already restored via DefaultValue so an earlier listAppend/set on the
+	// same keyed path (e.g., replacing an emptyDir volume with a PVC volume) does not
+	// delete the baseline value that was just restored.
+	restoredPaths := map[string]bool{}
 	for i := len(def.Spec.Mutations) - 1; i >= 0; i-- {
 		mut := def.Spec.Mutations[i]
+		resolvedPath := mut.Path
+		if subPath, unresolved := SubstituteParams(mut.Path, params); len(unresolved) == 0 {
+			if s, ok := subPath.(string); ok {
+				resolvedPath = s
+			}
+		}
+		if mut.DefaultValue == nil && restoredPaths[resolvedPath] {
+			continue
+		}
+		resolvedValue := mut.Value
+		if subVal, unresolved := SubstituteParams(mut.Value, params); len(unresolved) == 0 {
+			resolvedValue = subVal
+		}
 		for idx, item := range rl.Items {
 			if !matchesTarget(item, mut.Target) {
 				continue
 			}
 			updated, err := mutateNode(item, func(doc map[string]any) error {
-				return RevertMutation(doc, mut.Op, mut.Path, mut.Value, mut.DefaultValue, strings.TrimSpace(mut.When) != "")
+				return RevertMutation(doc, mut.Op, resolvedPath, resolvedValue, mut.DefaultValue, strings.TrimSpace(mut.When) != "")
 			})
 			if err != nil {
 				rl.Results = append(rl.Results, &framework.Result{
@@ -128,6 +147,9 @@ func (p *Processor) disableFeature(
 				continue
 			}
 			rl.Items[idx] = updated
+		}
+		if mut.DefaultValue != nil {
+			restoredPaths[resolvedPath] = true
 		}
 	}
 }

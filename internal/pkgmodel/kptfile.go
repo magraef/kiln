@@ -21,6 +21,8 @@ const (
 	KptfileName = "Kptfile"
 
 	managedStepPrefix = "feature-"
+	paramsStepName    = "apply-params"
+	paramsConfigPath  = "config/params.yaml"
 	checksumStepName  = "recompute-pod-checksums"
 	validateStepName  = "validate-features"
 )
@@ -167,6 +169,12 @@ func MergeManagedPipelineWithOptions(in MergePipelineInput) *Kptfile {
 			prevManagedSet[trimmed] = true
 		}
 	}
+	currentManagedSet := make(map[string]bool, len(in.ManagedMutators))
+	for _, fn := range in.ManagedMutators {
+		if trimmed := strings.TrimSpace(fn.Name); trimmed != "" {
+			currentManagedSet[trimmed] = true
+		}
+	}
 
 	var beforeManaged []Function
 	var afterManaged []Function
@@ -175,7 +183,7 @@ func MergeManagedPipelineWithOptions(in MergePipelineInput) *Kptfile {
 
 	if kf.Pipeline != nil {
 		for _, fn := range kf.Pipeline.Mutators {
-			if isManagedMutator(fn, prevManagedSet) {
+			if isManagedMutator(fn, prevManagedSet, currentManagedSet) {
 				if fn.Name != checksumStepName {
 					seenManaged = true
 				}
@@ -234,12 +242,18 @@ func MergeManagedPipelineWithOptions(in MergePipelineInput) *Kptfile {
 	return kf
 }
 
-func isManagedMutator(fn Function, prevManagedSet map[string]bool) bool {
+func isManagedMutator(fn Function, prevManagedSet, currentManagedSet map[string]bool) bool {
 	if fn.Name == checksumStepName {
+		return true
+	}
+	if currentManagedSet[fn.Name] {
 		return true
 	}
 	if len(prevManagedSet) > 0 {
 		return prevManagedSet[fn.Name]
+	}
+	if fn.Name == paramsStepName && fn.ConfigPath == paramsConfigPath {
+		return true
 	}
 	return strings.HasPrefix(fn.Name, managedStepPrefix) && strings.HasPrefix(fn.ConfigPath, "config/")
 }

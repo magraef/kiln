@@ -407,6 +407,114 @@ spec:
 	}
 }
 
+func TestApplyFeature_DisableSubstitutesParamPathAndPreservesRestoredDefault(t *testing.T) {
+	t.Parallel()
+
+	dep := mustParseNode(t, `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: main
+          image: app:v1
+        - name: snapshot-controller
+          image: snapshot:v1
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+`, "resources/deployment.yaml")
+
+	def := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: FeatureDefinition
+metadata:
+  name: combined
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  schema:
+    openAPIV3Schema:
+      type: object
+      properties:
+        sidecarName:
+          type: string
+          default: snapshot-controller
+        volumeName:
+          type: string
+          default: data
+  mutations:
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: app
+        namespace: default
+      op: listAppend
+      path: spec.template.spec.containers[name=${params.sidecarName}]
+      value:
+        name: ${params.sidecarName}
+        image: snapshot:v1
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: app
+        namespace: default
+      op: listAppend
+      path: spec.template.spec.volumes[name=${params.volumeName}]
+      value:
+        name: ${params.volumeName}
+        persistentVolumeClaim:
+          claimName: app
+    - target:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: app
+        namespace: default
+      op: remove
+      path: spec.template.spec.volumes[name=data]
+      defaultValue:
+        name: data
+        emptyDir: {}
+`, "functions/feature-combined.yaml")
+
+	cfg := mustParseNode(t, `apiVersion: fn.kiln.dev/v1alpha1
+kind: ApplyFeature
+metadata:
+  name: combined
+  annotations:
+    config.kubernetes.io/local-config: "true"
+spec:
+  definitionRef: functions/feature-combined.yaml
+  enabled: false
+`, "config/combined.yaml")
+
+	rl := &framework.ResourceList{
+		Items:          []*yaml.RNode{dep, def, cfg},
+		FunctionConfig: cfg,
+	}
+	if err := applyfeature.New().Process(rl); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(rl.Results) != 0 {
+		t.Fatalf("unexpected results: %+v", rl.Results)
+	}
+
+	rendered, err := rl.Items[0].String()
+	if err != nil {
+		t.Fatalf("String: %v", err)
+	}
+	if strings.Contains(rendered, "snapshot-controller") {
+		t.Errorf("expected parameterized sidecar container to be removed on disable, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "name: data") || !strings.Contains(rendered, "emptyDir: {}") {
+		t.Errorf("expected baseline emptyDir data volume to be preserved on disable, got:\n%s", rendered)
+	}
+}
+
 func mustParseNode(t *testing.T, raw, relPath string) *yaml.RNode {
 	t.Helper()
 	n, err := yaml.Parse(raw)
