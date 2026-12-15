@@ -40,9 +40,13 @@ rules:
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # Target workload reconciliation (restrict further in single-namespace Role mode when desired).
+  # Wildcard verbs and nonResourceURLs are required so Kubernetes RBAC privilege-escalation
+  # prevention permits kilnd to reconcile operator Roles, ClusterRoles, and bindings.
   - apiGroups: ["*"]
     resources: ["*"]
-    verbs: ["get", "create", "update", "patch", "delete"]
+    verbs: ["*"]
+  - nonResourceURLs: ["*"]
+    verbs: ["*"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
