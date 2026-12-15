@@ -102,3 +102,90 @@ func TestArtifactStore_OpenSubFS(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArchivePath for traversal subpath, got %v", err)
 	}
 }
+
+func TestArtifactStore_SubpathDigest(t *testing.T) {
+	t.Parallel()
+
+	pack := func(files map[string]string) []byte {
+		t.Helper()
+		dir := t.TempDir()
+		for rel, content := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+		}
+		archive, _, err := oci.PackDir(dir)
+		if err != nil {
+			t.Fatalf("PackDir: %v", err)
+		}
+		return archive
+	}
+
+	rev1 := pack(map[string]string{
+		"packages/pkg-a/Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg-a\n",
+		"packages/pkg-a/cm.yaml": "data:\n  v: v1\n",
+		"packages/pkg-b/Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg-b\n",
+		"packages/pkg-b/cm.yaml": "data:\n  v: stable\n",
+	})
+	rev2 := pack(map[string]string{
+		"packages/pkg-a/Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg-a\n",
+		"packages/pkg-a/cm.yaml": "data:\n  v: v2\n",
+		"packages/pkg-b/Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg-b\n",
+		"packages/pkg-b/cm.yaml": "data:\n  v: stable\n",
+	})
+
+	store, err := source.NewArtifactStore(t.TempDir(), 4*1024*1024)
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	if err := store.Put("sha256:rev1", rev1); err != nil {
+		t.Fatalf("Put rev1: %v", err)
+	}
+	if err := store.Put("sha256:rev2", rev2); err != nil {
+		t.Fatalf("Put rev2: %v", err)
+	}
+
+	bRev1, err := store.SubpathDigest("sha256:rev1", "./packages/pkg-b")
+	if err != nil {
+		t.Fatalf("SubpathDigest rev1 pkg-b: %v", err)
+	}
+	bRev2, err := store.SubpathDigest("sha256:rev2", "packages/pkg-b")
+	if err != nil {
+		t.Fatalf("SubpathDigest rev2 pkg-b: %v", err)
+	}
+	if bRev1 != bRev2 {
+		t.Fatalf("expected identical subpath digest for unchanged pkg-b across revisions: rev1=%s rev2=%s", bRev1, bRev2)
+	}
+
+	// Memoized lookup with alternate normalized path spelling returns identical digest.
+	bRev1Again, err := store.SubpathDigest("sha256:rev1", "packages/pkg-b/")
+	if err != nil {
+		t.Fatalf("SubpathDigest cached pkg-b: %v", err)
+	}
+	if bRev1Again != bRev1 {
+		t.Fatalf("memoized digest mismatch: got %s want %s", bRev1Again, bRev1)
+	}
+
+	aRev1, err := store.SubpathDigest("sha256:rev1", "packages/pkg-a")
+	if err != nil {
+		t.Fatalf("SubpathDigest rev1 pkg-a: %v", err)
+	}
+	aRev2, err := store.SubpathDigest("sha256:rev2", "packages/pkg-a")
+	if err != nil {
+		t.Fatalf("SubpathDigest rev2 pkg-a: %v", err)
+	}
+	if aRev1 == aRev2 {
+		t.Fatalf("expected different subpath digest for modified pkg-a, both were %s", aRev1)
+	}
+
+	if _, err := store.SubpathDigest("sha256:rev1", "../escape"); !errors.Is(err, oci.ErrInvalidArchivePath) {
+		t.Fatalf("expected ErrInvalidArchivePath for traversal subpath, got %v", err)
+	}
+	if _, err := store.SubpathDigest("sha256:missing", "packages/pkg-a"); !errors.Is(err, source.ErrArtifactNotFound) {
+		t.Fatalf("expected ErrArtifactNotFound for missing artifact, got %v", err)
+	}
+}

@@ -380,13 +380,23 @@ func printRolloutHistory(w io.Writer, pd *kilnv1alpha1.PackageDeployment) error 
 	}
 
 	isPinned := pd.Spec.PinnedRevision != nil && strings.TrimSpace(pd.Spec.PinnedRevision.Revision) != ""
+	hasExactActive := false
+	if !isPinned && pd.Status.LastAppliedRevision != "" {
+		for _, entry := range pd.Status.History {
+			if entry.Revision == pd.Status.LastAppliedRevision {
+				hasExactActive = true
+				break
+			}
+		}
+	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "#\tREVISION\tSTATUS\tDEPLOYED\tAUTHOR\tMESSAGE")
 	for i, entry := range pd.Status.History {
 		status := ""
 		if isPinned && entry.Revision == strings.TrimSpace(pd.Spec.PinnedRevision.Revision) {
 			status = "pinned"
-		} else if !isPinned && entry.Revision == pd.Status.LastAppliedRevision {
+		} else if !isPinned && pd.Status.LastAppliedRevision != "" &&
+			(entry.Revision == pd.Status.LastAppliedRevision || (!hasExactActive && i == 0)) {
 			status = "active"
 		}
 		deployed := "-"

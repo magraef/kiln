@@ -26,10 +26,11 @@ const (
 var ErrArtifactNotFound = errors.New("source: artifact not found in cache")
 
 type cacheEntry struct {
-	digest     string
-	path       string
-	size       int64
-	lastAccess time.Time
+	digest         string
+	path           string
+	size           int64
+	lastAccess     time.Time
+	subpathDigests map[string]string
 }
 
 // ArtifactStore caches verified package tar.gz artifacts on disk/tmpfs keyed by sha256 digest
@@ -184,6 +185,55 @@ func (s *ArtifactStore) OpenSubFS(digest, subpath string) (resFS fs.FS, retErr e
 	}()
 
 	return oci.UnpackSubpathToFS(f, subpath, 0)
+}
+
+// SubpathDigest returns a deterministic sha256 content digest for files under subpath within the
+// cached tar.gz artifact, memoized per (digest, subpath) for the lifetime of the cache entry.
+func (s *ArtifactStore) SubpathDigest(digest, subpath string) (subDigest string, retErr error) {
+	cacheKey := strings.TrimSpace(subpath)
+
+	s.mu.Lock()
+	entry, ok := s.entries[digest]
+	if !ok {
+		s.mu.Unlock()
+		return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, digest)
+	}
+	entry.lastAccess = time.Now()
+	if cached, hit := entry.subpathDigests[cacheKey]; hit {
+		s.mu.Unlock()
+		return cached, nil
+	}
+	p := entry.path
+	s.mu.Unlock()
+
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: %s", ErrArtifactNotFound, digest)
+		}
+		return "", fmt.Errorf("source: opening cached artifact %s: %w", digest, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("source: closing cached artifact %s: %w", digest, closeErr))
+		}
+	}()
+
+	h, err := oci.HashSubpath(f, subpath, 0)
+	if err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	if current, exists := s.entries[digest]; exists {
+		if current.subpathDigests == nil {
+			current.subpathDigests = make(map[string]string)
+		}
+		current.subpathDigests[cacheKey] = h
+	}
+	s.mu.Unlock()
+
+	return h, nil
 }
 
 func (s *ArtifactStore) evictLocked(keepDigest string) {

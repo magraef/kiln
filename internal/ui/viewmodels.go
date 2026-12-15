@@ -402,6 +402,7 @@ func buildDeploymentDetailBase(
 	}
 
 	historyRows := make([]components.RolloutHistoryRow, 0, len(pd.Status.History))
+	matchedCurrent := false
 	for i, h := range pd.Status.History {
 		q := url.Values{}
 		q.Set("revision", h.Revision)
@@ -411,6 +412,9 @@ func buildDeploymentDetailBase(
 		isCurrent := pd.Status.LastAppliedRevision != "" && h.Revision == pd.Status.LastAppliedRevision
 		if isPinned {
 			isCurrent = h.Revision == strings.TrimSpace(pd.Spec.PinnedRevision.Revision)
+		}
+		if isCurrent {
+			matchedCurrent = true
 		}
 		historyRows = append(historyRows, components.RolloutHistoryRow{
 			Index:         i + 1,
@@ -424,6 +428,9 @@ func buildDeploymentDetailBase(
 			IsCurrent:     isCurrent,
 			RollbackURL:   fmt.Sprintf("/actions/deployments/%s/%s/rollback?%s", escNS, escName, q.Encode()),
 		})
+	}
+	if !isPinned && !matchedCurrent && len(historyRows) > 0 && pd.Status.LastAppliedRevision != "" {
+		historyRows[0].IsCurrent = true
 	}
 
 	return components.DeploymentDetail{

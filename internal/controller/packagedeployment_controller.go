@@ -156,10 +156,32 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.failReconcile(ctx, &pd, attemptedRev, "PinnedArtifactFetchFailed", err)
 	}
 
-	// 6. Revision & Config Short-Circuit (zero YAML parsing / zero API calls when nothing changed inside interval).
+	// 6. Subpath & Config Short-Circuit: hash only files under spec.path so commits touching
+	//    unrelated packages in a shared monorepo skip YAML parsing, KRM rendering, and SSA apply.
+	if r.Artifacts == nil {
+		return ctrl.Result{}, fmt.Errorf("controller: nil ArtifactStore on PackageDeploymentReconciler")
+	}
+	subpathDigest, err := r.Artifacts.SubpathDigest(targetArtifact.Digest, pd.Spec.Path)
+	if err != nil {
+		if errors.Is(err, source.ErrArtifactNotFound) {
+			resultLabel = "requeue"
+			msg := fmt.Sprintf("waiting for PackageSource %s/%s artifact cache repopulation", srcNS, src.Name)
+			r.setCondition(&pd, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "ArtifactNotCached", msg)
+			r.updateStatusBestEffort(ctx, &pd, "ArtifactNotCached")
+			packageReadyGauge.WithLabelValues(pd.Namespace, pd.Name).Set(0)
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
+		if errors.Is(err, oci.ErrInvalidArchivePath) {
+			resultLabel = "error"
+			return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PathInvalid", err)
+		}
+		resultLabel = "error"
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "ArtifactLoadFailed", err)
+	}
+
 	now := r.now()
 	configHash := computeConfigHash(&pd.Spec)
-	effectiveKey := targetArtifact.Digest + ":" + targetArtifact.Revision + ":" + configHash
+	effectiveKey := subpathDigest + ":" + configHash
 	interval := pd.Spec.EffectiveInterval()
 	requestedAt := ""
 	if pd.Annotations != nil {
@@ -174,6 +196,23 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if !isForcedReconcile && isUnchanged {
 		elapsed := now.Sub(pd.Status.LastReconcileTime.Time)
 		if elapsed >= 0 && elapsed < interval {
+			// If the shared source moved to a new revision whose changes were outside spec.path,
+			// advance LastAppliedRevision without re-rendering, re-applying, or adding history.
+			if pd.Status.LastAppliedRevision != targetArtifact.Revision ||
+				pd.Status.LastAttemptedRevision != targetArtifact.Revision {
+				pd.Status.LastAttemptedRevision = targetArtifact.Revision
+				pd.Status.LastAppliedRevision = targetArtifact.Revision
+				if err := r.Client.Status().Update(ctx, &pd); err != nil {
+					return ctrl.Result{}, fmt.Errorf("advancing unchanged revision status on %s: %w", req.NamespacedName, err)
+				}
+				if r.Logger != nil {
+					r.Logger.InfoContext(ctx, "skipped unchanged package deployment subpath",
+						"deployment", req.NamespacedName.String(),
+						"path", pd.Spec.Path,
+						"revision", targetArtifact.Revision,
+					)
+				}
+			}
 			resultLabel = "noop"
 			return ctrl.Result{RequeueAfter: interval - elapsed}, nil
 		}
@@ -185,9 +224,6 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	// 7. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
 	//    pipeline inputs and rendered live Secrets can be decrypted ephemerally in memory.
-	if r.Artifacts == nil {
-		return ctrl.Result{}, fmt.Errorf("controller: nil ArtifactStore on PackageDeploymentReconciler")
-	}
 	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
 	if err != nil {
 		resultLabel = "error"

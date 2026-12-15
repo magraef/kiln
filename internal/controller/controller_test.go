@@ -756,6 +756,237 @@ func TestController_RolloutHistoryAndPinnedRollback(t *testing.T) {
 	}
 }
 
+func TestPackageDeployment_MonorepoSubpathChangeDetection(t *testing.T) {
+	t.Parallel()
+
+	repoDir := t.TempDir()
+	repo, err := gogit.PlainInitWithOptions(repoDir, &gogit.PlainInitOptions{
+		InitOptions: gogit.InitOptions{
+			DefaultBranch: plumbing.NewBranchReferenceName("main"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+
+	writeFile(t, filepath.Join(repoDir, "packages", "pkg-a", "Kptfile"), `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: pkg-a
+`)
+	writeFile(t, filepath.Join(repoDir, "packages", "pkg-a", "cm.yaml"), `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pkg-a-cm
+  namespace: demo
+data:
+  version: v1
+`)
+	writeFile(t, filepath.Join(repoDir, "packages", "pkg-b", "Kptfile"), `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: pkg-b
+`)
+	writeFile(t, filepath.Join(repoDir, "packages", "pkg-b", "cm.yaml"), `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pkg-b-cm
+  namespace: demo
+data:
+  version: v1
+`)
+
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if _, err := wt.Add("."); err != nil {
+		t.Fatalf("wt.Add: %v", err)
+	}
+	sig1 := &object.Signature{Name: "Kiln Test", Email: "test@kiln.dev", When: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)}
+	rev1Hash, err := wt.Commit("initial monorepo", &gogit.CommitOptions{Author: sig1, Committer: sig1})
+	if err != nil {
+		t.Fatalf("commit rev1: %v", err)
+	}
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("corev1.AddToScheme: %v", err)
+	}
+	if err := kilnv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("kilnv1alpha1.AddToScheme: %v", err)
+	}
+
+	waitFalse := false
+	pkgSrc := &kilnv1alpha1.PackageSource{
+		ObjectMeta: metav1.ObjectMeta{Name: "monorepo", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageSourceSpec{
+			Interval: metav1.Duration{Duration: 5 * time.Minute},
+			Git: &kilnv1alpha1.GitSource{
+				URL: repoDir,
+				Ref: kilnv1alpha1.GitRef{Branch: "main"},
+			},
+		},
+	}
+	depA := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pkg-a", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "monorepo"},
+			Path:            "./packages/pkg-a",
+			TargetNamespace: "demo",
+			Interval:        metav1.Duration{Duration: 10 * time.Minute},
+			Wait:            &waitFalse,
+		},
+	}
+	depB := &kilnv1alpha1.PackageDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pkg-b", Namespace: "kiln-system", Generation: 1},
+		Spec: kilnv1alpha1.PackageDeploymentSpec{
+			SourceRef:       kilnv1alpha1.SourceReference{Name: "monorepo"},
+			Path:            "./packages/pkg-b",
+			TargetNamespace: "demo",
+			Interval:        metav1.Duration{Duration: 10 * time.Minute},
+			Wait:            &waitFalse,
+		},
+	}
+
+	ctrlClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&kilnv1alpha1.PackageSource{}, &kilnv1alpha1.PackageDeployment{}).
+		WithObjects(pkgSrc, depA, depB).
+		Build()
+
+	artifacts, err := source.NewArtifactStore(t.TempDir(), 0)
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	applyClient, patchCount := newFakeApplyClient(t)
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+
+	srcRec := &controller.PackageSourceReconciler{
+		Client:     ctrlClient,
+		APIReader:  ctrlClient,
+		Artifacts:  artifacts,
+		GitWorkDir: t.TempDir(),
+		Recorder:   record.NewFakeRecorder(32),
+	}
+	depRec := &controller.PackageDeploymentReconciler{
+		Client:      ctrlClient,
+		APIReader:   ctrlClient,
+		ApplyClient: applyClient,
+		Artifacts:   artifacts,
+		Recorder:    record.NewFakeRecorder(32),
+		Now:         func() time.Time { return now },
+	}
+
+	ctx := context.Background()
+	srcReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "monorepo"}}
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "pkg-a"}}
+	reqB := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kiln-system", Name: "pkg-b"}}
+
+	// Initial reconcile applies both pkg-a and pkg-b at rev1.
+	if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+		t.Fatalf("src reconcile rev1: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("depA reconcile rev1: %v", err)
+	}
+	if _, err := depRec.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("depB reconcile rev1: %v", err)
+	}
+	if *patchCount == 0 {
+		t.Fatalf("expected SSA patches on initial apply")
+	}
+
+	// Commit a change ONLY to packages/pkg-a.
+	writeFile(t, filepath.Join(repoDir, "packages", "pkg-a", "cm.yaml"), `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pkg-a-cm
+  namespace: demo
+data:
+  version: v2
+`)
+	if _, err := wt.Add("."); err != nil {
+		t.Fatalf("wt.Add rev2: %v", err)
+	}
+	sig2 := &object.Signature{Name: "Kiln Test", Email: "test@kiln.dev", When: time.Date(2026, 12, 15, 8, 1, 0, 0, time.UTC)}
+	rev2Hash, err := wt.Commit("update pkg-a only", &gogit.CommitOptions{Author: sig2, Committer: sig2})
+	if err != nil {
+		t.Fatalf("commit rev2: %v", err)
+	}
+	if rev1Hash == rev2Hash {
+		t.Fatalf("expected distinct commit hashes")
+	}
+
+	now = now.Add(1 * time.Minute)
+	if _, err := srcRec.Reconcile(ctx, srcReq); err != nil {
+		t.Fatalf("src reconcile rev2: %v", err)
+	}
+
+	// Reconcile unchanged pkg-b: must skip render/apply (0 new SSA patches),
+	// fast-forward LastAppliedRevision to rev2, and keep History at 1 entry.
+	patchesBeforeB := *patchCount
+	if _, err := depRec.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("depB reconcile rev2: %v", err)
+	}
+	if *patchCount != patchesBeforeB {
+		t.Fatalf("expected 0 SSA patches for unchanged pkg-b, got %d new patches", *patchCount-patchesBeforeB)
+	}
+	var gotB kilnv1alpha1.PackageDeployment
+	if err := ctrlClient.Get(ctx, reqB.NamespacedName, &gotB); err != nil {
+		t.Fatalf("Get pkg-b: %v", err)
+	}
+	if gotB.Status.LastAppliedRevision != rev2Hash.String() {
+		t.Errorf("pkg-b LastAppliedRevision = %q, want %q", gotB.Status.LastAppliedRevision, rev2Hash.String())
+	}
+	if gotB.Status.LastAttemptedRevision != rev2Hash.String() {
+		t.Errorf("pkg-b LastAttemptedRevision = %q, want %q", gotB.Status.LastAttemptedRevision, rev2Hash.String())
+	}
+	if len(gotB.Status.History) != 1 {
+		t.Errorf("pkg-b History len = %d, want 1 (no history spam for skipped subpath)", len(gotB.Status.History))
+	}
+	if !apimeta.IsStatusConditionTrue(gotB.Status.Conditions, kilnv1alpha1.ConditionReady) {
+		t.Errorf("expected pkg-b Ready=True after subpath skip")
+	}
+
+	// Reconcile changed pkg-a: must re-apply and append to History.
+	patchesBeforeA := *patchCount
+	if _, err := depRec.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("depA reconcile rev2: %v", err)
+	}
+	if *patchCount <= patchesBeforeA {
+		t.Fatalf("expected SSA patch for modified pkg-a, patchCount stayed %d", *patchCount)
+	}
+	cmGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	cmA, err := applyClient.Dynamic.Resource(cmGVR).Namespace("demo").Get(ctx, "pkg-a-cm", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pkg-a-cm: %v", err)
+	}
+	if cmA.Object["data"].(map[string]any)["version"] != "v2" {
+		t.Fatalf("pkg-a-cm data = %v, want version=v2", cmA.Object["data"])
+	}
+	var gotA kilnv1alpha1.PackageDeployment
+	if err := ctrlClient.Get(ctx, reqA.NamespacedName, &gotA); err != nil {
+		t.Fatalf("Get pkg-a: %v", err)
+	}
+	if gotA.Status.LastAppliedRevision != rev2Hash.String() {
+		t.Errorf("pkg-a LastAppliedRevision = %q, want %q", gotA.Status.LastAppliedRevision, rev2Hash.String())
+	}
+	if len(gotA.Status.History) != 2 {
+		t.Errorf("pkg-a History len = %d, want 2", len(gotA.Status.History))
+	}
+
+	// Once the reconcile interval elapses, pkg-b still performs periodic drift sync.
+	now = now.Add(11 * time.Minute)
+	patchesBeforeDrift := *patchCount
+	if _, err := depRec.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("depB periodic drift reconcile: %v", err)
+	}
+	if *patchCount <= patchesBeforeDrift {
+		t.Fatalf("expected periodic drift SSA apply for pkg-b after interval elapsed")
+	}
+}
+
 func newTestOCIRegistry(t *testing.T) *httptest.Server {
 	t.Helper()
 

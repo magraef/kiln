@@ -265,6 +265,111 @@ func UnpackSubpathToFS(r io.Reader, subpath string, maxBytes int64) (resFS fs.FS
 	return memFS, nil
 }
 
+// HashSubpath streams a tar.gz archive from r and computes a deterministic sha256 digest over
+// the relative paths and file contents under subpath (or all files when subpath is empty/".")
+// without holding unpacked file contents in memory.
+func HashSubpath(r io.Reader, subpath string, maxBytes int64) (digest string, retErr error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxArchiveBytes
+	}
+
+	prefix, err := normalizeSubpath(subpath)
+	if err != nil {
+		return "", err
+	}
+
+	gr, err := gzip.NewReader(r)
+	if err != nil {
+		return "", fmt.Errorf("oci: opening gzip archive: %w", err)
+	}
+	defer func() {
+		if closeErr := gr.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("oci: closing gzip archive: %w", closeErr))
+		}
+	}()
+
+	limited := &io.LimitedReader{R: gr, N: maxBytes*2 + 64*1024}
+	tr := tar.NewReader(limited)
+
+	type entryDigest struct {
+		path   string
+		shaHex string
+	}
+	var hashed []entryDigest
+	var totalBytes int64
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if limited.N <= 0 {
+				return "", fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
+			}
+			return "", fmt.Errorf("oci: reading tar archive: %w", err)
+		}
+
+		cleanPath, err := cleanArchivePath(hdr.Name)
+		if err != nil {
+			return "", err
+		}
+		if cleanPath == "" {
+			continue
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			continue
+		case tar.TypeReg, tar.TypeRegA:
+			relPath := cleanPath
+			if prefix != "" {
+				if !strings.HasPrefix(cleanPath, prefix+"/") {
+					continue
+				}
+				relPath = strings.TrimPrefix(cleanPath, prefix+"/")
+				if relPath == "" {
+					continue
+				}
+			}
+			if hdr.Size < 0 || totalBytes+hdr.Size > maxBytes {
+				return "", fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
+			}
+			fh := sha256.New()
+			n, err := io.Copy(fh, io.LimitReader(tr, maxBytes-totalBytes+1))
+			if err != nil {
+				if limited.N <= 0 {
+					return "", fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
+				}
+				return "", fmt.Errorf("oci: hashing archive entry %q: %w", cleanPath, err)
+			}
+			totalBytes += n
+			if totalBytes > maxBytes {
+				return "", fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
+			}
+			hashed = append(hashed, entryDigest{
+				path:   relPath,
+				shaHex: hex.EncodeToString(fh.Sum(nil)),
+			})
+		default:
+			return "", fmt.Errorf("%w: unsupported tar entry type %q for %q", ErrInvalidArchivePath, hdr.Typeflag, hdr.Name)
+		}
+	}
+
+	sort.Slice(hashed, func(i, j int) bool {
+		return hashed[i].path < hashed[j].path
+	})
+
+	tree := sha256.New()
+	for _, e := range hashed {
+		_, _ = tree.Write([]byte(e.path))
+		_, _ = tree.Write([]byte{0})
+		_, _ = tree.Write([]byte(e.shaHex))
+		_, _ = tree.Write([]byte{'\n'})
+	}
+	return "sha256:" + hex.EncodeToString(tree.Sum(nil)), nil
+}
+
 func normalizeSubpath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "." || trimmed == "./" || trimmed == "/" {
