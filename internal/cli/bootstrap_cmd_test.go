@@ -104,6 +104,9 @@ func TestCLI_BootstrapDeploysKilndCRDsAndRootGitOpsResources(t *testing.T) {
 	if force, _ := rootSpec["force"].(bool); !force {
 		t.Errorf("seeded root PackageDeployment spec.force = %v, want true", rootSpec["force"])
 	}
+	if wait, ok := rootSpec["wait"].(bool); !ok || wait {
+		t.Errorf("seeded root PackageDeployment spec.wait = %v, want false", rootSpec["wait"])
+	}
 }
 
 func newBootstrapFakeClient(t *testing.T) (*apply.Client, *[]string) {

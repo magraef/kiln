@@ -310,7 +310,9 @@ func buildBootstrapSeedNodes(opts bootstrapSeedOptions) ([]*yaml.RNode, error) {
 			"interval": "10m",
 			"force":    true,
 			"prune":    true,
-			"wait":     true,
+			// App-of-Apps root deploys child PackageDeployments which manage their own
+			// readiness and dependsOn ordering; waiting here would deadlock at --concurrency=1.
+			"wait": false,
 		}
 		if sec := strings.TrimSpace(opts.sopsSecret); sec != "" {
 			depSpec["decryption"] = map[string]any{

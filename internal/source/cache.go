@@ -154,11 +154,36 @@ func (s *ArtifactStore) Get(digest string) ([]byte, error) {
 
 // OpenFS unpacks a cached tar.gz artifact into an in-memory fs.FS ready for pkgmodel.LoadPackageFromFS.
 func (s *ArtifactStore) OpenFS(digest string) (fs.FS, error) {
-	data, err := s.Get(digest)
-	if err != nil {
-		return nil, err
+	return s.OpenSubFS(digest, "")
+}
+
+// OpenSubFS streams a cached tar.gz artifact from disk and unpacks only entries under subpath
+// into an in-memory fs.FS, avoiding holding the full archive or unrelated packages in memory.
+func (s *ArtifactStore) OpenSubFS(digest, subpath string) (resFS fs.FS, retErr error) {
+	s.mu.Lock()
+	entry, ok := s.entries[digest]
+	if !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrArtifactNotFound, digest)
 	}
-	return oci.UnpackToFS(data, 0)
+	entry.lastAccess = time.Now()
+	p := entry.path
+	s.mu.Unlock()
+
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", ErrArtifactNotFound, digest)
+		}
+		return nil, fmt.Errorf("source: opening cached artifact %s: %w", digest, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("source: closing cached artifact %s: %w", digest, closeErr))
+		}
+	}()
+
+	return oci.UnpackSubpathToFS(f, subpath, 0)
 }
 
 func (s *ArtifactStore) evictLocked(keepDigest string) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	kilnv1alpha1 "github.com/magraef/kiln/api/v1alpha1"
@@ -29,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
 var _ reconcile.Reconciler = (*PackageDeploymentReconciler)(nil)
@@ -51,6 +53,10 @@ type PackageDeploymentReconciler struct {
 	MaxConcurrentReconciles int
 	GlobalSecretNamespace   string
 	Now                     func() time.Time
+
+	// renderMu serializes in-memory package unpacking and KRM pipeline execution so concurrent
+	// reconciles waiting on workload health never stack multiple full package ASTs in RAM.
+	renderMu sync.Mutex
 }
 
 // Reconcile executes the full GitOps render, ephemeral SOPS decrypt, wave SSA apply, health wait, and prune loop.
@@ -177,13 +183,24 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	r.setCondition(&pd, kilnv1alpha1.ConditionReconciling, metav1.ConditionTrue, "Reconciling", "reconciling package deployment")
 	r.updateStatusBestEffort(ctx, &pd, "Reconciling")
 
-	// 7. Load Kpt package from bounded artifact store.
+	// 7. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
+	//    pipeline inputs and rendered live Secrets can be decrypted ephemerally in memory.
 	if r.Artifacts == nil {
 		return ctrl.Result{}, fmt.Errorf("controller: nil ArtifactStore on PackageDeploymentReconciler")
 	}
-	artifactFS, err := r.Artifacts.OpenFS(targetArtifact.Digest)
+	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
 	if err != nil {
-		if errors.Is(err, source.ErrArtifactNotFound) {
+		resultLabel = "error"
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "DecryptionSetupFailed", err)
+	}
+	defer cleanupDec()
+
+	// 8-9. Stream only the target package subpath from the bounded artifact store and execute
+	//      the in-memory Kptfile pipeline in a scoped helper guarded by renderMu so intermediate
+	//      unpacked files, FeatureDefinitions, and Kpt ASTs are released before engine.Apply waits.
+	rendered, reason, err := r.renderPackage(ctx, &pd, targetArtifact.Digest, decrypter)
+	if err != nil {
+		if reason == "ArtifactNotCached" {
 			resultLabel = "requeue"
 			msg := fmt.Sprintf("waiting for PackageSource %s/%s artifact cache repopulation", srcNS, src.Name)
 			r.setCondition(&pd, kilnv1alpha1.ConditionReady, metav1.ConditionFalse, "ArtifactNotCached", msg)
@@ -192,50 +209,8 @@ func (r *PackageDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "ArtifactLoadFailed", err)
+		return r.failReconcile(ctx, &pd, targetArtifact.Revision, reason, err)
 	}
-
-	pkgFS, err := SubPackageFS(artifactFS, pd.Spec.Path)
-	if err != nil {
-		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PathInvalid", err)
-	}
-
-	pkg, err := pkgmodel.LoadPackageFromFS(pkgFS)
-	if err != nil {
-		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PackageLoadFailed", err)
-	}
-
-	// 8. Fetch optional SOPS age key on demand via cacheless APIReader so both local-config
-	//    pipeline inputs and rendered live Secrets can be decrypted ephemerally in memory.
-	decrypter, cleanupDec, err := r.loadDecrypter(ctx, &pd)
-	if err != nil {
-		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "DecryptionSetupFailed", err)
-	}
-	defer cleanupDec()
-
-	// 9. Convert configOverrides and execute in-memory Kptfile pipeline.
-	overrides, err := ParseConfigOverrides(pd.Spec.ConfigOverrides)
-	if err != nil {
-		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "InvalidConfigOverride", err)
-	}
-	runner := r.Runner
-	if runner == nil {
-		runner = pipeline.New()
-	}
-	runCtx := WithDeploymentNamespace(ctx, pd.Namespace)
-	runRes, err := runner.Run(runCtx, pkg, pipeline.RunOptions{
-		Overrides: overrides,
-		Decrypter: decrypter,
-	})
-	if err != nil {
-		resultLabel = "error"
-		return r.failReconcile(ctx, &pd, targetArtifact.Revision, "PipelineFailed", err)
-	}
-	rendered := pkgmodel.StripLocalConfig(runRes.Items)
 
 	// 10. Apply ordered SSA waves, wait for kstatus health, and prune orphans.
 	if r.ApplyClient == nil {
@@ -382,6 +357,51 @@ func (r *PackageDeploymentReconciler) loadDecrypter(
 		reader = r.Client
 	}
 	return LoadDeploymentDecrypter(ctx, reader, pd, r.GlobalSecretNamespace)
+}
+
+func (r *PackageDeploymentReconciler) renderPackage(
+	ctx context.Context,
+	pd *kilnv1alpha1.PackageDeployment,
+	digest string,
+	decrypter secrets.Decrypter,
+) ([]*yaml.RNode, string, error) {
+	overrides, err := ParseConfigOverrides(pd.Spec.ConfigOverrides)
+	if err != nil {
+		return nil, "InvalidConfigOverride", err
+	}
+
+	r.renderMu.Lock()
+	defer r.renderMu.Unlock()
+
+	pkgFS, err := r.Artifacts.OpenSubFS(digest, pd.Spec.Path)
+	if err != nil {
+		if errors.Is(err, source.ErrArtifactNotFound) {
+			return nil, "ArtifactNotCached", err
+		}
+		if errors.Is(err, oci.ErrInvalidArchivePath) {
+			return nil, "PathInvalid", err
+		}
+		return nil, "ArtifactLoadFailed", err
+	}
+
+	pkg, err := pkgmodel.LoadPackageFromFS(pkgFS)
+	if err != nil {
+		return nil, "PackageLoadFailed", err
+	}
+
+	runner := r.Runner
+	if runner == nil {
+		runner = pipeline.New()
+	}
+	runCtx := WithDeploymentNamespace(ctx, pd.Namespace)
+	runRes, err := runner.Run(runCtx, pkg, pipeline.RunOptions{
+		Overrides: overrides,
+		Decrypter: decrypter,
+	})
+	if err != nil {
+		return nil, "PipelineFailed", err
+	}
+	return pkgmodel.StripLocalConfig(runRes.Items), "", nil
 }
 
 func (r *PackageDeploymentReconciler) failReconcile(

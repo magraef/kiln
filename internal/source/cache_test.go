@@ -3,10 +3,14 @@ package source_test
 import (
 	"bytes"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/magraef/kiln/internal/source"
+	"github.com/magraef/kiln/internal/source/oci"
 )
 
 func TestArtifactStore_PutGetAndLRUEviction(t *testing.T) {
@@ -42,5 +46,59 @@ func TestArtifactStore_PutGetAndLRUEviction(t *testing.T) {
 	}
 	if _, err := store.Get("sha256:bbb"); !errors.Is(err, source.ErrArtifactNotFound) {
 		t.Fatalf("expected ErrArtifactNotFound for evicted entry, got %v", err)
+	}
+}
+
+func TestArtifactStore_OpenSubFS(t *testing.T) {
+	t.Parallel()
+
+	srcDir := t.TempDir()
+	for rel, content := range map[string]string{
+		"pkg-a/Kptfile":        "apiVersion: kpt.dev/v1\nkind: Kptfile\n",
+		"pkg-a/resources.yaml": "apiVersion: v1\nkind: ConfigMap\n",
+		"pkg-b/Kptfile":        "apiVersion: kpt.dev/v1\nkind: Kptfile\n",
+		"unrelated.txt":        "ignore-me",
+	} {
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	archive, _, err := oci.PackDir(srcDir)
+	if err != nil {
+		t.Fatalf("PackDir: %v", err)
+	}
+
+	store, err := source.NewArtifactStore(t.TempDir(), 1024*1024)
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	if err := store.Put("sha256:subtest", archive); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	subFS, err := store.OpenSubFS("sha256:subtest", "./pkg-a")
+	if err != nil {
+		t.Fatalf("OpenSubFS: %v", err)
+	}
+	if _, err := fs.ReadFile(subFS, "Kptfile"); err != nil {
+		t.Fatalf("expected Kptfile in subFS: %v", err)
+	}
+	if _, err := fs.ReadFile(subFS, "resources.yaml"); err != nil {
+		t.Fatalf("expected resources.yaml in subFS: %v", err)
+	}
+	if _, err := fs.ReadFile(subFS, "pkg-b/Kptfile"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected unrelated pkg-b to be excluded, got err=%v", err)
+	}
+	if _, err := fs.ReadFile(subFS, "unrelated.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected unrelated.txt to be excluded, got err=%v", err)
+	}
+
+	if _, err := store.OpenSubFS("sha256:subtest", "../escape"); !errors.Is(err, oci.ErrInvalidArchivePath) {
+		t.Fatalf("expected ErrInvalidArchivePath for traversal subpath, got %v", err)
 	}
 }

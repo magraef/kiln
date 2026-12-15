@@ -171,12 +171,24 @@ func PackFiles(files map[string][]byte) ([]byte, string, error) {
 
 // UnpackToFS decompresses a tar.gz package archive strictly in memory into an fs.FS,
 // enforcing bounded decompression size and path-traversal safety.
-func UnpackToFS(tarGz []byte, maxBytes int64) (resFS fs.FS, retErr error) {
+func UnpackToFS(tarGz []byte, maxBytes int64) (fs.FS, error) {
+	return UnpackSubpathToFS(bytes.NewReader(tarGz), "", maxBytes)
+}
+
+// UnpackSubpathToFS streams a tar.gz package archive from r and materializes only
+// entries under subpath (or all entries when subpath is empty/".") into an in-memory fs.FS.
+// When subpath is non-empty, returned file paths are relative to subpath.
+func UnpackSubpathToFS(r io.Reader, subpath string, maxBytes int64) (resFS fs.FS, retErr error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxArchiveBytes
 	}
 
-	gr, err := gzip.NewReader(bytes.NewReader(tarGz))
+	prefix, err := normalizeSubpath(subpath)
+	if err != nil {
+		return nil, err
+	}
+
+	gr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("oci: opening gzip archive: %w", err)
 	}
@@ -217,6 +229,16 @@ func UnpackToFS(tarGz []byte, maxBytes int64) (resFS fs.FS, retErr error) {
 		case tar.TypeDir:
 			continue
 		case tar.TypeReg, tar.TypeRegA:
+			relPath := cleanPath
+			if prefix != "" {
+				if !strings.HasPrefix(cleanPath, prefix+"/") {
+					continue
+				}
+				relPath = strings.TrimPrefix(cleanPath, prefix+"/")
+				if relPath == "" {
+					continue
+				}
+			}
 			if hdr.Size < 0 || totalBytes+hdr.Size > maxBytes {
 				return nil, fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
 			}
@@ -231,7 +253,7 @@ func UnpackToFS(tarGz []byte, maxBytes int64) (resFS fs.FS, retErr error) {
 			if totalBytes > maxBytes {
 				return nil, fmt.Errorf("%w: limit %d bytes", ErrArchiveTooLarge, maxBytes)
 			}
-			memFS[cleanPath] = &fstest.MapFile{
+			memFS[relPath] = &fstest.MapFile{
 				Data: data,
 				Mode: 0o644,
 			}
@@ -241,6 +263,25 @@ func UnpackToFS(tarGz []byte, maxBytes int64) (resFS fs.FS, retErr error) {
 	}
 
 	return memFS, nil
+}
+
+func normalizeSubpath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." || trimmed == "./" || trimmed == "/" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidArchivePath, raw)
+	}
+	cleaned := path.Clean(strings.TrimPrefix(trimmed, "./"))
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" || cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidArchivePath, raw)
+	}
+	return cleaned, nil
 }
 
 // UnpackToDir extracts a tar.gz package archive safely to destDir.
